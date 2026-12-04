@@ -90,6 +90,13 @@ A widget changes a layout over the same connection:
 The reply has `"success": false` for an unknown workspace or anything else, and
 the change itself arrives as `workspace_updated`.
 
+A focus command can also leave the pointer alone. With
+`cursor_follows_focus = true`, add `--keep-cursor` as the last word of
+`command focus --workspace <name>` (or of a `--next-…` / `--prev-…` form) and
+that command does not move the cursor; keys still do. `query monitors` lists
+the options this build takes in `focus_flags`, beside `monitors`: send one only
+when it is there, as GlazeWM and older builds refuse it.
+
 Scripts can ask the named pipe instead (`ipc_enabled = true`, whatever the
 status bar is): send `layouts`, read one line, `ok ` followed by this JSON
 (shown wrapped), or `error layouts not ready` during startup.
