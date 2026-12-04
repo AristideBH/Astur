@@ -20,6 +20,8 @@ const MAX_CLIENTS: usize = 16;
 const IO_TICK: Duration = Duration::from_millis(16);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
+const KEEP_CURSOR: &str = "--keep-cursor";
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Focus {
     Workspace {
@@ -37,6 +39,9 @@ pub(super) enum Focus {
         target: Option<(isize, usize)>,
         layout: String,
     },
+    /// A focus action asked with `--keep-cursor`: cursor_follows_focus does
+    /// not move the pointer for it. For clicks and wheels on an external bar.
+    KeepCursor(Box<Focus>),
 }
 
 #[derive(Default)]
@@ -261,8 +266,11 @@ impl Snapshot {
                 "tiling": self.tiling, "children": workspaces})
             })
             .collect();
-        // Astur's own field, like the ones on monitors and workspaces.
-        json!({"monitors": monitors, "layout_cycle": self.cycle()})
+        // Astur's own fields, like the ones on monitors and workspaces.
+        // `focus_flags`: what `command focus` accepts here, so that a widget
+        // sends none of them to GlazeWM or to an older Astur, which refuse.
+        json!({"monitors": monitors, "layout_cycle": self.cycle(),
+            "focus_flags": [KEEP_CURSOR]})
     }
 }
 
@@ -313,6 +321,7 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
         return;
     }
     let target = match focus {
+        Focus::KeepCursor(inner) => return keeping_cursor(mgr, |mgr| focus_workspace(mgr, *inner)),
         Focus::Layout { target, layout } => return change_layout(mgr, target, &layout),
         Focus::Workspace { monitor, index } => mgr
             .mon_by_hmon(monitor)
@@ -333,6 +342,15 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
     if let Some((mi, wi)) = target {
         super::show_workspace(mgr, mi, wi);
     }
+}
+
+/// Run `action` with cursor_follows_focus off, as the scroll wheel does: the
+/// pointer stays where the hand put it.
+fn keeping_cursor<T>(mgr: &mut Manager, action: impl FnOnce(&mut Manager) -> T) -> T {
+    let follow = std::mem::replace(&mut mgr.cfg.cursor_follows_focus, false);
+    let result = action(mgr);
+    mgr.cfg.cursor_follows_focus = follow;
+    result
 }
 
 unsafe fn change_layout(mgr: &mut Manager, target: Option<(isize, usize)>, layout: &str) {
@@ -389,7 +407,19 @@ fn dispatch(
     subscribed: &mut bool,
     enqueue: &mut impl FnMut(Focus),
 ) -> Message {
-    let parts: Vec<_> = command.split_whitespace().collect();
+    let mut parts: Vec<_> = command.split_whitespace().collect();
+    // Astur's own option, last on any `command focus` form.
+    let keep = matches!(parts[..], ["command", "focus", .., KEEP_CURSOR]);
+    if keep {
+        parts.pop();
+    }
+    let mut focus = |f: Focus| {
+        enqueue(if keep {
+            Focus::KeepCursor(Box::new(f))
+        } else {
+            f
+        })
+    };
     let result = match parts.as_slice() {
         ["query", "monitors"] => Ok(monitors.clone()),
         // Other names (YASB 3 adds window_managed, monitor_added and more) are
@@ -405,8 +435,8 @@ fn dispatch(
             Ok(json!({}))
         }
         ["command", "focus", "--workspace", name] => match snapshot.workspace(name) {
-            Some(focus) => {
-                enqueue(focus);
+            Some(target) => {
+                focus(target);
                 Ok(json!({}))
             }
             None => Err("unknown workspace"),
@@ -421,7 +451,7 @@ fn dispatch(
             };
             match cycle {
                 Some((delta, on_monitor)) => {
-                    enqueue(Focus::Cycle { delta, on_monitor });
+                    focus(Focus::Cycle { delta, on_monitor });
                     Ok(json!({}))
                 }
                 None => Err("unsupported focus command"),
@@ -886,6 +916,66 @@ mod tests {
         assert_eq!((mgr.focused_mon, mgr.monitors[0].active), (focused, active));
         assert_eq!(mgr.layout(0, active), "dwindle", "only the target");
         assert!(!before.matches(&mgr), "published: workspace_updated");
+    }
+
+    #[test]
+    fn keep_cursor_is_asked_per_focus_command_and_advertised() {
+        let state = Snapshot::from_manager(&manager(false));
+        let monitors = state.monitors_json();
+        assert_eq!(monitors["focus_flags"], json!(["--keep-cursor"]));
+        let mut commands = Vec::new();
+        let mut send = |command: &str| {
+            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+                commands.push(f)
+            });
+            serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true
+        };
+        for bad in [
+            "command focus --keep-cursor",
+            "command focus --keep-cursor --workspace 1",
+            "command focus --workspace 999 --keep-cursor",
+            "command focus --workspace 1 --keep-cursor --keep-cursor",
+            "command layout next --keep-cursor",
+        ] {
+            assert!(!send(bad), "{bad}");
+        }
+        assert!(send("command focus --workspace 1 --keep-cursor"));
+        assert!(send("command focus --next-active-workspace --keep-cursor"));
+        assert_eq!(
+            commands,
+            vec![
+                Focus::KeepCursor(Box::new(Focus::Workspace {
+                    monitor: 0x1001,
+                    index: 0
+                })),
+                Focus::KeepCursor(Box::new(Focus::Cycle {
+                    delta: 1,
+                    on_monitor: false
+                })),
+            ]
+        );
+    }
+
+    #[test]
+    fn keep_cursor_holds_the_follow_off_for_that_action_only() {
+        let mut mgr = manager(false);
+        for follow in [true, false] {
+            mgr.cfg.cursor_follows_focus = follow;
+            let seen = keeping_cursor(&mut mgr, |m| m.cfg.cursor_follows_focus);
+            assert!(!seen);
+            assert_eq!(mgr.cfg.cursor_follows_focus, follow, "restored");
+        }
+        // The wrapped action still runs.
+        mgr.cfg.yasb_enabled = true;
+        mgr.cfg.cursor_follows_focus = true;
+        let layout = Focus::Layout {
+            target: None,
+            layout: "grid".into(),
+        };
+        unsafe { focus_workspace(&mut mgr, Focus::KeepCursor(Box::new(layout))) };
+        let mi = mgr.focused_mon;
+        assert_eq!(mgr.layout(mi, mgr.monitors[mi].active), "grid");
+        assert!(mgr.cfg.cursor_follows_focus);
     }
 
     #[test]
