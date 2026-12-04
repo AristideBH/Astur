@@ -106,6 +106,28 @@ status bar is): send `layouts`, read one line, `ok ` followed by this JSON
 shows: global in shared mode, per monitor with `per_monitor`. A reply sent in
 the same message as a `layout` command may still show the previous layout.
 
+## A bar that reserves its own space
+
+A bar that does not register as a Windows appbar (an auto-hiding one, say) can
+ask Astur to keep its strip free, instead of a hand-tuned outer gap:
+
+```
+command reserve --monitor <handle> --edge <top|right|bottom|left> --size <px>
+```
+
+`handle` is the monitor's, from `query monitors`; `size` is in physical pixels,
+measured from the screen's edge (bar thickness plus its margin), at most half
+the screen. Tiles stop there, with the outer gap on top, and so does the
+workspace slide, so the bar stays put. Maximized and fullscreen windows still
+take the whole screen. `--size 0` releases the strip at once.
+
+The reservation belongs to the connection. When it closes, Astur holds the
+strip for 10 seconds, so that a bar that reloads or restarts and declares it
+again moves no window. Nothing is saved: declare it after every connect, and
+again when the monitor's handle or the bar's size changes. `query monitors`
+lists the edges this build takes in `reserve_edges`, beside `monitors`: send
+the command only when it is there.
+
 Only the workspace widget is supported. This is not a full GlazeWM API: binding
 modes, tiling-direction controls, other commands, and window title/process
 metadata are not exposed. Unsupported commands return a failure response.

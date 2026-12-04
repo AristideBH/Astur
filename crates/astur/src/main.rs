@@ -4942,11 +4942,12 @@ fn scroll_action(name: &str) -> Option<Cmd> {
 
 /// One physical display: its own workspaces, tiled on its own work area.
 struct Monitor {
-    hmon: isize,     // HMONITOR (raw) — identity across enumerations
-    full: RECT,      // whole monitor (rcMonitor): off-screen tests need it, not the work area
-    base_work: RECT, // taskbar-excluded area, before the bar is subtracted
-    work_area: RECT, // tiling area (base_work minus the status bar)
-    gaps: [i32; 4],  // outer gap per edge (top, right, bottom, left), set by reserve_bar
+    hmon: isize,      // HMONITOR (raw) — identity across enumerations
+    full: RECT,       // whole monitor (rcMonitor): off-screen tests need it, not the work area
+    base_work: RECT,  // taskbar-excluded area, before the bar is subtracted
+    work_area: RECT,  // tiling area (base_work minus the status bar)
+    unreserved: RECT, // work_area before an external bar's reservation (reserve_bar)
+    gaps: [i32; 4],   // outer gap per edge (top, right, bottom, left), set by reserve_bar
     workspaces: Vec<Workspace>,
     active: usize, // index of the currently-shown workspace
 }
@@ -4962,6 +4963,7 @@ impl Monitor {
             full: work_area,
             base_work: work_area,
             work_area,
+            unreserved: work_area,
             gaps: [0; 4],
             workspaces,
             active: 0,
@@ -5002,6 +5004,9 @@ struct Manager {
     /// pruned on destroy (Cmd::Remove), kept across a close-to-tray hide.
     /// Stored fitted to the tile area (natural_store). Not persisted.
     natural: HashMap<isize, (i32, i32)>,
+    /// Screen edges a workspace-server client's own bar holds (`command
+    /// reserve`); not persisted. See reserve_bar.
+    reserved: Vec<yasb::Reservation>,
 }
 
 impl Manager {
@@ -5938,7 +5943,9 @@ fn distribute_workspaces(
 /// Recompute every monitor's tiling work area from its base (taskbar-excluded)
 /// area, leaving room for the status bar so tiled windows never sit under it.
 /// Idempotent — safe to call again on config reload.
-unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config) {
+/// `reserved` are an external bar's strips, kept out of the tiling area while
+/// the workspace server that holds them runs.
+unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config, reserved: &[yasb::Reservation]) {
     let primary = primary_index(monitors);
     let mask = cfg.bar_monitor_mask();
     for (index, m) in monitors.iter_mut().enumerate() {
@@ -5969,6 +5976,59 @@ unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config) {
                 m.work_area.top += reserved;
             }
         }
+        m.unreserved = m.work_area;
+        if !cfg.workspace_server() {
+            continue;
+        }
+        // Measured from the screen's edge, so a strip Windows already keeps
+        // (taskbar, appbar) is not counted twice.
+        for r in reserved.iter().filter(|r| r.monitor == m.hmon) {
+            let (full, area) = (m.full, &mut m.work_area);
+            match r.edge {
+                0 => area.top = area.top.max(full.top + r.size),
+                1 => area.right = area.right.min(full.right - r.size),
+                2 => area.bottom = area.bottom.min(full.bottom - r.size),
+                _ => area.left = area.left.max(full.left + r.size),
+            }
+        }
+    }
+}
+
+/// Where a workspace switch slides: the tiling area, which leaves a
+/// reserved bar still. With a maximized window on either side the bar is
+/// covered or gone, and the slide takes its strip too.
+fn slide_area(m: &Monitor, maximized: bool) -> RECT {
+    if maximized {
+        m.unreserved
+    } else {
+        m.work_area
+    }
+}
+
+/// The clients' reservations changed: move what they move. The first changed
+/// monitor glides (the focused one when it is one), the others place at once.
+unsafe fn set_reserved(mgr: &mut Manager, reserved: Vec<yasb::Reservation>) {
+    mgr.reserved = reserved;
+    let before: Vec<RECT> = mgr.monitors.iter().map(|m| m.work_area).collect();
+    reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
+    let mut changed: Vec<usize> = (0..mgr.monitors.len())
+        .filter(|&mi| mgr.monitors[mi].work_area != before[mi])
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    snap_clear();
+    cold_clear();
+    wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, false);
+    log_monitors(mgr);
+    ensure_visible_all(mgr);
+    changed.sort_by_key(|&mi| mi == mgr.focused_mon);
+    let last = changed.pop();
+    for mi in changed {
+        retile_monitor_opts(mgr, mi, true);
+    }
+    if let Some(mi) = last {
+        retile_monitor(mgr, mi);
     }
 }
 
@@ -12364,7 +12424,13 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     let hmon = mgr.monitors[mi].hmon;
     // Slide region = the tiling work area, NOT the full monitor. This excludes the
     // navbar, so the bar stays pinned above the slide instead of moving with it.
-    let full = mgr.monitors[mi].work_area;
+    let maximized = [old, n].iter().any(|&wi| {
+        mgr.monitors[mi].workspaces[wi]
+            .windows
+            .iter()
+            .any(|&h| IsZoomed(hwnd_from(h)).as_bool())
+    });
+    let full = slide_area(&mgr.monitors[mi], maximized);
     let (w, h) = (full.right - full.left, full.bottom - full.top);
 
     // Empty to empty: nothing but wallpaper would move, so no capture, no
@@ -12641,7 +12707,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
             }
         }
     }
-    reserve_bar(&mut fresh, &mgr.cfg);
+    reserve_bar(&mut fresh, &mgr.cfg, &mgr.reserved);
     mgr.monitors = fresh;
     mgr.primary = primary;
     // New monitors / work areas: new crop targets, every old crop stale.
@@ -12780,7 +12846,7 @@ unsafe fn refresh_work_areas(mgr: &mut Manager) {
     // Cached snapshots show the old layout (cold ones the old tile sizes).
     snap_clear();
     cold_clear();
-    reserve_bar(&mut mgr.monitors, &mgr.cfg);
+    reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
     wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, false);
     log_monitors(mgr);
     ensure_visible_all(mgr);
@@ -13801,7 +13867,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 // A lower count folds removed workspaces into workspace 0,
                 // and can make it the active one: their visibility flips.
                 normalize_visibility(mgr);
-                reserve_bar(&mut mgr.monitors, &mgr.cfg);
+                reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
             }
             if g.wm || g.anim {
                 // Bar height and the animation settings may have changed: new
@@ -19914,7 +19980,7 @@ fn manager_loop(cfg: Config) {
                 monitor.active = active.min(monitor.workspaces.len().saturating_sub(1));
             }
         }
-        reserve_bar(&mut monitors, &cfg);
+        reserve_bar(&mut monitors, &cfg, &[]);
         let mut m = Manager {
             monitors,
             focused_mon: primary,
@@ -19923,6 +19989,7 @@ fn manager_loop(cfg: Config) {
             cfg,
             pending_launch_mon: 0,
             natural: HashMap::new(),
+            reserved: Vec::new(),
         };
         log_monitors(&m);
         assign_existing_windows(&mut m);
@@ -28302,6 +28369,7 @@ mod tests {
             cfg: Config::defaults(),
             pending_launch_mon: 0,
             natural: HashMap::new(),
+            reserved: Vec::new(),
         }
     }
 
