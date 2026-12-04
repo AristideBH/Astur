@@ -87,8 +87,9 @@ A widget changes a layout over the same connection:
   workspace instead, on any monitor, shown or hidden. Focus does not move and no
   workspace is switched.
 
-The reply has `"success": false` for an unknown workspace or anything else, and
-the change itself arrives as `workspace_updated`.
+The reply has `"success": false` for an unknown workspace or anything else.
+`"success": true` means the command was queued, not that the layout changed (a
+screen may leave in between): the change itself arrives as `workspace_updated`.
 
 A focus command can also leave the pointer alone. With
 `cursor_follows_focus = true`, add `--keep-cursor` as the last word of
