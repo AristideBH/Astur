@@ -2033,6 +2033,7 @@ impl App {
             ] {
                 theme_color(ui, f, meta, v, dv, legacy, legacy);
             }
+            marker_rows(ui, f, c, d);
         });
     }
 
@@ -3591,6 +3592,133 @@ fn accent_row(ui: &mut Ui, f: &mut Find, v: &mut bool, d: bool) {
         &[("astur", "Astur"), ("windows", "Windows")],
     );
     *v = s == "windows";
+}
+
+/// The resize marker's rows (the arc shown on the corner you hold while
+/// resizing with the main key + right-drag).
+fn marker_rows(ui: &mut Ui, f: &mut Find, c: &mut Config, d: &Config) {
+    use astur_config::{MarkerColor, MARKER_GAP_MAX, MARKER_RADIUS_MAX, MARKER_THICKNESS_MAX};
+    section(ui, f, "Resize marker");
+    // Colour: a mode, and the colour itself in Custom (kept when you switch
+    // modes and back, so a picked colour is not lost).
+    let custom_of = |m: MarkerColor| match m {
+        MarkerColor::Custom(rgb) => rgb,
+        _ => DEFAULT_FOCUSED_BORDER,
+    };
+    let mode_of = |m: MarkerColor| {
+        match m {
+            MarkerColor::Accent => "accent",
+            MarkerColor::Light => "light",
+            MarkerColor::Dark => "dark",
+            MarkerColor::Custom(_) => "custom",
+        }
+        .to_string()
+    };
+    let mut v = (mode_of(c.marker_color), custom_of(c.marker_color));
+    let dv = (mode_of(d.marker_color), custom_of(d.marker_color));
+    row(
+        ui,
+        f,
+        (
+            "Marker colour",
+            "The arc on the corner you resize. Accent follows the accent colour above.",
+            "resize_marker_color",
+        ),
+        &mut v,
+        &dv,
+        |ui, (mode, rgb)| {
+            seg(
+                ui,
+                mode,
+                &[
+                    ("accent", "Accent"),
+                    ("light", "Light"),
+                    ("dark", "Dark"),
+                    ("custom", "Custom"),
+                ],
+            );
+            if mode == "custom" {
+                color_button(ui, rgb);
+            }
+        },
+    );
+    c.marker_color = match v.0.as_str() {
+        "light" => MarkerColor::Light,
+        "dark" => MarkerColor::Dark,
+        "custom" => MarkerColor::Custom(v.1),
+        _ => MarkerColor::Accent,
+    };
+    // Radius: follow the window's own corner, or a number of your own.
+    let mut r = (
+        c.marker_radius.is_none(),
+        c.marker_radius.unwrap_or(d.marker_radius.unwrap_or(8)),
+    );
+    let dr = (d.marker_radius.is_none(), d.marker_radius.unwrap_or(8));
+    row(
+        ui,
+        f,
+        ("Marker corner radius", "Auto follows the window's own corner: round on Windows 11, square on Windows 10 and maximised windows.", "resize_marker_radius"),
+        &mut r,
+        &dr,
+        |ui, (auto, px)| {
+            ui.checkbox(auto, "Follow the window");
+            if !*auto {
+                ui.spacing_mut().slider_width = (ui.available_width() - 84.0).max(60.0);
+                ui.add(slider(px, 0..=MARKER_RADIUS_MAX).suffix(" px"));
+            }
+        },
+    );
+    c.marker_radius = if r.0 { None } else { Some(r.1) };
+    num(
+        ui,
+        f,
+        (
+            "Marker thickness",
+            "The width of the arc's stroke.",
+            "resize_marker_thickness",
+        ),
+        &mut c.marker_thickness,
+        d.marker_thickness,
+        1..=MARKER_THICKNESS_MAX,
+        " px",
+    );
+    num(
+        ui,
+        f,
+        (
+            "Marker distance from the edge",
+            "Positive: inside the window's edge. Negative: outside it.",
+            "resize_marker_gap",
+        ),
+        &mut c.marker_gap,
+        d.marker_gap,
+        -MARKER_GAP_MAX..=MARKER_GAP_MAX,
+        " px",
+    );
+    num(
+        ui,
+        f,
+        (
+            "Marker opacity",
+            "100% is solid; less lets the window show through.",
+            "resize_marker_opacity",
+        ),
+        &mut c.marker_opacity,
+        d.marker_opacity,
+        10..=100,
+        "%",
+    );
+    toggle(
+        ui,
+        f,
+        (
+            "Fade the marker",
+            "The marker fades in and out instead of popping.",
+            "resize_marker_fade",
+        ),
+        &mut c.marker_fade,
+        d.marker_fade,
+    );
 }
 
 /// The active border's row, as the user left it: follow the accent, or
@@ -6673,6 +6801,16 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
             if c.accent_windows { "windows" } else { "astur" }.into(),
         ),
         ("acrylic", b(c.acrylic)),
+        ("resize_marker_color", marker_color_text(c.marker_color)),
+        (
+            "resize_marker_radius",
+            c.marker_radius
+                .map_or("auto".to_string(), |r| r.to_string()),
+        ),
+        ("resize_marker_thickness", c.marker_thickness.to_string()),
+        ("resize_marker_gap", c.marker_gap.to_string()),
+        ("resize_marker_fade", b(c.marker_fade)),
+        ("resize_marker_opacity", c.marker_opacity.to_string()),
         ("popup_font_name", c.popup_font_name.clone()),
         ("popup_font_size", c.popup_font_size.to_string()),
         ("popup_font_weight", c.popup_font_weight.to_string()),
@@ -6993,6 +7131,17 @@ fn layout_help(name: &str) -> &str {
         }
         "floating" => "Floating: Astur leaves this workspace's windows where you put them.",
         _ => name,
+    }
+}
+
+/// `resize_marker_color` as conf text.
+fn marker_color_text(m: astur_config::MarkerColor) -> String {
+    use astur_config::MarkerColor;
+    match m {
+        MarkerColor::Accent => "accent".into(),
+        MarkerColor::Light => "light".into(),
+        MarkerColor::Dark => "dark".into(),
+        MarkerColor::Custom(c) => color_to_hex(c),
     }
 }
 

@@ -26,6 +26,7 @@ use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 mod layout;
+mod marker;
 mod yasb;
 // Config now lives in the shared `astur-config` crate (the settings GUI parses the
 // same model). Aliased to `config` so the rest of this file is unchanged.
@@ -47,18 +48,17 @@ use windows::Win32::Foundation::{
     SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    AlphaBlend, BeginPaint, BitBlt, CombineRgn, CreateBitmap, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn,
-    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    EnumDisplayMonitors, ExtCreatePen, FillRect, GdiFlush, GetDC, GetMonitorInfoW, GetStockObject,
-    InvalidateRect, LineTo, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, MoveToEx,
-    PolyBezier, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, BS_SOLID, CAPTUREBLT,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DIB_RGB_COLORS,
-    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HGDIOBJ, HMONITOR, LOGBRUSH, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_GEOMETRIC, PS_SOLID, RGN_OR, SRCCOPY, TRANSPARENT,
+    AlphaBlend, BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, Ellipse, EndPaint, EnumDisplayMonitors, ExtCreatePen, FillRect,
+    GdiFlush, GetDC, GetMonitorInfoW, GetStockObject, InvalidateRect, LineTo, MonitorFromPoint,
+    MonitorFromRect, MonitorFromWindow, MoveToEx, PolyBezier, ReleaseDC, RoundRect, SelectObject,
+    SetBkMode, SetTextColor, SetWindowRgn, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, BS_SOLID, CAPTUREBLT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_GUI_FONT, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HGDIOBJ, HMONITOR, LOGBRUSH,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, NULL_BRUSH, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, PS_GEOMETRIC, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::Media::Audio::{
     eConsole, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -139,15 +139,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
     GetDesktopWindow, GetLayeredWindowAttributes, GetMessageW, GetShellWindow, GetWindowRect,
     IsZoomed, RegisterClassW, SetCursorPos, SetLayeredWindowAttributes, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT,
-    GA_ROOTOWNER, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    LLKHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_RESTORE, SW_SHOWNA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow,
+    WindowFromPoint, GA_ROOT, GA_ROOTOWNER, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LLKHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
+    SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWNA, ULW_ALPHA,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 // --- tiling additions -----------------------------------------------------
@@ -710,10 +710,9 @@ const MIN_H: i32 = 80;
 // work area (in each dimension) and center it on the cursor.
 const RESTORE_NUM: i32 = 1;
 const RESTORE_DEN: i32 = 2;
-// Red L-shaped corner bracket shown while resizing: total arm length and the
-// thickness of each arm (px).
+// Corner marker shown while resizing: arm length of the arc (px at 100 %);
+// its colour, radius, thickness and gap are `resize_marker_*` (marker.rs).
 const MARK_LEN: i32 = 28;
-const MARK_THICK: i32 = 4;
 /// DPI of the monitor the current drag started on. Sampled once at button-down
 /// (never per WM_MOUSEMOVE — the hook is on the OS-wide input path), so the
 /// bracket and the drag outline are the same physical size at every scale.
@@ -722,9 +721,6 @@ static DRAG_DPI: AtomicU32 = AtomicU32::new(DPI_BASE);
 fn drag_dpi() -> u32 {
     DRAG_DPI.load(Ordering::Relaxed)
 }
-// Top corners sit on the very top edge; lift the bracket up slightly so it reads
-// as hugging the corner instead of sitting inside the title bar.
-const MARK_TOP_LIFT: i32 = 8;
 // Window class for the transient workspace-slide overlay.
 const SLIDE_CLASS: PCWSTR = w!("astur_slide");
 
@@ -1620,8 +1616,12 @@ unsafe fn close_to_marker() -> LRESULT {
     LRESULT(0)
 }
 
-/// WndProc for the marker window: nothing custom, the class brush paints it red.
+/// WndProc for the marker window: the fade timer, and the internal messages it is the target of.
 unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_TIMER && w.0 == MARKER_FADE_TIMER {
+        marker_fade_step(h);
+        return LRESULT(0);
+    }
     if exit_restore_msg(msg, w.0) {
         // Graceful teardown paths for the no-console (windows-subsystem) build:
         // WM_CLOSE from a script, or from `taskkill` without /F via the bars
@@ -2074,57 +2074,372 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-/// Shape the marker window into an L-bracket hugging the given corner.
-unsafe fn set_marker_shape(left: bool, top: bool) {
+// ---- resize corner marker (rules and bitmap: marker.rs) ---------------------
+// The style lives in atomics so the hook thread never takes the config lock:
+// refresh_marker_style writes them at startup, on reload and when the Windows
+// accent changes; the drag only reads them. The arc bitmaps are cached per
+// (geometry, corner, colour) in a thread-local (the marker window, its DC and
+// the hooks all live on the main thread), so a drag makes at most one bitmap
+// the first time and none after.
+static MK_MODE: AtomicU8 = AtomicU8::new(0); // 0 accent, 1 light, 2 dark, 3 custom
+static MK_CUSTOM: AtomicU32 = AtomicU32::new(0);
+static MK_ACCENT_DARK: AtomicU32 = AtomicU32::new(DEFAULT_FOCUSED_BORDER_RGB);
+static MK_ACCENT_LIGHT: AtomicU32 = AtomicU32::new(DEFAULT_FOCUSED_BORDER_RGB);
+static MK_RADIUS: AtomicI32 = AtomicI32::new(-1); // -1 = auto
+static MK_THICK: AtomicI32 = AtomicI32::new(3);
+static MK_GAP: AtomicI32 = AtomicI32::new(2);
+static MK_FADE: AtomicBool = AtomicBool::new(true);
+/// Invisible-frame insets (left, top, right, bottom px) of the dragged
+/// window: GetWindowRect minus its visible frame, read once at button-down.
+static MK_INSET: [AtomicI32; 4] = [
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+];
+/// Side (px) of the marker bitmap on show, and its current / target opacity
+/// while it fades (0..=marker_alpha()).
+static MK_SIZE: AtomicI32 = AtomicI32::new(0);
+static MK_PAD: AtomicI32 = AtomicI32::new(0);
+static MK_ALPHA: AtomicU32 = AtomicU32::new(0);
+static MK_TARGET: AtomicU32 = AtomicU32::new(0);
+/// Debug-only probe (log_level = debug): microseconds of the visible-frame
+/// lookup, the first placement, the slowest later move and how many moves, and
+/// whether the first placement had to make its bitmap. Logged at button-up.
+static MK_PROBE: [AtomicU32; 5] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static MK_COLD: AtomicBool = AtomicBool::new(false);
+const DEFAULT_FOCUSED_BORDER_RGB: u32 = 0x00FF_AA66;
+/// The fade's timer id and timing.
+static MK_OPACITY: AtomicI32 = AtomicI32::new(90);
+/// The marker's opacity as 0..=255 (`resize_marker_opacity`, percent).
+fn marker_alpha() -> u32 {
+    (MK_OPACITY.load(Ordering::Relaxed).clamp(10, 100) as u32 * 255 + 50) / 100
+}
+const MARKER_FADE_TIMER: usize = 0x4D4B;
+const MARKER_FADE_STEP_MS: u32 = 15;
+const MARKER_FADE_MS: u32 = 120;
+
+type MarkerBmp = (marker::MarkerSpec, bool, bool, u32, isize);
+thread_local! {
+    static MK_CACHE: std::cell::RefCell<Vec<MarkerBmp>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MK_DC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+const MK_CACHE_MAX: usize = 16;
+
+/// Store the marker's config in the atomics the drag reads. Main thread
+/// (startup, reload, accent change).
+fn refresh_marker_style(cfg: &Config) {
+    let (mode, custom) = match cfg.marker_color {
+        config::MarkerColor::Accent => (0, 0),
+        config::MarkerColor::Light => (1, 0),
+        config::MarkerColor::Dark => (2, 0),
+        config::MarkerColor::Custom(c) => (3, c),
+    };
+    MK_MODE.store(mode, Ordering::Relaxed);
+    MK_CUSTOM.store(custom, Ordering::Relaxed);
+    MK_ACCENT_DARK.store(bar_roles(cfg, false).accent, Ordering::Relaxed);
+    MK_ACCENT_LIGHT.store(bar_roles(cfg, true).accent, Ordering::Relaxed);
+    MK_RADIUS.store(cfg.marker_radius.unwrap_or(-1), Ordering::Relaxed);
+    MK_THICK.store(cfg.marker_thickness, Ordering::Relaxed);
+    MK_GAP.store(cfg.marker_gap, Ordering::Relaxed);
+    MK_FADE.store(cfg.marker_fade, Ordering::Relaxed);
+    MK_OPACITY.store(cfg.marker_opacity.clamp(10, 100), Ordering::Relaxed);
+    // Read once here so the hook never does the build lookup.
+    let _ = windows_11();
+}
+
+fn marker_color_ref() -> u32 {
+    let color = match MK_MODE.load(Ordering::Relaxed) {
+        1 => config::MarkerColor::Light,
+        2 => config::MarkerColor::Dark,
+        3 => config::MarkerColor::Custom(MK_CUSTOM.load(Ordering::Relaxed)),
+        _ => config::MarkerColor::Accent,
+    };
+    let accent = if THEME_LIGHT.load(Ordering::Relaxed) {
+        MK_ACCENT_LIGHT.load(Ordering::Relaxed)
+    } else {
+        MK_ACCENT_DARK.load(Ordering::Relaxed)
+    };
+    marker::marker_rgb(color, accent)
+}
+
+/// The marker's memory DC (created once, on the main thread).
+unsafe fn marker_dc() -> HDC {
+    let raw = MK_DC.with(|c| c.get());
+    if raw != 0 {
+        return HDC(raw as *mut c_void);
+    }
+    let dc = CreateCompatibleDC(HDC::default());
+    MK_DC.with(|c| c.set(dc.0 as isize));
+    dc
+}
+
+/// The cached bitmap for this marker, made on first use.
+unsafe fn marker_bitmap(
+    spec: marker::MarkerSpec,
+    left: bool,
+    top: bool,
+    rgb: u32,
+) -> Option<HBITMAP> {
+    let hit = MK_CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|e| e.0 == spec && e.1 == left && e.2 == top && e.3 == rgb)
+            .map(|e| e.4)
+    });
+    if let Some(raw) = hit {
+        return Some(HBITMAP(raw as *mut c_void));
+    }
+    let n = spec.size();
+    let bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: n,
+            biHeight: -n, // top-down, as render_arc lays it out
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = core::ptr::null_mut();
+    let bmp = CreateDIBSection(
+        marker_dc(),
+        &bi,
+        DIB_RGB_COLORS,
+        &mut bits,
+        HANDLE::default(),
+        0,
+    )
+    .ok()?;
+    if bits.is_null() {
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        return None;
+    }
+    MK_COLD.store(true, Ordering::Relaxed);
+    let px = marker::render_arc(spec, left, top, rgb);
+    core::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
+    MK_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= MK_CACHE_MAX {
+            let old = c.remove(0);
+            let _ = DeleteObject(HGDIOBJ(old.4 as *mut c_void));
+        }
+        c.push((spec, left, top, rgb, bmp.0 as isize));
+    });
+    Some(bmp)
+}
+
+/// One UpdateLayeredWindow of the selected bitmap at opacity `alpha`; the
+/// position and size only when given.
+unsafe fn marker_paint(hwnd: HWND, at: Option<POINT>, size: Option<SIZE>, alpha: u32) {
+    let blend = BLENDFUNCTION {
+        BlendOp: 0, // AC_SRC_OVER
+        BlendFlags: 0,
+        SourceConstantAlpha: alpha.min(255) as u8,
+        AlphaFormat: 1, // AC_SRC_ALPHA: the bitmap is premultiplied ARGB
+    };
+    let src = POINT::default();
+    let _ = UpdateLayeredWindow(
+        hwnd,
+        HDC::default(),
+        at.as_ref().map(|p| p as *const POINT),
+        size.as_ref().map(|s| s as *const SIZE),
+        marker_dc(),
+        Some(&src),
+        COLORREF(0),
+        Some(&blend),
+        ULW_ALPHA,
+    );
+}
+
+/// The invisible-frame insets of `hwnd` against its GetWindowRect `rect`, and
+/// its visible frame. A frame that does not fit a plausible border (a
+/// DPI-unaware app, a failed call) is `rect` with no insets.
+unsafe fn marker_frame(hwnd: HWND, rect: RECT, dpi: u32) -> RECT {
+    let t0 = probe_now();
+    let max = dpi_px(24, dpi);
+    let vis = frame_bounds(hwnd).filter(|v| {
+        let (l, t, r, b) = (
+            v.left - rect.left,
+            v.top - rect.top,
+            rect.right - v.right,
+            rect.bottom - v.bottom,
+        );
+        [l, t, r, b].iter().all(|&i| (0..=max).contains(&i))
+    });
+    let vis = vis.unwrap_or(rect);
+    MK_INSET[0].store(vis.left - rect.left, Ordering::Relaxed);
+    MK_INSET[1].store(vis.top - rect.top, Ordering::Relaxed);
+    MK_INSET[2].store(rect.right - vis.right, Ordering::Relaxed);
+    MK_INSET[3].store(rect.bottom - vis.bottom, Ordering::Relaxed);
+    if let Some(t0) = t0 {
+        MK_PROBE[0].store(t0.elapsed().as_micros() as u32, Ordering::Relaxed);
+    }
+    vis
+}
+
+/// The dragged corner of the visible frame, from the window's current
+/// GetWindowRect-style rect (x, y, w, h).
+fn marker_corner(x: i32, y: i32, w: i32, h: i32, left: bool, top: bool) -> (i32, i32) {
+    let inset = |i: usize| MK_INSET[i].load(Ordering::Relaxed);
+    (
+        if left { x + inset(0) } else { x + w - inset(2) },
+        if top { y + inset(1) } else { y + h - inset(3) },
+    )
+}
+
+/// Show the marker on the visible corner (corner_x, corner_y): the drag's
+/// first placement. Hook thread; Astur's own window (created on this
+/// thread), never a foreign one.
+unsafe fn show_marker(corner_x: i32, corner_y: i32, left: bool, top: bool, maximized: bool) {
     let raw = MARKER_HWND.load(Ordering::Relaxed);
     if raw == 0 {
         return;
     }
-    let s = dpi_px(MARK_LEN, drag_dpi());
-    let t = dpi_px(MARK_THICK, drag_dpi()).max(1);
-    // Horizontal arm hugs the top or bottom edge; vertical arm the left/right.
-    let (hy0, hy1) = if top { (0, t) } else { (s - t, s) };
-    let (vx0, vx1) = if left { (0, t) } else { (s - t, s) };
-    let horiz = CreateRectRgn(0, hy0, s, hy1);
-    let vert = CreateRectRgn(vx0, 0, vx1, s);
-    let region = CreateRectRgn(0, 0, 0, 0);
-    CombineRgn(region, horiz, vert, RGN_OR);
-    let _ = DeleteObject(HGDIOBJ(horiz.0));
-    let _ = DeleteObject(HGDIOBJ(vert.0));
-    // The window takes ownership of `region`; the system frees it later.
-    SetWindowRgn(hwnd_from(raw), region, BOOL(1));
+    let t0 = probe_now();
+    MK_COLD.store(false, Ordering::Relaxed);
+    MK_PROBE[2].store(0, Ordering::Relaxed);
+    MK_PROBE[3].store(0, Ordering::Relaxed);
+    MK_PROBE[4].store(0, Ordering::Relaxed);
+    let dpi = drag_dpi();
+    let scale = |v: i32| dpi_px(v, dpi);
+    let radius = match MK_RADIUS.load(Ordering::Relaxed) {
+        r if r >= 0 => Some(r),
+        _ => None,
+    };
+    let spec = marker::MarkerSpec {
+        len: scale(MARK_LEN),
+        thickness: scale(MK_THICK.load(Ordering::Relaxed)).max(1),
+        gap: scale(MK_GAP.load(Ordering::Relaxed)),
+        radius: marker::marker_radius_px(radius, windows_11(), maximized, scale),
+    };
+    let Some(bmp) = marker_bitmap(spec, left, top, marker_color_ref()) else {
+        return;
+    };
+    let size = spec.size();
+    MK_SIZE.store(size, Ordering::Relaxed);
+    MK_PAD.store(spec.pad(), Ordering::Relaxed);
+    let (x, y) = marker::marker_origin(corner_x, corner_y, size, spec.pad(), left, top);
+    let hwnd = hwnd_from(raw);
+    let dc = marker_dc();
+    SelectObject(dc, HGDIOBJ(bmp.0));
+    let fade = MK_FADE.load(Ordering::Relaxed);
+    let start = if fade { 0 } else { marker_alpha() };
+    MK_ALPHA.store(start, Ordering::Relaxed);
+    MK_TARGET.store(marker_alpha(), Ordering::Relaxed);
+    marker_paint(
+        hwnd,
+        Some(POINT { x, y }),
+        Some(SIZE { cx: size, cy: size }),
+        start,
+    );
+    let _ = SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+    );
+    if fade {
+        SetTimer(hwnd, MARKER_FADE_TIMER, MARKER_FADE_STEP_MS, None);
+    } else {
+        let _ = KillTimer(hwnd, MARKER_FADE_TIMER);
+    }
+    if let Some(t0) = t0 {
+        MK_PROBE[1].store(t0.elapsed().as_micros() as u32, Ordering::Relaxed);
+    }
 }
 
-/// Position the L-bracket so its corner sits exactly on the dragged corner.
-/// Hook thread; Astur's own window (created on this thread), never a foreign
-/// one. `first` = the drag's first placement: only that one raises it topmost
-/// and shows it. Every later move is a plain move: the size depends only on
-/// DRAG_DPI, sampled once per drag, and re-asserting TOPMOST + SHOWWINDOW on
-/// every mouse move re-ran the z-order and show work for nothing.
-unsafe fn show_marker(corner_x: i32, corner_y: i32, left: bool, top: bool, first: bool) {
+/// Every later move of the drag: a plain move (the bitmap, its size and the
+/// z-order are set on show).
+unsafe fn move_marker(corner_x: i32, corner_y: i32, left: bool, top: bool) {
     let raw = MARKER_HWND.load(Ordering::Relaxed);
     if raw == 0 {
         return;
     }
-    let len = dpi_px(MARK_LEN, drag_dpi());
-    let x = if left { corner_x } else { corner_x - len };
-    let y = if top {
-        corner_y - dpi_px(MARK_TOP_LIFT, drag_dpi())
-    } else {
-        corner_y - len
-    };
-    let (after, flags) = if first {
-        (HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW)
-    } else {
-        (HWND::default(), SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE)
-    };
-    let _ = SetWindowPos(hwnd_from(raw), after, x, y, len, len, flags);
+    let t0 = probe_now();
+    let (x, y) = marker::marker_origin(
+        corner_x,
+        corner_y,
+        MK_SIZE.load(Ordering::Relaxed),
+        MK_PAD.load(Ordering::Relaxed),
+        left,
+        top,
+    );
+    let _ = SetWindowPos(
+        hwnd_from(raw),
+        HWND::default(),
+        x,
+        y,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+    );
+    if let Some(t0) = t0 {
+        let us = t0.elapsed().as_micros() as u32;
+        MK_PROBE[2].fetch_max(us, Ordering::Relaxed);
+        MK_PROBE[4].fetch_add(us, Ordering::Relaxed);
+        MK_PROBE[3].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
+/// Button-up: fade out, or hide at once when fading is off.
 unsafe fn hide_marker() {
     let raw = MARKER_HWND.load(Ordering::Relaxed);
-    if raw != 0 {
-        let _ = ShowWindow(hwnd_from(raw), SW_HIDE);
+    if raw == 0 {
+        return;
+    }
+    log_debug!(
+        "marker: frame {} us, first placement {} us ({}), {} moves, avg {} us, slowest {} us",
+        MK_PROBE[0].load(Ordering::Relaxed),
+        MK_PROBE[1].load(Ordering::Relaxed),
+        if MK_COLD.load(Ordering::Relaxed) {
+            "bitmap made"
+        } else {
+            "bitmap cached"
+        },
+        MK_PROBE[3].load(Ordering::Relaxed),
+        MK_PROBE[4].load(Ordering::Relaxed) / MK_PROBE[3].load(Ordering::Relaxed).max(1),
+        MK_PROBE[2].load(Ordering::Relaxed),
+    );
+    let hwnd = hwnd_from(raw);
+    if MK_FADE.load(Ordering::Relaxed) && MK_ALPHA.load(Ordering::Relaxed) > 0 {
+        MK_TARGET.store(0, Ordering::Relaxed);
+        SetTimer(hwnd, MARKER_FADE_TIMER, MARKER_FADE_STEP_MS, None);
+    } else {
+        let _ = KillTimer(hwnd, MARKER_FADE_TIMER);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// One fade tick (WM_TIMER on the marker window): step the opacity toward its
+/// target; at the target stop, and hide when it faded out.
+unsafe fn marker_fade_step(hwnd: HWND) {
+    let step = (marker_alpha() * MARKER_FADE_STEP_MS).div_ceil(MARKER_FADE_MS);
+    let cur = MK_ALPHA.load(Ordering::Relaxed);
+    let target = MK_TARGET.load(Ordering::Relaxed);
+    let next = if cur < target {
+        (cur + step).min(target)
+    } else {
+        cur.saturating_sub(step).max(target)
+    };
+    MK_ALPHA.store(next, Ordering::Relaxed);
+    marker_paint(hwnd, None, None, next);
+    if next == target {
+        let _ = KillTimer(hwnd, MARKER_FADE_TIMER);
+        if target == 0 {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
     }
 }
 
@@ -2476,10 +2791,12 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     let cy = (rect.top + rect.bottom) / 2;
                     let left = pt.x < cx;
                     let top = pt.y < cy;
-                    let corner_x = if left { rect.left } else { rect.right };
-                    let corner_y = if top { rect.top } else { rect.bottom };
-                    set_marker_shape(left, top);
-                    show_marker(corner_x, corner_y, left, top, true);
+                    // The marker sits on the visible frame, not the invisible resize
+                    // borders GetWindowRect includes (one DWM call per drag).
+                    let vis = marker_frame(hwnd, rect, drag_dpi());
+                    let corner_x = if left { vis.left } else { vis.right };
+                    let corner_y = if top { vis.top } else { vis.bottom };
+                    show_marker(corner_x, corner_y, left, top, IsZoomed(hwnd).as_bool());
                     let mut s = STATE.lock().unwrap();
                     s.mode = Mode::Resize;
                     s.generation = s.generation.wrapping_add(1);
@@ -2561,9 +2878,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     s.cur_y = y;
                     s.cur_w = w;
                     s.cur_h = h;
-                    let corner_x = if s.left { x } else { x + w };
-                    let corner_y = if s.top { y } else { y + h };
-                    show_marker(corner_x, corner_y, s.left, s.top, false);
+                    let (corner_x, corner_y) = marker_corner(x, y, w, h, s.left, s.top);
+                    move_marker(corner_x, corner_y, s.left, s.top);
                 }
                 Mode::None => {}
             }
@@ -14088,7 +14404,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         // from now on queues exactly one more refresh.
         Cmd::BarRefresh => bar_refresh_clear(&BAR_REFRESH_QUEUED),
         // All of it is the loop's tail: the border pass and update_bar.
-        Cmd::AccentChanged => {}
+        Cmd::AccentChanged => refresh_marker_style(&mgr.cfg),
         Cmd::RetileFor(h) => {
             // A minimise (this command's MINIMIZESTART) drops the window's
             // DWM surface: cold until it is placed on screen again.
@@ -21104,6 +21420,7 @@ fn apply_theme(cfg: &Config) {
         Ordering::Relaxed,
     );
     SYS_ACCENT.store(read_sys_accent(), Ordering::Relaxed);
+    refresh_marker_style(cfg);
     ACRYLIC_ON.store(cfg.acrylic, Ordering::Relaxed);
     LAUNCHER_ENABLED.store(cfg.launcher_enabled, Ordering::Relaxed);
     SYSMENU_ENABLED.store(cfg.system_menu_enabled, Ordering::Relaxed);
@@ -26438,12 +26755,11 @@ fn main() {
             Vec::new(),
         );
 
-        // Red, click-through, topmost corner-marker overlay.
-        let brush = CreateSolidBrush(COLORREF(0x000000FF)); // 0x00BBGGRR -> red
+        // Click-through, topmost corner-marker overlay: UpdateLayeredWindow
+        // paints the arc bitmap (marker.rs); no class brush.
         let wc = WNDCLASSW {
             lpfnWndProc: Some(marker_wndproc),
             hInstance: hinst,
-            hbrBackground: brush,
             lpszClassName: w!("astur_marker"),
             ..Default::default()
         };
@@ -26487,7 +26803,6 @@ fn main() {
             None,
         )
         .expect("CreateWindowExW failed");
-        let _ = SetLayeredWindowAttributes(marker, COLORREF(0), 200, LWA_ALPHA);
         MARKER_HWND.store(marker.0 as isize, Ordering::Relaxed);
         // Explorer broadcasts "TaskbarCreated" when it (re)starts; the marker
         // resets the wallpaper source cache on it. It is a registered message
@@ -26667,7 +26982,7 @@ fn main() {
         println!("  Alt below = the main key: Left Alt unless main_key in astur.conf");
         println!("  says win, alt, ctrl+win or capslock.");
         println!("  Alt + left-drag  = move window (drops back into the tiling)");
-        println!("  Alt + right-drag = resize nearest corner (red bracket)");
+        println!("  Alt + right-drag = resize nearest corner (corner marker)");
         println!("  --- tiling ---");
         println!("  Alt+T          = toggle tiling on/off (keeps workspaces)");
         println!("  Alt+J / Alt+K  = focus next / previous window");

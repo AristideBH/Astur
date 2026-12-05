@@ -46,6 +46,23 @@ pub struct HotkeyDef {
 /// The shipped `focused_border`, #66AAFF (COLORREF).
 pub const DEFAULT_FOCUSED_BORDER: u32 = 0x00FF_AA66;
 
+/// Colour of the resize corner marker (`resize_marker_color`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MarkerColor {
+    /// Follows the accent (`accent_source`): the default.
+    Accent,
+    /// Fixed light / dark, whatever the theme.
+    Light,
+    Dark,
+    /// A colour of the user's own (COLORREF 0x00BBGGRR).
+    Custom(u32),
+}
+
+/// Bounds of the resize-marker numeric keys (px at 100 % scaling).
+pub const MARKER_THICKNESS_MAX: i32 = 12;
+pub const MARKER_GAP_MAX: i32 = 24;
+pub const MARKER_RADIUS_MAX: i32 = 32;
+
 /// Runtime configuration, loaded from astur.conf + navbar.conf at startup.
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -231,6 +248,12 @@ pub struct Config {
     pub theme: String,         // popup palette: dark | light | auto (follows Windows)
     pub accent_windows: bool,  // accent_source = windows: colours left alone take it
     pub acrylic: bool,         // experimental acrylic blur behind the popups
+    pub marker_color: MarkerColor, // resize corner marker: accent | light | dark | #hex
+    pub marker_radius: Option<i32>, // marker arc radius in px; None = follow the window (auto)
+    pub marker_thickness: i32, // marker stroke width (px)
+    pub marker_gap: i32,       // marker distance from the visible window edge (px)
+    pub marker_fade: bool,     // marker fades in and out
+    pub marker_opacity: i32,   // marker opacity, percent
     pub bar_floating: bool,    // detached rounded bar (margins from the screen edges)
     pub bar_margin: i32,       // gap between a floating bar and the screen edges (px)
     pub bar_radius: i32,       // floating-bar corner radius (px)
@@ -1385,6 +1408,12 @@ impl Config {
             theme: "dark".to_string(),
             accent_windows: false,
             acrylic: false,
+            marker_color: MarkerColor::Accent,
+            marker_radius: None,
+            marker_thickness: 3,
+            marker_gap: 2,
+            marker_fade: true,
+            marker_opacity: 90,
             bar_floating: false,
             bar_margin: 8,
             bar_radius: 12,
@@ -1873,6 +1902,27 @@ accent_source = astur
 # look). Uses an undocumented Windows API; if popups render oddly, turn it off.
 # bool
 acrylic = false
+
+# The corner marker shown while you resize a window (main key + right-drag):
+# a rounded arc on the corner you hold.
+# Colour: accent follows accent_source; light / dark are fixed; or #RRGGBB.
+# values: accent | light | dark | #RRGGBB
+resize_marker_color = accent
+# Arc radius in px: auto follows the window's own corner (8 px on Windows 11,
+# none on Windows 10 or a maximised window), or a number to force it.
+# values: auto | 0-32
+resize_marker_radius = auto
+# Stroke width and distance from the window's visible edge, px at 100 % scale.
+# A negative gap puts the arc outside the window edge.
+# values: 1-12 / -24..24
+resize_marker_thickness = 3
+resize_marker_gap = 2
+# Fade the marker in and out.
+# bool
+resize_marker_fade = true
+# How solid the marker is, in percent.
+# values: 10-100
+resize_marker_opacity = 90
 # Popup typography and geometry. See the pixel note at the top of this file.
 popup_font_name = Segoe UI
 popup_font_size = 18
@@ -2081,7 +2131,7 @@ extra_hotkeys = ALT+GRAVE|scratchpad|
 #             screen, a UAC prompt) it still toggles; press it there again.
 main_key = lalt
 #   Alt + left-drag      move window under cursor (drops back into the tiling)
-#   Alt + right-drag     resize nearest corner (red bracket marker)
+#   Alt + right-drag     resize nearest corner (corner marker)
 #   Alt+T                toggle tiling on/off (floating mode; workspaces kept)
 #   Alt+J / Alt+K        focus next / previous window in the stack
 #   Alt+Shift+J / K      swap window order in the stack
@@ -3660,6 +3710,43 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                 }
             }
             "acrylic" => c.acrylic = parse_bool(v),
+            "resize_marker_color" => {
+                let m = v.trim().to_ascii_lowercase();
+                match m.as_str() {
+                    "accent" => c.marker_color = MarkerColor::Accent,
+                    "light" => c.marker_color = MarkerColor::Light,
+                    "dark" => c.marker_color = MarkerColor::Dark,
+                    _ => {
+                        if let Some(rgb) = parse_hex(v) {
+                            c.marker_color = MarkerColor::Custom(rgb);
+                        }
+                    }
+                }
+            }
+            "resize_marker_radius" => {
+                let m = v.trim().to_ascii_lowercase();
+                if m == "auto" {
+                    c.marker_radius = None;
+                } else if let Ok(n) = m.parse::<i32>() {
+                    c.marker_radius = Some(n.clamp(0, MARKER_RADIUS_MAX));
+                }
+            }
+            "resize_marker_thickness" => {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    c.marker_thickness = n.clamp(1, MARKER_THICKNESS_MAX);
+                }
+            }
+            "resize_marker_gap" => {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    c.marker_gap = n.clamp(-MARKER_GAP_MAX, MARKER_GAP_MAX);
+                }
+            }
+            "resize_marker_fade" => c.marker_fade = parse_bool(v),
+            "resize_marker_opacity" => {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    c.marker_opacity = n.clamp(10, 100);
+                }
+            }
             "floating" | "bar_floating" => c.bar_floating = parse_bool(v),
             "margin" | "bar_margin" => {
                 if let Ok(n) = v.parse::<i32>() {
@@ -4064,6 +4151,12 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         theme,
         accent_windows,
         acrylic,
+        marker_color,
+        marker_radius,
+        marker_thickness,
+        marker_gap,
+        marker_fade,
+        marker_opacity,
         bar_floating,
         bar_margin,
         bar_radius,
@@ -4128,6 +4221,8 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(style: focused_border_accent, accent_windows);
     diff!(bar: accent_windows);
     diff!(live: accent_windows);
+    // The resize marker is read where it is drawn (at the next resize drag).
+    diff!(live: marker_color, marker_radius, marker_thickness, marker_gap, marker_fade, marker_opacity);
     // wp_publish: whether any animation reads the wallpaper cache.
     diff!(anim: animations, animation_ms, workspace_slide, workspace_anim, window_anim);
     // Everything the bar draws. Snapshot fields (colours, formats, zones)
@@ -5878,6 +5973,7 @@ outer_gap = 4
             "true",
             "false",
             "3",
+            "5",
             "0.33",
             "#123456",
             "per_monitor",
@@ -6489,6 +6585,87 @@ focused_border = #xyz",
         );
         assert!(!c.focused_border_accent);
         assert_eq!(c.focused_border, 0x0033_2211);
+    }
+
+    #[test]
+    fn resize_marker_defaults_and_parsing() {
+        let d = Config::defaults();
+        assert_eq!(d.marker_color, MarkerColor::Accent);
+        assert_eq!(d.marker_radius, None);
+        assert_eq!((d.marker_thickness, d.marker_gap), (3, 2));
+        assert!(d.marker_fade);
+        assert_eq!(d.marker_opacity, 90);
+        assert_eq!(parse_text("").marker_color, MarkerColor::Accent, "absent");
+
+        assert_eq!(
+            parse_text("resize_marker_color = Light").marker_color,
+            MarkerColor::Light
+        );
+        assert_eq!(
+            parse_text("resize_marker_color = dark").marker_color,
+            MarkerColor::Dark
+        );
+        assert_eq!(
+            parse_text("resize_marker_color = #112233").marker_color,
+            MarkerColor::Custom(0x0033_2211)
+        );
+        assert_eq!(
+            parse_text("resize_marker_color = #112233\nresize_marker_color = pink").marker_color,
+            MarkerColor::Custom(0x0033_2211),
+            "garbage keeps the previous value"
+        );
+
+        assert_eq!(
+            parse_text("resize_marker_radius = 6").marker_radius,
+            Some(6)
+        );
+        assert_eq!(
+            parse_text("resize_marker_radius = 6\nresize_marker_radius = auto").marker_radius,
+            None
+        );
+        assert_eq!(
+            parse_text("resize_marker_radius = 99").marker_radius,
+            Some(32)
+        );
+        assert_eq!(
+            parse_text("resize_marker_radius = -3").marker_radius,
+            Some(0)
+        );
+        assert_eq!(parse_text("resize_marker_radius = x").marker_radius, None);
+
+        assert_eq!(
+            parse_text("resize_marker_thickness = 0").marker_thickness,
+            1
+        );
+        assert_eq!(
+            parse_text("resize_marker_thickness = 99").marker_thickness,
+            12
+        );
+        assert_eq!(parse_text("resize_marker_gap = 99").marker_gap, 24);
+        assert_eq!(parse_text("resize_marker_gap = 0").marker_gap, 0);
+        assert_eq!(
+            parse_text("resize_marker_gap = -5").marker_gap,
+            -5,
+            "outside"
+        );
+        assert_eq!(parse_text("resize_marker_gap = -99").marker_gap, -24);
+        assert!(!parse_text("resize_marker_fade = false").marker_fade);
+        assert_eq!(parse_text("resize_marker_opacity = 40").marker_opacity, 40);
+        assert_eq!(parse_text("resize_marker_opacity = 0").marker_opacity, 10);
+        assert_eq!(
+            parse_text("resize_marker_opacity = 500").marker_opacity,
+            100
+        );
+    }
+
+    #[test]
+    fn resize_marker_keys_reload_live() {
+        let old = Config::defaults();
+        let mut new = old.clone();
+        new.marker_thickness = 5;
+        let g = reload_groups(&old, &new);
+        assert!(g.live);
+        assert!(!g.wm && !g.bar && !g.style);
     }
 
     #[test]
