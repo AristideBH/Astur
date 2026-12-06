@@ -1179,6 +1179,31 @@ fn last_sent_forget(h: isize) {
     }
 }
 
+/// The effective DPI of the screen `h` is on.
+unsafe fn screen_dpi(h: HWND) -> u32 {
+    monitor_dpi(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize)
+}
+
+/// The effective DPI of the screen `h` is on and of the one `target` is on.
+unsafe fn dpi_across(h: HWND, target: &RECT) -> (u32, u32) {
+    (
+        screen_dpi(h),
+        monitor_dpi(MonitorFromRect(target, MONITOR_DEFAULTTONEAREST).0 as isize),
+    )
+}
+
+/// How many times a placement is sent. A window that crosses to a screen of
+/// another scale gets WM_DPICHANGED while it moves there, and applies its own
+/// rescaled size over the one asked: it lands in place at the wrong size. A
+/// second, identical request, queued behind the first, finds it there.
+fn placement_sends(from_dpi: u32, to_dpi: u32) -> usize {
+    if from_dpi == to_dpi {
+        1
+    } else {
+        2
+    }
+}
+
 /// Move a window with no activation/zorder side effects (instant tile placement
 /// and the workspace-slide reveal). Posted when async placement is on. Skipped
 /// when the window is already at `r` (placement_unchanged): each move wakes
@@ -1205,19 +1230,22 @@ unsafe fn set_pos_raw(h: isize, r: RECT) {
         // the live half keeps the next placement from being skipped.
         sent.insert(h, r);
     }
-    SWP_CALLS.fetch_add(1, Ordering::Relaxed);
-    let _ = SetWindowPos(
-        hwnd_from(h),
-        None,
-        r.left,
-        r.top,
-        r.right - r.left,
-        r.bottom - r.top,
-        foreign_swp_flags(
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
-            ASYNC_WINDOW_POS.load(Ordering::Relaxed),
-        ),
-    );
+    let (from, to) = dpi_across(hwnd_from(h), &r);
+    for _ in 0..placement_sends(from, to) {
+        SWP_CALLS.fetch_add(1, Ordering::Relaxed);
+        let _ = SetWindowPos(
+            hwnd_from(h),
+            None,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            foreign_swp_flags(
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
+                ASYNC_WINDOW_POS.load(Ordering::Relaxed),
+            ),
+        );
+    }
 }
 
 // Set by the keyboard hook while the reserved main key (MAIN_VK: Left Alt or
@@ -5256,11 +5284,12 @@ fn scroll_action(name: &str) -> Option<Cmd> {
 
 /// One physical display: its own workspaces, tiled on its own work area.
 struct Monitor {
-    hmon: isize,     // HMONITOR (raw) — identity across enumerations
-    full: RECT,      // whole monitor (rcMonitor): off-screen tests need it, not the work area
-    base_work: RECT, // taskbar-excluded area, before the bar is subtracted
-    work_area: RECT, // tiling area (base_work minus the status bar)
-    gaps: [i32; 4],  // outer gap per edge (top, right, bottom, left), set by reserve_bar
+    hmon: isize,      // HMONITOR (raw) — identity across enumerations
+    full: RECT,       // whole monitor (rcMonitor): off-screen tests need it, not the work area
+    base_work: RECT,  // taskbar-excluded area, before the bar is subtracted
+    work_area: RECT,  // tiling area (base_work minus the status bar)
+    unreserved: RECT, // work_area before an external bar's reservation (reserve_bar)
+    gaps: [i32; 4],   // outer gap per edge (top, right, bottom, left), set by reserve_bar
     workspaces: Vec<Workspace>,
     active: usize, // index of the currently-shown workspace
 }
@@ -5276,6 +5305,7 @@ impl Monitor {
             full: work_area,
             base_work: work_area,
             work_area,
+            unreserved: work_area,
             gaps: [0; 4],
             workspaces,
             active: 0,
@@ -5316,6 +5346,9 @@ struct Manager {
     /// pruned on destroy (Cmd::Remove), kept across a close-to-tray hide.
     /// Stored fitted to the tile area (natural_store). Not persisted.
     natural: HashMap<isize, (i32, i32)>,
+    /// Screen edges a workspace-server client's own bar holds (`command
+    /// reserve`); not persisted. See reserve_bar.
+    reserved: Vec<yasb::Reservation>,
 }
 
 impl Manager {
@@ -6065,10 +6098,12 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
     // SetWindowPos can land between them (back-to-back retiles in an Add
     // burst, a drop's commit then its retile), and the "insets" are then the
     // move distance: the window would sit that far off its tile until the next
-    // retile. Such a pair is re-read once (the move has landed by then);
-    // still implausible, the target is used uncorrected, a few px off at worst.
+    // retile. Such a pair is re-read once (the move has landed by then), as is
+    // one whose window changed scale meanwhile; still unusable, the target is
+    // used uncorrected, a few px off at worst.
     let max = dpi_px(BORDER_INSET_MAX, border_dpi(hwnd));
     for _ in 0..2 {
+        let before = screen_dpi(hwnd);
         let mut wr = RECT::default();
         if GetWindowRect(hwnd, &mut wr).is_err() {
             return target;
@@ -6076,13 +6111,17 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
         let Some(fr) = frame_bounds(hwnd) else {
             return target;
         };
-        if let Some((lp, tp, rp, bp)) = bounded_insets(
+        let insets = bounded_insets(
             fr.left - wr.left,
             fr.top - wr.top,
             wr.right - fr.right,
             wr.bottom - fr.bottom,
             max,
-        ) {
+        );
+        // The frame the window will have where it lands.
+        let (after, to) = dpi_across(hwnd, &target);
+        if let Some(insets) = insets_at_one_scale(insets, before, after) {
+            let (lp, tp, rp, bp) = rescaled_insets(insets, before, to);
             return RECT {
                 left: target.left - lp,
                 top: target.top - tp,
@@ -6106,7 +6145,7 @@ unsafe fn adjust_for_border(hwnd: HWND, target: RECT) -> RECT {
         };
         if first {
             log_debug!(
-                "border insets of {:#x} out of 0..={max} px; placed uncorrected",
+                "border insets of {:#x} unusable (0..={max} px, one scale); placed uncorrected",
                 hwnd.0 as isize
             );
         }
@@ -6143,6 +6182,25 @@ const BORDER_REJECTED_CAP: usize = 1024;
 unsafe fn border_dpi(hwnd: HWND) -> u32 {
     let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     window_dpi(hwnd).max(monitor_dpi(mon.0 as isize))
+}
+
+/// `insets`, if the window was on a screen of one scale (`before`, `after`)
+/// while they were read: a posted move landing in between leaves unknown which
+/// scale they are at.
+fn insets_at_one_scale(
+    insets: Option<(i32, i32, i32, i32)>,
+    before: u32,
+    after: u32,
+) -> Option<(i32, i32, i32, i32)> {
+    insets.filter(|_| before == after)
+}
+
+/// Border insets measured at `from` DPI, as the same window draws them at
+/// `to`, rounded to the nearest pixel.
+fn rescaled_insets(insets: (i32, i32, i32, i32), from: u32, to: u32) -> (i32, i32, i32, i32) {
+    let (from, to) = (from.max(1) as i32, to as i32);
+    let at = |v: i32| (v * to + from / 2) / from;
+    (at(insets.0), at(insets.1), at(insets.2), at(insets.3))
 }
 
 /// The border insets (left, top, right, bottom) when every one is a plausible
@@ -6252,7 +6310,9 @@ fn distribute_workspaces(
 /// Recompute every monitor's tiling work area from its base (taskbar-excluded)
 /// area, leaving room for the status bar so tiled windows never sit under it.
 /// Idempotent — safe to call again on config reload.
-unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config) {
+/// `reserved` are an external bar's strips, kept out of the tiling area while
+/// the workspace server that holds them runs.
+unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config, reserved: &[yasb::Reservation]) {
     let primary = primary_index(monitors);
     let mask = cfg.bar_monitor_mask();
     for (index, m) in monitors.iter_mut().enumerate() {
@@ -6283,6 +6343,59 @@ unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config) {
                 m.work_area.top += reserved;
             }
         }
+        m.unreserved = m.work_area;
+        if !cfg.workspace_server() {
+            continue;
+        }
+        // Measured from the screen's edge, so a strip Windows already keeps
+        // (taskbar, appbar) is not counted twice.
+        for r in reserved.iter().filter(|r| r.monitor == m.hmon) {
+            let (full, area) = (m.full, &mut m.work_area);
+            match r.edge {
+                0 => area.top = area.top.max(full.top + r.size),
+                1 => area.right = area.right.min(full.right - r.size),
+                2 => area.bottom = area.bottom.min(full.bottom - r.size),
+                _ => area.left = area.left.max(full.left + r.size),
+            }
+        }
+    }
+}
+
+/// Where a workspace switch slides: the tiling area, which leaves a
+/// reserved bar still. With a maximized window on either side the bar is
+/// covered or gone, and the slide takes its strip too.
+fn slide_area(m: &Monitor, maximized: bool) -> RECT {
+    if maximized {
+        m.unreserved
+    } else {
+        m.work_area
+    }
+}
+
+/// The clients' reservations changed: move what they move. The first changed
+/// monitor glides (the focused one when it is one), the others place at once.
+unsafe fn set_reserved(mgr: &mut Manager, reserved: Vec<yasb::Reservation>) {
+    mgr.reserved = reserved;
+    let before: Vec<RECT> = mgr.monitors.iter().map(|m| m.work_area).collect();
+    reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
+    let mut changed: Vec<usize> = (0..mgr.monitors.len())
+        .filter(|&mi| mgr.monitors[mi].work_area != before[mi])
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    snap_clear();
+    cold_clear();
+    wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, false);
+    log_monitors(mgr);
+    ensure_visible_all(mgr);
+    changed.sort_by_key(|&mi| mi == mgr.focused_mon);
+    let last = changed.pop();
+    for mi in changed {
+        retile_monitor_opts(mgr, mi, true);
+    }
+    if let Some(mi) = last {
+        retile_monitor(mgr, mi);
     }
 }
 
@@ -12687,7 +12800,13 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     let hmon = mgr.monitors[mi].hmon;
     // Slide region = the tiling work area, NOT the full monitor. This excludes the
     // navbar, so the bar stays pinned above the slide instead of moving with it.
-    let full = mgr.monitors[mi].work_area;
+    let maximized = [old, n].iter().any(|&wi| {
+        mgr.monitors[mi].workspaces[wi]
+            .windows
+            .iter()
+            .any(|&h| IsZoomed(hwnd_from(h)).as_bool())
+    });
+    let full = slide_area(&mgr.monitors[mi], maximized);
     let (w, h) = (full.right - full.left, full.bottom - full.top);
 
     // Empty to empty: nothing but wallpaper would move, so no capture, no
@@ -12964,7 +13083,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
             }
         }
     }
-    reserve_bar(&mut fresh, &mgr.cfg);
+    reserve_bar(&mut fresh, &mgr.cfg, &mgr.reserved);
     mgr.monitors = fresh;
     mgr.primary = primary;
     // New monitors / work areas: new crop targets, every old crop stale.
@@ -13103,7 +13222,7 @@ unsafe fn refresh_work_areas(mgr: &mut Manager) {
     // Cached snapshots show the old layout (cold ones the old tile sizes).
     snap_clear();
     cold_clear();
-    reserve_bar(&mut mgr.monitors, &mgr.cfg);
+    reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
     wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, false);
     log_monitors(mgr);
     ensure_visible_all(mgr);
@@ -14124,7 +14243,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 // A lower count folds removed workspaces into workspace 0,
                 // and can make it the active one: their visibility flips.
                 normalize_visibility(mgr);
-                reserve_bar(&mut mgr.monitors, &mgr.cfg);
+                reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
             }
             if g.wm || g.anim {
                 // Bar height and the animation settings may have changed: new
@@ -20239,7 +20358,7 @@ fn manager_loop(cfg: Config) {
                 monitor.active = active.min(monitor.workspaces.len().saturating_sub(1));
             }
         }
-        reserve_bar(&mut monitors, &cfg);
+        reserve_bar(&mut monitors, &cfg, &[]);
         let mut m = Manager {
             monitors,
             focused_mon: primary,
@@ -20248,6 +20367,7 @@ fn manager_loop(cfg: Config) {
             cfg,
             pending_launch_mon: 0,
             natural: HashMap::new(),
+            reserved: Vec::new(),
         };
         log_monitors(&m);
         assign_existing_windows(&mut m);
@@ -25866,6 +25986,14 @@ unsafe fn tray_icon() -> HICON {
 /// "TaskbarCreated" as the tray window knows it (setup_tray).
 static TRAY_TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 
+/// Destroy a `tray_icon` the shell has copied. The stock fallback is shared
+/// and not ours to destroy.
+unsafe fn tray_icon_free(icon: HICON) {
+    if LoadIconW(None, IDI_APPLICATION).ok() != Some(icon) {
+        let _ = DestroyIcon(icon);
+    }
+}
+
 unsafe fn tray_add(hwnd: HWND) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -25880,6 +26008,8 @@ unsafe fn tray_add(hwnd: HWND) {
         nid.szTip[i] = c;
     }
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    // The shell keeps its own copy.
+    tray_icon_free(nid.hIcon);
 }
 
 /// Swap the tray icon for the one the current taskbar theme asks for.
@@ -25894,7 +26024,7 @@ unsafe fn tray_retheme(hwnd: HWND) {
     };
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     // The shell keeps its own copy.
-    let _ = DestroyIcon(nid.hIcon);
+    tray_icon_free(nid.hIcon);
 }
 
 /// Runs `changed` after every write to a value of `key` (under HKCU), for
@@ -25950,17 +26080,60 @@ fn windows_accent_worker() {
     });
 }
 
-/// `tray_add` on its own thread, for the tray window's own messages:
+/// Requests for a job that one worker at a time serves: any number made while
+/// it runs add up to one more run.
+struct Coalesce(AtomicU32);
+
+impl Coalesce {
+    const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// Records a request. True: no worker is serving, so the caller starts one.
+    fn request(&self) -> bool {
+        self.0.fetch_add(1, Ordering::AcqRel) == 0
+    }
+
+    /// The worker: runs `job` until no request has arrived during a run.
+    fn run(&self, mut job: impl FnMut()) {
+        loop {
+            let seen = self.0.load(Ordering::Acquire);
+            job();
+            if self.0.fetch_sub(seen, Ordering::AcqRel) == seen {
+                return;
+            }
+        }
+    }
+
+    /// No worker could be started: forget the requests.
+    fn abandon(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+static TRAY_READDS: Coalesce = Coalesce::new();
+
+/// `tray_add` on a worker thread, for the tray window's own messages:
 /// Shell_NotifyIconW waits for the taskbar to answer, and this window lives on
 /// the main thread, which pumps the low-level hooks. A taskbar that has only
-/// just started may be slow, and Windows drops hooks that stall.
+/// just started may be slow, and Windows drops hooks that stall. Elevated, any
+/// process can send those messages: one worker however many arrive, and none
+/// if the thread cannot start, never an add on this thread.
 unsafe fn tray_add_async(hwnd: HWND) {
+    if !TRAY_READDS.request() {
+        return;
+    }
     let raw = hwnd.0 as isize;
     let spawned = std::thread::Builder::new()
         .name("tray-add".to_string())
-        .spawn(move || unsafe { tray_add(hwnd_from(raw)) });
+        .spawn(move || TRAY_READDS.run(|| unsafe { tray_add(hwnd_from(raw)) }));
     if spawned.is_err() {
-        tray_add(hwnd);
+        TRAY_READDS.abandon();
+        // With no log worker yet, logging would start one, and `spawn_named`
+        // panics when it cannot.
+        if LOG_WORKER.get().is_some() {
+            log_error!("cannot start a thread to add the tray icon again");
+        }
     }
 }
 
@@ -27053,6 +27226,26 @@ mod tests {
         assert!(!tray_readd_msg(0, 0), "unregistered: WM_NULL is not it");
     }
 
+    /// Any process may send the elevated tray window TaskbarCreated: however
+    /// many arrive, one worker runs, and one that arrives mid-add runs again.
+    #[test]
+    fn tray_readds_share_one_worker_and_lose_no_request() {
+        let readds = Coalesce::new();
+        assert!(readds.request(), "idle: start a worker");
+        assert!(!readds.request(), "one is already running");
+        let mut runs = 0;
+        readds.run(|| {
+            runs += 1;
+            if runs == 1 {
+                assert!(!readds.request(), "mid-add: no second worker");
+            }
+        });
+        assert_eq!(runs, 2);
+        assert!(readds.request(), "the worker has left");
+        readds.abandon();
+        assert!(readds.request(), "a failed spawn must not wedge the guard");
+    }
+
     #[test]
     fn a_popup_refused_for_the_other_leaves_its_flag_clear() {
         // The only test that touches LAUNCHER_OPEN / SYSMENU_OPEN (#23).
@@ -27219,6 +27412,28 @@ mod tests {
             foreign_swp_flags(park, true).0 & !SWP_ASYNCWINDOWPOS.0,
             park.0
         );
+    }
+
+    #[test]
+    fn a_placement_onto_another_scale_is_sent_twice() {
+        assert_eq!(placement_sends(168, 96), 2, "the app rescales on the way");
+        assert_eq!(placement_sends(96, 168), 2);
+        assert_eq!(placement_sends(168, 168), 1);
+    }
+
+    #[test]
+    fn border_insets_follow_a_window_to_its_new_scale() {
+        assert_eq!(rescaled_insets((12, 0, 12, 12), 168, 96), (7, 0, 7, 7));
+        assert_eq!(rescaled_insets((7, 0, 7, 7), 96, 168), (12, 0, 12, 12));
+        assert_eq!(rescaled_insets((7, 1, 7, 7), 96, 96), (7, 1, 7, 7));
+    }
+
+    #[test]
+    fn insets_measured_across_a_scale_change_are_not_used() {
+        let seen = Some((12, 0, 12, 12));
+        assert_eq!(insets_at_one_scale(seen, 168, 168), seen);
+        assert_eq!(insets_at_one_scale(seen, 168, 96), None, "landed mid-read");
+        assert_eq!(insets_at_one_scale(None, 168, 168), None);
     }
 
     #[test]
@@ -28801,6 +29016,7 @@ mod tests {
             cfg: Config::defaults(),
             pending_launch_mon: 0,
             natural: HashMap::new(),
+            reserved: Vec::new(),
         }
     }
 

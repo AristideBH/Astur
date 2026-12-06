@@ -20,6 +20,76 @@ const MAX_CLIENTS: usize = 16;
 const IO_TICK: Duration = Duration::from_millis(16);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
+const KEEP_CURSOR: &str = "--keep-cursor";
+/// A client's bar keeps this much of one screen edge: tiling and the
+/// workspace slide stop before it. Maximized windows still take the screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Reservation {
+    pub monitor: isize,
+    /// Index into EDGES, in outer-gap order.
+    pub edge: usize,
+    /// Physical px from the screen's edge. Zero releases it.
+    pub size: i32,
+}
+
+pub(super) const EDGES: [&str; 4] = ["top", "right", "bottom", "left"];
+
+/// How long a reservation outlives its client's connection: a bar that
+/// reloads or restarts declares it again, and no window moves.
+const RELEASE_GRACE: Duration = Duration::from_secs(10);
+
+/// What the clients hold between them.
+#[derive(Default)]
+struct Held {
+    /// Reservations whose client went, with the time they lapse.
+    orphans: Vec<(Reservation, Instant)>,
+    /// The last set handed to the manager.
+    applied: Vec<Reservation>,
+}
+
+fn same_strip(a: &Reservation, b: &Reservation) -> bool {
+    (a.monitor, a.edge) == (b.monitor, b.edge)
+}
+
+/// Put `new` in a client's list, in place of what it had for that strip. A
+/// release stays listed, so that it also ends an orphan of the strip.
+fn declare(own: &mut Vec<Reservation>, new: Reservation) {
+    own.retain(|r| !same_strip(r, &new));
+    own.push(new);
+}
+
+impl Held {
+    fn orphan(&mut self, lost: &[Reservation], now: Instant) {
+        for new in lost.iter().filter(|r| r.size > 0) {
+            self.orphans.retain(|(r, _)| !same_strip(r, new));
+            self.orphans.push((*new, now + RELEASE_GRACE));
+        }
+    }
+
+    /// The set to apply, given what connected clients declare, when it differs
+    /// from the last one. A declaration ends the orphan of its strip.
+    fn settle(&mut self, live: &[Reservation], now: Instant) -> Option<Vec<Reservation>> {
+        self.orphans
+            .retain(|(r, until)| now < *until && !live.iter().any(|l| same_strip(l, r)));
+        let mut all: Vec<Reservation> = Vec::new();
+        for new in live
+            .iter()
+            .chain(self.orphans.iter().map(|(r, _)| r))
+            .filter(|r| r.size > 0)
+        {
+            match all.iter_mut().find(|r| same_strip(r, new)) {
+                Some(r) => r.size = r.size.max(new.size),
+                None => all.push(*new),
+            }
+        }
+        all.sort_by_key(|r| (r.monitor, r.edge));
+        (all != self.applied).then(|| {
+            self.applied.clone_from(&all);
+            all
+        })
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Focus {
     Workspace {
@@ -37,6 +107,14 @@ pub(super) enum Focus {
         target: Option<(isize, usize)>,
         layout: String,
     },
+    /// A focus action asked with `--keep-cursor`: cursor_follows_focus does
+    /// not move the pointer for it. For clicks and wheels on an external bar.
+    KeepCursor(Box<Focus>),
+    /// One client's declaration. The server keeps it; the manager sees only
+    /// `Reserved`.
+    Reserve(Reservation),
+    /// Everything the clients hold now.
+    Reserved(Vec<Reservation>),
 }
 
 #[derive(Default)]
@@ -218,6 +296,21 @@ impl Snapshot {
         )
     }
 
+    /// `command reserve`'s arguments, for a monitor of this model. A strip is
+    /// at most half the screen across it.
+    fn reservation(&self, monitor: &str, edge: &str, size: &str) -> Option<Reservation> {
+        let monitor: isize = monitor.parse().ok()?;
+        let [_, _, width, height] = self.monitors.iter().find(|m| m.handle == monitor)?.rect;
+        let edge = EDGES.iter().position(|e| *e == edge)?;
+        let across = if edge % 2 == 0 { height } else { width };
+        let size: i32 = size.parse().ok()?;
+        (0..=across / 2).contains(&size).then_some(Reservation {
+            monitor,
+            edge,
+            size,
+        })
+    }
+
     fn monitors_json(&self) -> Value {
         let monitors: Vec<_> = self
             .monitors
@@ -261,8 +354,11 @@ impl Snapshot {
                 "tiling": self.tiling, "children": workspaces})
             })
             .collect();
-        // Astur's own field, like the ones on monitors and workspaces.
-        json!({"monitors": monitors, "layout_cycle": self.cycle()})
+        // Astur's own fields, like the ones on monitors and workspaces.
+        // `focus_flags` and `reserve_edges`: what this build takes, so that a
+        // widget sends neither to GlazeWM or to an older Astur, which refuse.
+        json!({"monitors": monitors, "layout_cycle": self.cycle(),
+            "focus_flags": [KEEP_CURSOR], "reserve_edges": EDGES})
     }
 }
 
@@ -309,10 +405,18 @@ pub(super) fn layouts_reply() -> String {
 /// Runs only on the manager. Relative commands resolve here so rapid scroll
 /// commands accumulate, instead of all targeting the same stale snapshot.
 pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
+    // Before the gate: an emptied set must reach a manager that just turned
+    // the server off.
+    let focus = match focus {
+        Focus::Reserved(all) => return super::set_reserved(mgr, all),
+        other => other,
+    };
     if !mgr.cfg.workspace_server() || mgr.monitors.is_empty() {
         return;
     }
     let target = match focus {
+        Focus::KeepCursor(inner) => return keeping_cursor(mgr, |mgr| focus_workspace(mgr, *inner)),
+        Focus::Reserve(_) | Focus::Reserved(_) => None,
         Focus::Layout { target, layout } => return change_layout(mgr, target, &layout),
         Focus::Workspace { monitor, index } => mgr
             .mon_by_hmon(monitor)
@@ -333,6 +437,15 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
     if let Some((mi, wi)) = target {
         super::show_workspace(mgr, mi, wi);
     }
+}
+
+/// Run `action` with cursor_follows_focus off, as the scroll wheel does: the
+/// pointer stays where the hand put it.
+fn keeping_cursor<T>(mgr: &mut Manager, action: impl FnOnce(&mut Manager) -> T) -> T {
+    let follow = std::mem::replace(&mut mgr.cfg.cursor_follows_focus, false);
+    let result = action(mgr);
+    mgr.cfg.cursor_follows_focus = follow;
+    result
 }
 
 unsafe fn change_layout(mgr: &mut Manager, target: Option<(isize, usize)>, layout: &str) {
@@ -389,7 +502,19 @@ fn dispatch(
     subscribed: &mut bool,
     enqueue: &mut impl FnMut(Focus),
 ) -> Message {
-    let parts: Vec<_> = command.split_whitespace().collect();
+    let mut parts: Vec<_> = command.split_whitespace().collect();
+    // Astur's own option, last on any `command focus` form.
+    let keep = matches!(parts[..], ["command", "focus", .., KEEP_CURSOR]);
+    if keep {
+        parts.pop();
+    }
+    let mut focus = |f: Focus| {
+        enqueue(if keep {
+            Focus::KeepCursor(Box::new(f))
+        } else {
+            f
+        })
+    };
     let result = match parts.as_slice() {
         ["query", "monitors"] => Ok(monitors.clone()),
         // Other names (YASB 3 adds window_managed, monitor_added and more) are
@@ -405,8 +530,8 @@ fn dispatch(
             Ok(json!({}))
         }
         ["command", "focus", "--workspace", name] => match snapshot.workspace(name) {
-            Some(focus) => {
-                enqueue(focus);
+            Some(target) => {
+                focus(target);
                 Ok(json!({}))
             }
             None => Err("unknown workspace"),
@@ -421,7 +546,7 @@ fn dispatch(
             };
             match cycle {
                 Some((delta, on_monitor)) => {
-                    enqueue(Focus::Cycle { delta, on_monitor });
+                    focus(Focus::Cycle { delta, on_monitor });
                     Ok(json!({}))
                 }
                 None => Err("unsupported focus command"),
@@ -444,6 +569,15 @@ fn dispatch(
                 enqueue(Focus::Layout { target, layout });
                 json!({})
             })
+        }
+        ["command", "reserve", "--monitor", monitor, "--edge", edge, "--size", size] => {
+            match snapshot.reservation(monitor, edge, size) {
+                Some(reservation) => {
+                    enqueue(Focus::Reserve(reservation));
+                    Ok(json!({}))
+                }
+                None => Err("unsupported reservation"),
+            }
         }
         // YASB sends these after every event even for a workspace-only widget.
         ["query", "binding-modes"] => Ok(json!({"bindingModes": []})),
@@ -480,6 +614,7 @@ enum Connection {
 struct Peer {
     connection: Option<Connection>,
     connected: Instant,
+    reserved: Vec<Reservation>,
 }
 
 fn handshake_result(
@@ -535,8 +670,14 @@ impl Peer {
                 for _ in 0..16 {
                     match socket.read() {
                         Ok(Message::Text(text)) => {
+                            let own = &mut self.reserved;
                             let reply =
-                                dispatch(&text, snapshot, monitors, &mut subscribed, enqueue);
+                                dispatch(&text, snapshot, monitors, &mut subscribed, &mut |f| {
+                                    match f {
+                                        Focus::Reserve(r) => declare(own, r),
+                                        other => enqueue(other),
+                                    }
+                                });
                             if !pending_io(socket.send(reply)) {
                                 return false;
                             }
@@ -575,6 +716,7 @@ impl Peer {
 struct Server {
     listener: TcpListener,
     peers: Vec<Peer>,
+    held: Held,
 }
 
 impl Server {
@@ -584,6 +726,7 @@ impl Server {
         Ok(Self {
             listener,
             peers: Vec::new(),
+            held: Held::default(),
         })
     }
 
@@ -617,11 +760,34 @@ impl Server {
                 self.peers.push(Peer {
                     connection,
                     connected: Instant::now(),
+                    reserved: Vec::new(),
                 });
             }
         }
-        self.peers
-            .retain_mut(|p| p.tick(revision, snapshot, monitors, &mut enqueue));
+        let (held, now) = (&mut self.held, Instant::now());
+        self.peers.retain_mut(|p| {
+            let alive = p.tick(revision, snapshot, monitors, &mut enqueue);
+            if !alive {
+                held.orphan(&p.reserved, now);
+            }
+            alive
+        });
+        let live: Vec<_> = self
+            .peers
+            .iter()
+            .flat_map(|p| p.reserved.iter().copied())
+            .collect();
+        if let Some(all) = self.held.settle(&live, now) {
+            enqueue(Focus::Reserved(all));
+        }
+    }
+}
+
+/// Drop the server and its clients, and what they reserved, without grace:
+/// nobody can come back to it.
+fn close(server: &mut Option<Server>) {
+    if server.take().is_some_and(|s| !s.held.applied.is_empty()) {
+        super::push_cmd(Cmd::YasbFocus(Focus::Reserved(Vec::new())));
     }
 }
 
@@ -635,14 +801,18 @@ pub(super) fn worker() {
         let (port, revision, snapshot) = {
             let mut state = STATE.0.lock().unwrap();
             if state.port == 0 {
-                server = None; // Close listeners and clients on hot disable.
+                if server.is_some() {
+                    drop(state);
+                    close(&mut server); // Listener and clients, on hot disable.
+                    continue;
+                }
                 bound_port = 0;
                 state = STATE.1.wait_while(state, |s| s.port == 0).unwrap();
             }
             (state.port, state.revision, Arc::clone(&state.snapshot))
         };
         if bound_port != port {
-            server = None;
+            close(&mut server);
             bound_port = 0;
             match Server::bind(port) {
                 Ok(new) => {
@@ -708,6 +878,7 @@ mod tests {
             cfg: super::super::Config::defaults(),
             pending_launch_mon: 0,
             natural: Default::default(),
+            reserved: Vec::new(),
         };
         mgr.cfg.per_monitor = per_monitor;
         mgr.cfg.workspace_names = vec!["Code \"main\"".into(), "Chat".into()];
@@ -888,6 +1059,197 @@ mod tests {
         assert!(!before.matches(&mgr), "published: workspace_updated");
     }
 
+    fn screens() -> Manager {
+        let mut mgr = manager(false);
+        for (i, m) in mgr.monitors.iter_mut().enumerate() {
+            let left = i as i32 * 2000;
+            let full = super::super::RECT {
+                left,
+                top: 0,
+                right: left + 2000,
+                bottom: 1000,
+            };
+            (m.full, m.base_work, m.work_area) = (full, full, full);
+        }
+        mgr.cfg.status_bar = super::super::config::StatusBar::from_name("yasb");
+        mgr
+    }
+
+    fn bar(edge: usize, size: i32) -> Reservation {
+        Reservation {
+            monitor: 0x1001,
+            edge,
+            size,
+        }
+    }
+
+    #[test]
+    fn reserve_commands_name_a_monitor_an_edge_and_a_size() {
+        let state = Snapshot::from_manager(&screens());
+        let monitors = state.monitors_json();
+        assert_eq!(
+            monitors["reserve_edges"],
+            json!(["top", "right", "bottom", "left"])
+        );
+        let mut commands = Vec::new();
+        let mut send = |command: &str| {
+            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+                commands.push(f)
+            });
+            serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true
+        };
+        for bad in [
+            "command reserve",
+            "command reserve --monitor 4097 --edge bottom",
+            "command reserve --monitor 9 --edge bottom --size 100",
+            "command reserve --monitor 4097 --edge middle --size 100",
+            "command reserve --monitor 4097 --edge bottom --size -1",
+            "command reserve --monitor 4097 --edge bottom --size 501",
+            "command reserve --monitor 4097 --edge left --size 1001",
+            "command reserve --monitor 4097 --edge bottom --size 100 extra",
+        ] {
+            assert!(!send(bad), "{bad}");
+        }
+        assert!(send(
+            "command reserve --monitor 4097 --edge bottom --size 106"
+        ));
+        assert!(send("command reserve --monitor 4097 --edge left --size 0"));
+        assert_eq!(
+            commands,
+            vec![Focus::Reserve(bar(2, 106)), Focus::Reserve(bar(3, 0))]
+        );
+    }
+
+    #[test]
+    fn a_lost_reservation_is_held_for_the_widget_to_come_back() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let grace = RELEASE_GRACE.as_millis() as u64;
+        let mut held = Held::default();
+        assert_eq!(held.settle(&[], at(0)), None, "nothing to say");
+        let mine = [bar(2, 106)];
+        assert_eq!(held.settle(&mine, at(0)), Some(mine.to_vec()));
+        assert_eq!(held.settle(&mine, at(1)), None, "unchanged");
+        // The widget goes and comes back in time: nothing moves.
+        held.orphan(&mine, at(10));
+        assert_eq!(held.settle(&[], at(11)), None);
+        assert_eq!(held.settle(&mine, at(2000)), None);
+        // It goes for good.
+        held.orphan(&mine, at(3000));
+        assert_eq!(held.settle(&[], at(2999 + grace)), None);
+        assert_eq!(held.settle(&[], at(3000 + grace)), Some(vec![]));
+        // Coming back with another size, or releasing, applies at once.
+        held.settle(&mine, at(0));
+        held.orphan(&mine, at(0));
+        assert_eq!(held.settle(&[bar(2, 80)], at(1)), Some(vec![bar(2, 80)]));
+        held.orphan(&[bar(2, 80)], at(2));
+        assert_eq!(held.settle(&[bar(2, 0)], at(3)), Some(vec![]));
+        // Two clients on one edge: the larger strip; other edges are separate.
+        assert_eq!(
+            held.settle(&[bar(2, 50), bar(0, 20), bar(2, 70)], at(4)),
+            Some(vec![bar(0, 20), bar(2, 70)])
+        );
+    }
+
+    #[test]
+    fn a_reservation_shrinks_the_tiling_area_from_the_screen_edge() {
+        let mut mgr = screens();
+        // A Windows taskbar or an appbar already holds 40 px at the bottom.
+        mgr.monitors[1].base_work.bottom = 960;
+        let reserved = [bar(2, 106), bar(3, 30)];
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &reserved) };
+        let m = &mgr.monitors[1];
+        assert_eq!(
+            (
+                m.work_area.left,
+                m.work_area.top,
+                m.work_area.right,
+                m.work_area.bottom
+            ),
+            (2030, 0, 4000, 894),
+            "measured from the screen, not added to the taskbar"
+        );
+        assert_eq!((m.unreserved.left, m.unreserved.bottom), (2000, 960));
+        assert_eq!(mgr.monitors[0].work_area.bottom, 1000, "that screen only");
+        // A smaller strip than what Windows already keeps changes nothing.
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &[bar(2, 20)]) };
+        assert_eq!(mgr.monitors[1].work_area.bottom, 960);
+        // With the workspace server off there is no client to hold it.
+        mgr.cfg.status_bar = super::super::config::StatusBar::from_name("none");
+        assert!(!mgr.cfg.workspace_server());
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &reserved) };
+        assert_eq!(mgr.monitors[1].work_area.bottom, 960);
+    }
+
+    #[test]
+    fn a_switch_slides_the_whole_area_when_a_window_covers_the_bar() {
+        let mut mgr = screens();
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &[bar(2, 106)]) };
+        let m = &mgr.monitors[1];
+        assert_eq!(super::super::slide_area(m, false).bottom, 894, "bar stays");
+        assert_eq!(super::super::slide_area(m, true).bottom, 1000, "maximized");
+    }
+
+    #[test]
+    fn keep_cursor_is_asked_per_focus_command_and_advertised() {
+        let state = Snapshot::from_manager(&manager(false));
+        let monitors = state.monitors_json();
+        assert_eq!(monitors["focus_flags"], json!(["--keep-cursor"]));
+        let mut commands = Vec::new();
+        let mut send = |command: &str| {
+            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+                commands.push(f)
+            });
+            serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true
+        };
+        for bad in [
+            "command focus --keep-cursor",
+            "command focus --keep-cursor --workspace 1",
+            "command focus --workspace 999 --keep-cursor",
+            "command focus --workspace 1 --keep-cursor --keep-cursor",
+            "command layout next --keep-cursor",
+        ] {
+            assert!(!send(bad), "{bad}");
+        }
+        assert!(send("command focus --workspace 1 --keep-cursor"));
+        assert!(send("command focus --next-active-workspace --keep-cursor"));
+        assert_eq!(
+            commands,
+            vec![
+                Focus::KeepCursor(Box::new(Focus::Workspace {
+                    monitor: 0x1001,
+                    index: 0
+                })),
+                Focus::KeepCursor(Box::new(Focus::Cycle {
+                    delta: 1,
+                    on_monitor: false
+                })),
+            ]
+        );
+    }
+
+    #[test]
+    fn keep_cursor_holds_the_follow_off_for_that_action_only() {
+        let mut mgr = manager(false);
+        for follow in [true, false] {
+            mgr.cfg.cursor_follows_focus = follow;
+            let seen = keeping_cursor(&mut mgr, |m| m.cfg.cursor_follows_focus);
+            assert!(!seen);
+            assert_eq!(mgr.cfg.cursor_follows_focus, follow, "restored");
+        }
+        // The wrapped action still runs.
+        mgr.cfg.yasb_enabled = true;
+        mgr.cfg.cursor_follows_focus = true;
+        let layout = Focus::Layout {
+            target: None,
+            layout: "grid".into(),
+        };
+        unsafe { focus_workspace(&mut mgr, Focus::KeepCursor(Box::new(layout))) };
+        let mi = mgr.focused_mon;
+        assert_eq!(mgr.layout(mi, mgr.monitors[mi].active), "grid");
+        assert!(mgr.cfg.cursor_follows_focus);
+    }
+
     #[test]
     fn the_layout_cycle_is_served_as_it_steps_and_published() {
         let mut mgr = manager(false);
@@ -1049,6 +1411,44 @@ mod tests {
 
     fn read_json(socket: &mut WebSocket<TcpStream>) -> Value {
         serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_reservation_survives_its_client_reconnecting() {
+        let server = TestServer::start();
+        server
+            .update
+            .send(Snapshot::from_manager(&screens()))
+            .unwrap();
+        let reserve = "command reserve --monitor 4097 --edge bottom --size 106";
+        let declare = |socket: &mut WebSocket<TcpStream>| loop {
+            // Refused until the server has the model with real screens.
+            socket.send(Message::text(reserve)).unwrap();
+            if read_json(socket)["success"] == true {
+                break;
+            }
+        };
+        let quiet = Duration::from_millis(100);
+        let mut socket = server.connect();
+        declare(&mut socket);
+        assert_eq!(
+            server.commands.recv_timeout(Duration::from_secs(3)),
+            Ok(Focus::Reserved(vec![bar(2, 106)])),
+            "the manager hears the set, never the declaration"
+        );
+        drop(socket);
+        assert!(server.commands.recv_timeout(quiet).is_err(), "held");
+        let mut socket = server.connect();
+        declare(&mut socket);
+        assert!(server.commands.recv_timeout(quiet).is_err(), "unchanged");
+        socket
+            .send(Message::text(reserve.replace("106", "0")))
+            .unwrap();
+        assert_eq!(
+            server.commands.recv_timeout(Duration::from_secs(3)),
+            Ok(Focus::Reserved(vec![])),
+            "released at once"
+        );
     }
 
     #[test]

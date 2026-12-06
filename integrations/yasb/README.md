@@ -91,6 +91,13 @@ The reply has `"success": false` for an unknown workspace or anything else.
 `"success": true` means the command was queued, not that the layout changed (a
 screen may leave in between): the change itself arrives as `workspace_updated`.
 
+A focus command can also leave the pointer alone. With
+`cursor_follows_focus = true`, add `--keep-cursor` as the last word of
+`command focus --workspace <name>` (or of a `--next-…` / `--prev-…` form) and
+that command does not move the cursor; keys still do. `query monitors` lists
+the options this build takes in `focus_flags`, beside `monitors`: send one only
+when it is there, as GlazeWM and older builds refuse it.
+
 Scripts can ask the named pipe instead (`ipc_enabled = true`, whatever the
 status bar is): send `layouts`, read one line, `ok ` followed by this JSON
 (shown wrapped), or `error layouts not ready` during startup.
@@ -106,6 +113,28 @@ status bar is): send `layouts`, read one line, `ok ` followed by this JSON
 `monitor` counts from 1, leftmost first. `workspace` is the number the bar
 shows: global in shared mode, per monitor with `per_monitor`. A reply sent in
 the same message as a `layout` command may still show the previous layout.
+
+## A bar that reserves its own space
+
+A bar that does not register as a Windows appbar (an auto-hiding one, say) can
+ask Astur to keep its strip free, instead of a hand-tuned outer gap:
+
+```
+command reserve --monitor <handle> --edge <top|right|bottom|left> --size <px>
+```
+
+`handle` is the monitor's, from `query monitors`; `size` is in physical pixels,
+measured from the screen's edge (bar thickness plus its margin), at most half
+the screen. Tiles stop there, with the outer gap on top, and so does the
+workspace slide, so the bar stays put. Maximized and fullscreen windows still
+take the whole screen. `--size 0` releases the strip at once.
+
+The reservation belongs to the connection. When it closes, Astur holds the
+strip for 10 seconds, so that a bar that reloads or restarts and declares it
+again moves no window. Nothing is saved: declare it after every connect, and
+again when the monitor's handle or the bar's size changes. `query monitors`
+lists the edges this build takes in `reserve_edges`, beside `monitors`: send
+the command only when it is there.
 
 Only the workspace widget is supported. This is not a full GlazeWM API: binding
 modes, tiling-direction controls, other commands, and window title/process
