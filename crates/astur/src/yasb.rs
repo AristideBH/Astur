@@ -21,7 +21,8 @@ const IO_TICK: Duration = Duration::from_millis(16);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A client's bar keeps this much of one screen edge: tiling and the
-/// workspace slide stop before it. Maximized windows still take the screen.
+/// workspace slide stop before it. Maximized windows still take the screen,
+/// unless the client declared `--maximized on` for the strip.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Reservation {
     pub monitor: isize,
@@ -29,6 +30,8 @@ pub(super) struct Reservation {
     pub edge: usize,
     /// Physical px from the screen's edge. Zero releases it.
     pub size: i32,
+    /// Maximized windows stop before the strip too (`--maximized on`).
+    pub maximized: bool,
 }
 
 pub(super) const EDGES: [&str; 4] = ["top", "right", "bottom", "left"];
@@ -77,7 +80,10 @@ impl Held {
             .filter(|r| r.size > 0)
         {
             match all.iter_mut().find(|r| same_strip(r, new)) {
-                Some(r) => r.size = r.size.max(new.size),
+                Some(r) => {
+                    r.size = r.size.max(new.size);
+                    r.maximized |= new.maximized;
+                }
                 None => all.push(*new),
             }
         }
@@ -304,6 +310,7 @@ impl Snapshot {
             monitor,
             edge,
             size,
+            maximized: false,
         })
     }
 
@@ -352,7 +359,7 @@ impl Snapshot {
             .collect();
         // Astur's own field, like the ones on monitors and workspaces.
         json!({"monitors": monitors, "layout_cycle": self.cycle(),
-            "reserve_edges": EDGES})
+            "reserve_edges": EDGES, "reserve_maximized": true})
     }
 }
 
@@ -549,6 +556,26 @@ fn dispatch(
                     Ok(json!({}))
                 }
                 None => Err("unsupported reservation"),
+            }
+        }
+        // The same, with the strip also kept from maximized windows (`on`) or
+        // not (`off`, what the short form does).
+        ["command", "reserve", "--monitor", monitor, "--edge", edge, "--size", size, "--maximized", flag] =>
+        {
+            let maximized = match *flag {
+                "on" | "true" => Some(true),
+                "off" | "false" => Some(false),
+                _ => None,
+            };
+            match (snapshot.reservation(monitor, edge, size), maximized) {
+                (Some(reservation), Some(maximized)) => {
+                    enqueue(Focus::Reserve(Reservation {
+                        maximized,
+                        ..reservation
+                    }));
+                    Ok(json!({}))
+                }
+                _ => Err("unsupported reservation"),
             }
         }
         // YASB sends these after every event even for a workspace-only widget.
@@ -1052,6 +1079,7 @@ mod tests {
             monitor: 0x1001,
             edge,
             size,
+            maximized: false,
         }
     }
 
@@ -1160,6 +1188,104 @@ mod tests {
         let m = &mgr.monitors[1];
         assert_eq!(super::super::slide_area(m, false).bottom, 894, "bar stays");
         assert_eq!(super::super::slide_area(m, true).bottom, 1000, "maximized");
+    }
+
+    #[test]
+    fn a_maximized_strip_stops_maximized_windows_and_their_slide() {
+        let mut mgr = screens();
+        mgr.monitors[1].base_work.bottom = 960; // the taskbar's 40 px
+        let held = Reservation {
+            maximized: true,
+            ..bar(2, 106)
+        };
+        let other = Reservation {
+            maximized: false,
+            ..bar(3, 30)
+        };
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &[held, other]) };
+        let m = &mgr.monitors[1];
+        // Only the flagged strip, measured from the screen like the tiling one.
+        assert_eq!((m.max_win.left, m.max_win.bottom), (2000, 894));
+        assert_eq!(super::super::slide_area(m, true).bottom, 894);
+        assert_eq!(super::super::slide_area(m, false).bottom, 894);
+        assert_eq!(m.work_area.left, 2030, "tiles still keep both");
+        // Without the flag nothing changes for maximized windows.
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &[bar(2, 106)]) };
+        let m = &mgr.monitors[1];
+        assert_eq!(
+            m.max_win.bottom, 960,
+            "the taskbar's area, as Windows has it"
+        );
+        assert_eq!(super::super::slide_area(m, true).bottom, 960);
+    }
+
+    #[test]
+    fn a_maximized_window_is_moved_by_how_far_its_frame_is_off() {
+        use super::super::{maximized_fit, RECT};
+        let r = |l, t, rt, b| RECT {
+            left: l,
+            top: t,
+            right: rt,
+            bottom: b,
+        };
+        // Windows maximizes a frame onto the work area, borders 8 px outside.
+        let frame = r(0, 0, 1920, 1040);
+        let rect = r(-8, -8, 1928, 1048);
+        assert_eq!(maximized_fit(rect, frame, frame), None, "already there");
+        assert_eq!(
+            maximized_fit(rect, frame, r(0, 53, 1920, 1040)),
+            Some(r(-8, 45, 1928, 1048)),
+            "top strip: the borders stay outside the area"
+        );
+        assert_eq!(
+            maximized_fit(r(-8, 45, 1928, 1048), r(0, 53, 1920, 1040), frame),
+            Some(rect),
+            "released: back to where Windows had it"
+        );
+    }
+
+    #[test]
+    fn reserve_takes_a_maximized_flag_and_the_list_merges_it() {
+        let state = Snapshot::from_manager(&screens());
+        let monitors = state.monitors_json();
+        assert_eq!(monitors["reserve_maximized"], json!(true));
+        let mut commands = Vec::new();
+        let mut send = |command: &str| {
+            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+                commands.push(f)
+            });
+            serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true
+        };
+        let long = "command reserve --monitor 4097 --edge top --size 53 --maximized";
+        assert!(send(&format!("{long} on")));
+        assert!(send(&format!("{long} off")));
+        assert!(!send(&format!("{long} maybe")));
+        assert!(!send(long), "a flag needs its value");
+        assert_eq!(
+            commands,
+            vec![
+                Focus::Reserve(Reservation {
+                    maximized: true,
+                    ..bar(0, 53)
+                }),
+                Focus::Reserve(bar(0, 53)),
+            ]
+        );
+        // A strip flagged by one client stays flagged when two share an edge.
+        let mut held = Held::default();
+        let on = Reservation {
+            maximized: true,
+            ..bar(0, 53)
+        };
+        let at = Instant::now();
+        assert_eq!(
+            held.settle(&[bar(0, 60), on], at),
+            Some(vec![Reservation {
+                size: 60,
+                maximized: true,
+                ..bar(0, 53)
+            }])
+        );
     }
 
     #[test]

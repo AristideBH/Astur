@@ -121,6 +121,15 @@ the screen. Tiles stop there, with the outer gap on top, and so does the
 workspace slide, so the bar stays put. Maximized and fullscreen windows still
 take the whole screen. `--size 0` releases the strip at once.
 
+Add `--maximized on` to keep the strip from maximized windows too (an expanded
+bar, say): they then stop before it, and so does the slide of a switch with one.
+`--maximized off`, or leaving it out, keeps the default, so an auto-hiding bar
+still lets a maximized window cover the screen. A window that is fullscreen by
+itself (F11, a video, a game) always keeps the whole screen. The flag is part of
+each declaration: send it again with the size, and `off` gives the screen back
+at once. `query monitors` lists `reserve_maximized: true` when this build takes
+it.
+
 The reservation belongs to the connection. When it closes, Astur holds the
 strip for 10 seconds, so that a bar that reloads or restarts and declares it
 again moves no window. Nothing is saved: declare it after every connect, and
