@@ -48,17 +48,18 @@ use windows::Win32::Foundation::{
     SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    AlphaBlend, BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, Ellipse, EndPaint, EnumDisplayMonitors, ExtCreatePen, FillRect,
-    GdiFlush, GetDC, GetMonitorInfoW, GetStockObject, InvalidateRect, LineTo, MonitorFromPoint,
-    MonitorFromRect, MonitorFromWindow, MoveToEx, PolyBezier, ReleaseDC, RoundRect, SelectObject,
-    SetBkMode, SetTextColor, SetWindowRgn, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, BS_SOLID, CAPTUREBLT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_GUI_FONT, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HGDIOBJ, HMONITOR, LOGBRUSH,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, NULL_BRUSH, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_GEOMETRIC, PS_SOLID, SRCCOPY, TRANSPARENT,
+    AlphaBlend, BeginPaint, BitBlt, ClientToScreen, CreateBitmap, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, EnumDisplayMonitors,
+    ExtCreatePen, FillRect, GdiFlush, GetDC, GetMonitorInfoW, GetStockObject, InvalidateRect,
+    LineTo, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, MoveToEx, PolyBezier, ReleaseDC,
+    RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, UpdateWindow, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, BS_SOLID, CAPTUREBLT, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
+    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    HBITMAP, HDC, HGDIOBJ, HMONITOR, LOGBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_GEOMETRIC, PS_SOLID,
+    SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::Media::Audio::{
     eConsole, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -3075,6 +3076,9 @@ enum Cmd {
     /// A maximized window moved or was shown while a client's strip holds from
     /// them (MAX_FIT): put it on its monitor's max_win.
     FitMaximized(isize),
+    /// A window may have entered or left the maximized state: let the YASB
+    /// server compare its per-monitor `maximized` (hook-coalesced, MAX_PROBE).
+    MaxProbe,
     // Scrolling-layout keys (plan/scrolling.md "Keys"). No-ops off scrolling
     // monitors, except ResizeTile, which is Alt+Shift+H/L's old ResizeMaster
     // there. Signed counts and directions: < 0 left/up, > 0 right/down.
@@ -3150,6 +3154,7 @@ impl Cmd {
             Cmd::BarRefresh => "BarRefresh",
             Cmd::AccentChanged => "AccentChanged",
             Cmd::FitMaximized(_) => "FitMaximized",
+            Cmd::MaxProbe => "MaxProbe",
             Cmd::ScrollFocus(_) => "ScrollFocus",
             Cmd::ScrollMove(_) => "ScrollMove",
             Cmd::ScrollWheel { .. } => "ScrollWheel",
@@ -3375,11 +3380,6 @@ static BARHIT_T: [AtomicI32; MAX_BARS] = [const { AtomicI32::new(0) }; MAX_BARS]
 static BARHIT_R: [AtomicI32; MAX_BARS] = [const { AtomicI32::new(0) }; MAX_BARS];
 static BARHIT_B: [AtomicI32; MAX_BARS] = [const { AtomicI32::new(0) }; MAX_BARS];
 
-/// Publish (or clear, with w=0 rects) a bar's wheel hit rect for the hook.
-fn barhit_publish(hwnd: isize, r: Option<RECT>) {
-    // Reuse the slot already holding this hwnd, else the first empty one.
-    let slot = (0..MAX_BARS)
-        .find(|&i| BARHIT_HWND[i].load(Ordering::Relaxed) == hwnd)
 /// The screen rects of the strips clients reserve (`command reserve`), for the
 /// hook: written by set_reserved, read with plain loads like BARHIT_*.
 const MAX_RESV: usize = 8;
@@ -3439,6 +3439,11 @@ fn wheel_over_bar(pt: POINT) -> bool {
             }))
 }
 
+/// Publish (or clear, with w=0 rects) a bar's wheel hit rect for the hook.
+fn barhit_publish(hwnd: isize, r: Option<RECT>) {
+    // Reuse the slot already holding this hwnd, else the first empty one.
+    let slot = (0..MAX_BARS)
+        .find(|&i| BARHIT_HWND[i].load(Ordering::Relaxed) == hwnd)
         .or_else(|| (0..MAX_BARS).find(|&i| BARHIT_HWND[i].load(Ordering::Relaxed) == 0));
     let Some(i) = slot else {
         // More than MAX_BARS monitors: this bar silently loses wheel routing.
@@ -6460,19 +6465,55 @@ fn slide_area(m: &Monitor, maximized: bool) -> RECT {
 /// A maximized window's rect that puts its visible frame on `area`: its
 /// current `rect` moved by the difference between `area` and its `frame`
 /// (the invisible resize borders stay outside it). None when it is there.
-fn maximized_fit(rect: RECT, frame: RECT, area: RECT) -> Option<RECT> {
-    (frame != area).then_some(RECT {
+/// `top_on_rect`: put the TOP of the rect itself on `area.top` instead (see
+/// `paints_its_top_border`); left, right and bottom still follow the frame.
+fn maximized_fit(rect: RECT, frame: RECT, area: RECT, top_on_rect: bool) -> Option<RECT> {
+    let to = RECT {
         left: rect.left + area.left - frame.left,
-        top: rect.top + area.top - frame.top,
+        top: if top_on_rect {
+            area.top
+        } else {
+            rect.top + area.top - frame.top
+        },
         right: rect.right + area.right - frame.right,
         bottom: rect.bottom + area.bottom - frame.bottom,
-    })
+    };
+    (to != rect).then_some(to)
+}
+
+/// Does this window paint its own colour into the invisible border above its
+/// frame? Chromium and Electron windows with a NATIVE caption (OpenBot) do:
+/// the caption fills the 12 px or so that a native maximize leaves off the
+/// screen, and its title and buttons are laid out in all of it. Under a bar,
+/// those pixels are hidden behind it, so the top of the rect, not of the
+/// frame, goes on the bar's edge: the caption grows by that border, nothing
+/// is cut. One that draws its own title bar (VS Code: its client area starts
+/// at the frame, `client_below_frame` 0) has a plain border, which is better
+/// hidden: moved, it would show as a grey strip.
+fn paints_its_top_border(class: &str, client_below_frame: i32) -> bool {
+    class == "Chrome_WidgetWin_1" && client_below_frame > 4
 }
 
 /// Set while any client's strip holds from maximized windows (and for one
 /// pass after the last goes, which gives the screen back). Read by the
 /// WinEvent hook, so a maximize only costs it a load when nobody asked.
 static MAX_FIT: AtomicBool = AtomicBool::new(false);
+/// A `Cmd::MaxProbe` is queued and not yet run: the hook queues one at a time.
+static MAX_PROBE: AtomicBool = AtomicBool::new(false);
+
+/// Does monitor `m` show a maximized window (captioned: an app's own
+/// fullscreen is not one) on its active workspace?
+unsafe fn monitor_maximized(m: &Monitor) -> bool {
+    m.workspaces.get(m.active).is_some_and(|ws| {
+        shown_windows(ws).any(|h| {
+            let w = hwnd_from(h);
+            IsZoomed(w).as_bool()
+                && !IsIconic(w).as_bool()
+                && IsWindowVisible(w).as_bool()
+                && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0
+        })
+    })
+}
 
 /// Put maximized window `h` on its monitor's `max_win`: Windows maximizes to
 /// the taskbar's work area and knows no client bar. Only a real maximized
@@ -6495,7 +6536,15 @@ unsafe fn fit_maximized(mgr: &Manager, h: isize) {
     if GetWindowRect(hwnd, &mut rect).is_err() {
         return;
     }
-    if let Some(to) = maximized_fit(rect, frame, mgr.monitors[mi].max_win) {
+    let m = &mgr.monitors[mi];
+    // Only with a strip on the top edge: without one, a native maximize
+    // already has the border off the screen and the frame is right.
+    let top_on_rect = m.max_win.top > m.base_work.top && {
+        let mut client = POINT { x: 0, y: 0 };
+        ClientToScreen(hwnd, &mut client).as_bool()
+            && paints_its_top_border(&window_class(hwnd), client.y - frame.top)
+    };
+    if let Some(to) = maximized_fit(rect, frame, m.max_win, top_on_rect) {
         set_pos_raw(h, to);
     }
 }
@@ -6513,6 +6562,7 @@ unsafe fn fit_maximized_all(mgr: &Manager) {
 /// monitor glides (the focused one when it is one), the others place at once.
 unsafe fn set_reserved(mgr: &mut Manager, reserved: Vec<yasb::Reservation>) {
     mgr.reserved = reserved;
+    resv_publish(&mgr.monitors, &mgr.reserved);
     let before: Vec<RECT> = mgr.monitors.iter().map(|m| m.work_area).collect();
     let max_before: Vec<RECT> = mgr.monitors.iter().map(|m| m.max_win).collect();
     reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
@@ -6562,7 +6612,6 @@ fn bar_reserved_px(height_logical: i32, floating: bool, margin_logical: i32, dpi
         }
 }
 
-    resv_publish(&mgr.monitors, &mgr.reserved);
 /// Resolve which managed monitor a window currently sits on.
 unsafe fn monitor_index_for_window(mgr: &Manager, hwnd: HWND) -> usize {
     let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize;
@@ -14677,6 +14726,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         // All of it is the loop's tail: the border pass and update_bar.
         Cmd::AccentChanged => refresh_marker_style(&mgr.cfg),
         Cmd::FitMaximized(h) => fit_maximized(mgr, h),
+        Cmd::MaxProbe => {
+            MAX_PROBE.store(false, Ordering::Relaxed);
+            yasb::publish(mgr);
+        }
         Cmd::RetileFor(h) => {
             // A minimise (this command's MINIMIZESTART) drops the window's
             // DWM surface: cold until it is placed on screen again.
@@ -21206,8 +21259,8 @@ unsafe extern "system" fn win_event_proc(
     }
     // A client's strip holds from maximized windows (MAX_FIT): a maximize, a
     // restore to maximized or a move of the shown window lands on the strip, so
-    // fit it. One atomic load when nobody asked. Foreground only, like the
-    // fullscreen probe below; Astur's own fit raises one more event, which
+    // fit it. One atomic load when nobody asked. Any zoomed window, foreground
+    // or not: a maximize from another process leaves focus elsewhere. Astur's own fit raises one more event, which
     // finds the window in place.
     if MAX_FIT.load(Ordering::Relaxed)
         && matches!(
@@ -21215,9 +21268,26 @@ unsafe extern "system" fn win_event_proc(
             EVENT_OBJECT_LOCATIONCHANGE | EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND
         )
         && IsZoomed(hwnd).as_bool()
-        && GetForegroundWindow() == hwnd
     {
         push_cmd(Cmd::FitMaximized(hwnd.0 as isize));
+    }
+    // The YASB server's `maximized_changed`: a zoomed state may have flipped.
+    // Only when the server runs, and one queued probe at a time.
+    if yasb::enabled()
+        && matches!(
+            event,
+            EVENT_OBJECT_LOCATIONCHANGE
+                | EVENT_SYSTEM_FOREGROUND
+                | EVENT_SYSTEM_MOVESIZEEND
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_HIDE
+                | EVENT_OBJECT_DESTROY
+                | EVENT_SYSTEM_MINIMIZESTART
+                | EVENT_SYSTEM_MINIMIZEEND
+        )
+        && !MAX_PROBE.swap(true, Ordering::Relaxed)
+    {
+        push_cmd(Cmd::MaxProbe);
     }
     match event {
         EVENT_OBJECT_SHOW => ev_count(EVC_SHOW),
