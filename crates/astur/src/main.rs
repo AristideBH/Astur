@@ -3067,6 +3067,9 @@ enum Cmd {
     /// Windows' accent colour changed (windows_accent_worker): repaint what
     /// uses it and owe every window its border again.
     AccentChanged,
+    /// A maximized window moved or was shown while a client's strip holds from
+    /// them (MAX_FIT): put it on its monitor's max_win.
+    FitMaximized(isize),
     // Scrolling-layout keys (plan/scrolling.md "Keys"). No-ops off scrolling
     // monitors, except ResizeTile, which is Alt+Shift+H/L's old ResizeMaster
     // there. Signed counts and directions: < 0 left/up, > 0 right/down.
@@ -3141,6 +3144,7 @@ impl Cmd {
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
             Cmd::AccentChanged => "AccentChanged",
+            Cmd::FitMaximized(_) => "FitMaximized",
             Cmd::ScrollFocus(_) => "ScrollFocus",
             Cmd::ScrollMove(_) => "ScrollMove",
             Cmd::ScrollWheel { .. } => "ScrollWheel",
@@ -5290,6 +5294,8 @@ struct Monitor {
     work_area: RECT,  // tiling area (base_work minus the status bar)
     unreserved: RECT, // work_area before an external bar's reservation (reserve_bar)
     gaps: [i32; 4],   // outer gap per edge (top, right, bottom, left), set by reserve_bar
+    max_slide: RECT,  // unreserved, minus the strips declared `--maximized on` (slide_area)
+    max_win: RECT,    // base_work minus those strips: where a maximized window stops
     workspaces: Vec<Workspace>,
     active: usize, // index of the currently-shown workspace
 }
@@ -5306,6 +5312,8 @@ impl Monitor {
             base_work: work_area,
             work_area,
             unreserved: work_area,
+            max_slide: work_area,
+            max_win: work_area,
             gaps: [0; 4],
             workspaces,
             active: 0,
@@ -6344,31 +6352,96 @@ unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config, reserved: &[yasb::
             }
         }
         m.unreserved = m.work_area;
+        m.max_slide = m.work_area;
+        m.max_win = m.base_work;
         if !cfg.workspace_server() {
             continue;
         }
         // Measured from the screen's edge, so a strip Windows already keeps
         // (taskbar, appbar) is not counted twice.
         for r in reserved.iter().filter(|r| r.monitor == m.hmon) {
-            let (full, area) = (m.full, &mut m.work_area);
-            match r.edge {
-                0 => area.top = area.top.max(full.top + r.size),
-                1 => area.right = area.right.min(full.right - r.size),
-                2 => area.bottom = area.bottom.min(full.bottom - r.size),
-                _ => area.left = area.left.max(full.left + r.size),
+            apply_strip(&mut m.work_area, m.full, r);
+            // A maximized window keeps the screen, unless the client asked
+            // for its strip to hold there too (`--maximized on`).
+            if r.maximized {
+                apply_strip(&mut m.max_slide, m.full, r);
+                apply_strip(&mut m.max_win, m.full, r);
             }
         }
     }
 }
 
+/// `area` less the strip `r`, measured from the screen `full`'s edge.
+fn apply_strip(area: &mut RECT, full: RECT, r: &yasb::Reservation) {
+    match r.edge {
+        0 => area.top = area.top.max(full.top + r.size),
+        1 => area.right = area.right.min(full.right - r.size),
+        2 => area.bottom = area.bottom.min(full.bottom - r.size),
+        _ => area.left = area.left.max(full.left + r.size),
+    }
+}
+
 /// Where a workspace switch slides: the tiling area, which leaves a
 /// reserved bar still. With a maximized window on either side the bar is
-/// covered or gone, and the slide takes its strip too.
+/// covered or gone, and the slide takes its strip too, except a strip the
+/// client declared `--maximized on`: maximized windows stop before it.
 fn slide_area(m: &Monitor, maximized: bool) -> RECT {
     if maximized {
-        m.unreserved
+        m.max_slide
     } else {
         m.work_area
+    }
+}
+
+/// A maximized window's rect that puts its visible frame on `area`: its
+/// current `rect` moved by the difference between `area` and its `frame`
+/// (the invisible resize borders stay outside it). None when it is there.
+fn maximized_fit(rect: RECT, frame: RECT, area: RECT) -> Option<RECT> {
+    (frame != area).then_some(RECT {
+        left: rect.left + area.left - frame.left,
+        top: rect.top + area.top - frame.top,
+        right: rect.right + area.right - frame.right,
+        bottom: rect.bottom + area.bottom - frame.bottom,
+    })
+}
+
+/// Set while any client's strip holds from maximized windows (and for one
+/// pass after the last goes, which gives the screen back). Read by the
+/// WinEvent hook, so a maximize only costs it a load when nobody asked.
+static MAX_FIT: AtomicBool = AtomicBool::new(false);
+
+/// Put maximized window `h` on its monitor's `max_win`: Windows maximizes to
+/// the taskbar's work area and knows no client bar. Only a real maximized
+/// window (captioned: an app's own fullscreen keeps the whole screen) that is
+/// shown. No-op where it already is, so Astur's own move, which raises another
+/// location event, ends the loop.
+unsafe fn fit_maximized(mgr: &Manager, h: isize) {
+    let hwnd = hwnd_from(h);
+    if !IsZoomed(hwnd).as_bool()
+        || IsIconic(hwnd).as_bool()
+        || !IsWindowVisible(hwnd).as_bool()
+        || GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0
+    {
+        return;
+    }
+    let mi = monitor_index_for_window(mgr, hwnd);
+    let (mut rect, Some(frame)) = (RECT::default(), frame_bounds(hwnd)) else {
+        return;
+    };
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return;
+    }
+    if let Some(to) = maximized_fit(rect, frame, mgr.monitors[mi].max_win) {
+        set_pos_raw(h, to);
+    }
+}
+
+/// `fit_maximized` for every shown window of every monitor's active workspace.
+unsafe fn fit_maximized_all(mgr: &Manager) {
+    for m in &mgr.monitors {
+        for &h in &m.workspaces[m.active].windows {
+            fit_maximized(mgr, h);
+        }
     }
 }
 
@@ -6377,7 +6450,21 @@ fn slide_area(m: &Monitor, maximized: bool) -> RECT {
 unsafe fn set_reserved(mgr: &mut Manager, reserved: Vec<yasb::Reservation>) {
     mgr.reserved = reserved;
     let before: Vec<RECT> = mgr.monitors.iter().map(|m| m.work_area).collect();
+    let max_before: Vec<RECT> = mgr.monitors.iter().map(|m| m.max_win).collect();
     reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
+    // Maximized windows follow their own area: moved when it changed, and
+    // once more after the last `--maximized on` strip is gone, so none stays
+    // short of the screen.
+    let max_changed = mgr
+        .monitors
+        .iter()
+        .zip(&max_before)
+        .any(|(m, b)| m.max_win != *b);
+    let max_on = mgr.reserved.iter().any(|r| r.maximized && r.size > 0);
+    if max_changed && (max_on || MAX_FIT.load(Ordering::Relaxed)) {
+        fit_maximized_all(mgr);
+    }
+    MAX_FIT.store(max_on, Ordering::Relaxed);
     let mut changed: Vec<usize> = (0..mgr.monitors.len())
         .filter(|&mi| mgr.monitors[mi].work_area != before[mi])
         .collect();
@@ -14524,6 +14611,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         Cmd::BarRefresh => bar_refresh_clear(&BAR_REFRESH_QUEUED),
         // All of it is the loop's tail: the border pass and update_bar.
         Cmd::AccentChanged => refresh_marker_style(&mgr.cfg),
+        Cmd::FitMaximized(h) => fit_maximized(mgr, h),
         Cmd::RetileFor(h) => {
             // A minimise (this command's MINIMIZESTART) drops the window's
             // DWM surface: cold until it is placed on screen again.
@@ -21050,6 +21138,21 @@ unsafe extern "system" fn win_event_proc(
     }
     if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
         return;
+    }
+    // A client's strip holds from maximized windows (MAX_FIT): a maximize, a
+    // restore to maximized or a move of the shown window lands on the strip, so
+    // fit it. One atomic load when nobody asked. Foreground only, like the
+    // fullscreen probe below; Astur's own fit raises one more event, which
+    // finds the window in place.
+    if MAX_FIT.load(Ordering::Relaxed)
+        && matches!(
+            event,
+            EVENT_OBJECT_LOCATIONCHANGE | EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND
+        )
+        && IsZoomed(hwnd).as_bool()
+        && GetForegroundWindow() == hwnd
+    {
+        push_cmd(Cmd::FitMaximized(hwnd.0 as isize));
     }
     match event {
         EVENT_OBJECT_SHOW => ev_count(EVC_SHOW),
