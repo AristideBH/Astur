@@ -128,6 +128,24 @@ again when the monitor's handle or the bar's size changes. `query monitors`
 lists the edges this build takes in `reserve_edges`, beside `monitors`: send
 the command only when it is there.
 
+## Knowing at once that a window is maximized
+
+Each monitor in `query monitors` has `maximized`: `true` while a maximized window
+is shown on it (one with a title bar: an app's own fullscreen does not count).
+Send `sub -e maximized_changed` to hear of a change as soon as Astur sees it,
+before the window has finished maximizing. The event does not turn
+`workspace_updated` on, and `all` does not include it. It is sent only for a
+monitor whose state changed, after the subscription reply:
+
+```json
+{"messageType": "event_subscription", "subscriptionId": "astur-workspaces",
+ "success": true, "error": null,
+ "data": {"eventType": "maximized_changed", "monitor": 65537, "maximized": true}}
+```
+
+`monitor` is the handle from `query monitors`. Send the subscription only when
+`maximized_events: true` is there, beside `monitors`.
+
 Only the workspace widget is supported. This is not a full GlazeWM API: binding
 modes, tiling-direction controls, other commands, and window title/process
 metadata are not exposed. Unsupported commands return a failure response.

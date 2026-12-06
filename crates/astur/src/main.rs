@@ -2719,6 +2719,9 @@ enum Cmd {
     /// normal title rates the queue never grows; it bounds kHz title spam and
     /// renames piling up behind a long command (BAR-10).
     BarRefresh,
+    /// A window may have entered or left the maximized state: let the YASB
+    /// server compare its per-monitor `maximized` (hook-coalesced, MAX_PROBE).
+    MaxProbe,
     // Scrolling-layout keys (plan/scrolling.md "Keys"). No-ops off scrolling
     // monitors, except ResizeTile, which is Alt+Shift+H/L's old ResizeMaster
     // there. Signed counts and directions: < 0 left/up, > 0 right/down.
@@ -2792,6 +2795,7 @@ impl Cmd {
             Cmd::ToggleScratchpad => "ToggleScratchpad",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
+            Cmd::MaxProbe => "MaxProbe",
             Cmd::ScrollFocus(_) => "ScrollFocus",
             Cmd::ScrollMove(_) => "ScrollMove",
             Cmd::ScrollWheel { .. } => "ScrollWheel",
@@ -6042,6 +6046,23 @@ fn bar_reserved_px(height_logical: i32, floating: bool, margin_logical: i32, dpi
         } else {
             0
         }
+}
+
+/// A `Cmd::MaxProbe` is queued and not yet run: the hook queues one at a time.
+static MAX_PROBE: AtomicBool = AtomicBool::new(false);
+
+/// Does monitor `m` show a maximized window (captioned: an app's own
+/// fullscreen is not one) on its active workspace?
+unsafe fn monitor_maximized(m: &Monitor) -> bool {
+    m.workspaces.get(m.active).is_some_and(|ws| {
+        shown_windows(ws).any(|h| {
+            let w = hwnd_from(h);
+            IsZoomed(w).as_bool()
+                && !IsIconic(w).as_bool()
+                && IsWindowVisible(w).as_bool()
+                && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0
+        })
+    })
 }
 
 /// Resolve which managed monitor a window currently sits on.
@@ -14146,6 +14167,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         // its top). Cleared here too, before any title is read, so a rename
         // from now on queues exactly one more refresh.
         Cmd::BarRefresh => bar_refresh_clear(&BAR_REFRESH_QUEUED),
+        Cmd::MaxProbe => {
+            MAX_PROBE.store(false, Ordering::Relaxed);
+            yasb::publish(mgr);
+        }
         Cmd::RetileFor(h) => {
             // A minimise (this command's MINIMIZESTART) drops the window's
             // DWM surface: cold until it is placed on screen again.
@@ -20658,6 +20683,24 @@ unsafe extern "system" fn win_event_proc(
     }
     if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
         return;
+    }
+    // The YASB server's `maximized_changed`: a zoomed state may have flipped.
+    // Only when the server runs, and one queued probe at a time.
+    if yasb::enabled()
+        && matches!(
+            event,
+            EVENT_OBJECT_LOCATIONCHANGE
+                | EVENT_SYSTEM_FOREGROUND
+                | EVENT_SYSTEM_MOVESIZEEND
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_HIDE
+                | EVENT_OBJECT_DESTROY
+                | EVENT_SYSTEM_MINIMIZESTART
+                | EVENT_SYSTEM_MINIMIZEEND
+        )
+        && !MAX_PROBE.swap(true, Ordering::Relaxed)
+    {
+        push_cmd(Cmd::MaxProbe);
     }
     match event {
         EVENT_OBJECT_SHOW => ev_count(EVC_SHOW),

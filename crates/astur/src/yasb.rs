@@ -130,6 +130,8 @@ struct MonitorState {
     /// x, y, width, height of the whole monitor, physical pixels.
     rect: [i32; 4],
     active: usize,
+    /// A maximized window is shown on it (`maximized_changed` follows this).
+    maximized: bool,
     workspaces: Vec<WorkspaceState>,
 }
 
@@ -163,6 +165,7 @@ impl Snapshot {
                     a.handle == b.hmon
                         && a.rect == rect_of(&b.full)
                         && a.active == b.active
+                        && a.maximized == unsafe { super::monitor_maximized(b) }
                         && a.workspaces.len() == b.workspaces.len()
                         && a.workspaces
                             .iter()
@@ -194,6 +197,7 @@ impl Snapshot {
                     handle: m.hmon,
                     rect: rect_of(&m.full),
                     active: m.active,
+                    maximized: unsafe { super::monitor_maximized(m) },
                     workspaces: m
                         .workspaces
                         .iter()
@@ -347,12 +351,12 @@ impl Snapshot {
                 json!({"type": "monitor", "handle": m.handle,
                 "hardwareId": format!("astur-{}", m.handle),
                 "x": x, "y": y, "width": width, "height": height,
-                "tiling": self.tiling, "children": workspaces})
+                "tiling": self.tiling, "maximized": m.maximized, "children": workspaces})
             })
             .collect();
         // Astur's own field, like the ones on monitors and workspaces.
         json!({"monitors": monitors, "layout_cycle": self.cycle(),
-            "reserve_edges": EDGES})
+            "reserve_edges": EDGES, "maximized_events": true})
     }
 }
 
@@ -364,6 +368,11 @@ struct Published {
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the server is wanted: the window hook queues its maximized probe only then.
+pub(super) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
 static STATE: LazyLock<(Mutex<Published>, Condvar)> =
     LazyLock::new(|| (Mutex::new(Published::default()), Condvar::new()));
 
@@ -492,7 +501,9 @@ fn dispatch(
         // Other names (YASB 3 adds window_managed, monitor_added and more) are
         // fine: those events just never come.
         ["sub", "-e", events @ ..]
-            if events.contains(&"workspace_updated") || events.contains(&"all") =>
+            if events.contains(&"workspace_updated")
+                || events.contains(&"all")
+                || events.contains(&"maximized_changed") =>
         {
             *subscribed = true;
             Ok(json!({"subscriptionId": "astur-workspaces"}))
@@ -579,6 +590,8 @@ enum Connection {
     Open {
         socket: WebSocket<TcpStream>,
         subscribed: bool,
+        /// `maximized_changed` asked for: what the client was last told, per monitor.
+        max_seen: Option<Vec<(isize, bool)>>,
         revision: u64,
     },
 }
@@ -596,6 +609,7 @@ fn handshake_result(
         Ok(socket) => Some(Connection::Open {
             socket,
             subscribed: false,
+            max_seen: None,
             revision: 0,
         }),
         Err(HandshakeError::Interrupted(pending)) => Some(Connection::Handshake(pending)),
@@ -632,6 +646,7 @@ impl Peer {
             Connection::Open {
                 mut socket,
                 mut subscribed,
+                mut max_seen,
                 revision: old_revision,
             } => {
                 let was_subscribed = subscribed;
@@ -643,6 +658,7 @@ impl Peer {
                     match socket.read() {
                         Ok(Message::Text(text)) => {
                             let own = &mut self.reserved;
+                            let words: Vec<&str> = text.split_whitespace().collect();
                             let reply =
                                 dispatch(&text, snapshot, monitors, &mut subscribed, &mut |f| {
                                     match f {
@@ -650,6 +666,28 @@ impl Peer {
                                         other => enqueue(other),
                                     }
                                 });
+                            // `maximized_changed` rides its own flag: asking only for it
+                            // must not turn workspace_updated on.
+                            match words.as_slice() {
+                                ["sub", "-e", events @ ..]
+                                    if events.contains(&"maximized_changed") =>
+                                {
+                                    if !events.contains(&"workspace_updated")
+                                        && !events.contains(&"all")
+                                    {
+                                        subscribed = was_subscribed;
+                                    }
+                                    max_seen = Some(
+                                        snapshot
+                                            .monitors
+                                            .iter()
+                                            .map(|m| (m.handle, m.maximized))
+                                            .collect(),
+                                    );
+                                }
+                                ["unsub", ..] => max_seen = None,
+                                _ => {}
+                            }
                             if !pending_io(socket.send(reply)) {
                                 return false;
                             }
@@ -673,9 +711,39 @@ impl Peer {
                         return false;
                     }
                 }
+                if let Some(seen) = max_seen.as_mut() {
+                    for m in &snapshot.monitors {
+                        let known = seen.iter_mut().find(|(h, _)| *h == m.handle);
+                        let changed = match known {
+                            Some(e) => std::mem::replace(&mut e.1, m.maximized) != m.maximized,
+                            None => {
+                                seen.push((m.handle, m.maximized));
+                                m.maximized
+                            }
+                        };
+                        if changed {
+                            let event = Message::Text(
+                                json!({
+                                    "messageType": "event_subscription",
+                                    "subscriptionId": "astur-workspaces",
+                                    "success": true, "error": null,
+                                    "data": {"eventType": "maximized_changed",
+                                        "monitor": m.handle, "maximized": m.maximized},
+                                })
+                                .to_string()
+                                .into(),
+                            );
+                            if !pending_io(socket.send(event)) {
+                                return false;
+                            }
+                        }
+                    }
+                    seen.retain(|(h, _)| snapshot.monitors.iter().any(|m| m.handle == *h));
+                }
                 self.connection = Some(Connection::Open {
                     socket,
                     subscribed,
+                    max_seen,
                     revision,
                 });
                 return true;
@@ -1323,6 +1391,36 @@ mod tests {
 
     fn read_json(socket: &mut WebSocket<TcpStream>) -> Value {
         serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn maximized_changed_follows_each_monitor_and_only_when_asked_for() {
+        let server = TestServer::start();
+        let mut socket = server.connect();
+        socket
+            .send(Message::text("sub -e maximized_changed"))
+            .unwrap();
+        assert_eq!(read_json(&mut socket)["success"], true);
+        socket.send(Message::text("query monitors")).unwrap();
+        let query = read_json(&mut socket);
+        assert_eq!(query["data"]["maximized_events"], json!(true));
+        let monitors = query["data"]["monitors"].as_array().unwrap();
+        assert!(monitors.iter().all(|m| m["maximized"] == json!(false)));
+        let handle = monitors[0]["handle"].as_i64().unwrap();
+        // A layout-only change: nothing, since workspace_updated was not asked for.
+        let mut next = Snapshot::from_manager(&manager(false));
+        next.monitors[0].maximized = true;
+        server.update.send(next).unwrap();
+        let event = read_json(&mut socket);
+        assert_eq!(event["messageType"], "event_subscription");
+        assert_eq!(event["data"]["eventType"], "maximized_changed");
+        assert_eq!(event["data"]["monitor"].as_i64().unwrap(), handle);
+        assert_eq!(event["data"]["maximized"], json!(true));
+        let mut back = Snapshot::from_manager(&manager(false));
+        back.monitors[0].maximized = false;
+        server.update.send(back).unwrap();
+        let event = read_json(&mut socket);
+        assert_eq!(event["data"]["maximized"], json!(false));
     }
 
     #[test]
