@@ -136,6 +136,8 @@ struct MonitorState {
     /// x, y, width, height of the whole monitor, physical pixels.
     rect: [i32; 4],
     active: usize,
+    /// A maximized window is shown on it (`maximized_changed` follows this).
+    maximized: bool,
     workspaces: Vec<WorkspaceState>,
 }
 
@@ -169,6 +171,7 @@ impl Snapshot {
                     a.handle == b.hmon
                         && a.rect == rect_of(&b.full)
                         && a.active == b.active
+                        && a.maximized == unsafe { super::monitor_maximized(b) }
                         && a.workspaces.len() == b.workspaces.len()
                         && a.workspaces
                             .iter()
@@ -200,6 +203,7 @@ impl Snapshot {
                     handle: m.hmon,
                     rect: rect_of(&m.full),
                     active: m.active,
+                    maximized: unsafe { super::monitor_maximized(m) },
                     workspaces: m
                         .workspaces
                         .iter()
@@ -354,12 +358,12 @@ impl Snapshot {
                 json!({"type": "monitor", "handle": m.handle,
                 "hardwareId": format!("astur-{}", m.handle),
                 "x": x, "y": y, "width": width, "height": height,
-                "tiling": self.tiling, "children": workspaces})
+                "tiling": self.tiling, "maximized": m.maximized, "children": workspaces})
             })
             .collect();
         // Astur's own field, like the ones on monitors and workspaces.
         json!({"monitors": monitors, "layout_cycle": self.cycle(),
-            "reserve_edges": EDGES, "reserve_maximized": true})
+            "reserve_edges": EDGES, "reserve_maximized": true, "maximized_events": true})
     }
 }
 
@@ -371,6 +375,11 @@ struct Published {
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the server is wanted: the window hook queues its maximized probe only then.
+pub(super) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
 static STATE: LazyLock<(Mutex<Published>, Condvar)> =
     LazyLock::new(|| (Mutex::new(Published::default()), Condvar::new()));
 
@@ -499,7 +508,9 @@ fn dispatch(
         // Other names (YASB 3 adds window_managed, monitor_added and more) are
         // fine: those events just never come.
         ["sub", "-e", events @ ..]
-            if events.contains(&"workspace_updated") || events.contains(&"all") =>
+            if events.contains(&"workspace_updated")
+                || events.contains(&"all")
+                || events.contains(&"maximized_changed") =>
         {
             *subscribed = true;
             Ok(json!({"subscriptionId": "astur-workspaces"}))
@@ -606,6 +617,8 @@ enum Connection {
     Open {
         socket: WebSocket<TcpStream>,
         subscribed: bool,
+        /// `maximized_changed` asked for: what the client was last told, per monitor.
+        max_seen: Option<Vec<(isize, bool)>>,
         revision: u64,
     },
 }
@@ -623,6 +636,7 @@ fn handshake_result(
         Ok(socket) => Some(Connection::Open {
             socket,
             subscribed: false,
+            max_seen: None,
             revision: 0,
         }),
         Err(HandshakeError::Interrupted(pending)) => Some(Connection::Handshake(pending)),
@@ -659,6 +673,7 @@ impl Peer {
             Connection::Open {
                 mut socket,
                 mut subscribed,
+                mut max_seen,
                 revision: old_revision,
             } => {
                 let was_subscribed = subscribed;
@@ -670,6 +685,7 @@ impl Peer {
                     match socket.read() {
                         Ok(Message::Text(text)) => {
                             let own = &mut self.reserved;
+                            let words: Vec<&str> = text.split_whitespace().collect();
                             let reply =
                                 dispatch(&text, snapshot, monitors, &mut subscribed, &mut |f| {
                                     match f {
@@ -677,6 +693,28 @@ impl Peer {
                                         other => enqueue(other),
                                     }
                                 });
+                            // `maximized_changed` rides its own flag: asking only for it
+                            // must not turn workspace_updated on.
+                            match words.as_slice() {
+                                ["sub", "-e", events @ ..]
+                                    if events.contains(&"maximized_changed") =>
+                                {
+                                    if !events.contains(&"workspace_updated")
+                                        && !events.contains(&"all")
+                                    {
+                                        subscribed = was_subscribed;
+                                    }
+                                    max_seen = Some(
+                                        snapshot
+                                            .monitors
+                                            .iter()
+                                            .map(|m| (m.handle, m.maximized))
+                                            .collect(),
+                                    );
+                                }
+                                ["unsub", ..] => max_seen = None,
+                                _ => {}
+                            }
                             if !pending_io(socket.send(reply)) {
                                 return false;
                             }
@@ -700,9 +738,39 @@ impl Peer {
                         return false;
                     }
                 }
+                if let Some(seen) = max_seen.as_mut() {
+                    for m in &snapshot.monitors {
+                        let known = seen.iter_mut().find(|(h, _)| *h == m.handle);
+                        let changed = match known {
+                            Some(e) => std::mem::replace(&mut e.1, m.maximized) != m.maximized,
+                            None => {
+                                seen.push((m.handle, m.maximized));
+                                m.maximized
+                            }
+                        };
+                        if changed {
+                            let event = Message::Text(
+                                json!({
+                                    "messageType": "event_subscription",
+                                    "subscriptionId": "astur-workspaces",
+                                    "success": true, "error": null,
+                                    "data": {"eventType": "maximized_changed",
+                                        "monitor": m.handle, "maximized": m.maximized},
+                                })
+                                .to_string()
+                                .into(),
+                            );
+                            if !pending_io(socket.send(event)) {
+                                return false;
+                            }
+                        }
+                    }
+                    seen.retain(|(h, _)| snapshot.monitors.iter().any(|m| m.handle == *h));
+                }
                 self.connection = Some(Connection::Open {
                     socket,
                     subscribed,
+                    max_seen,
                     revision,
                 });
                 return true;
@@ -1191,6 +1259,40 @@ mod tests {
     }
 
     #[test]
+    fn a_wheel_over_a_reserved_strip_is_a_wheel_over_a_bar() {
+        use super::super::{resv_publish, strip_rect, wheel_over_bar, POINT, RECT};
+        let mgr = screens();
+        let full = mgr.monitors[1].full; // 2000..4000 x 0..1000
+        let rect = |edge, size| strip_rect(full, &bar(edge, size));
+        let r = |l, t, rt, b| RECT {
+            left: l,
+            top: t,
+            right: rt,
+            bottom: b,
+        };
+        assert_eq!(rect(0, 53), r(2000, 0, 4000, 53));
+        assert_eq!(rect(2, 53), r(2000, 947, 4000, 1000));
+        assert_eq!(rect(1, 30), r(3970, 0, 4000, 1000));
+        assert_eq!(rect(3, 30), r(2000, 0, 2030, 1000));
+
+        let at = |x, y| POINT { x, y };
+        resv_publish(&mgr.monitors, &[bar(0, 53)]);
+        assert!(wheel_over_bar(at(3000, 10)), "on the bar");
+        assert!(wheel_over_bar(at(2000, 52)), "its first pixels");
+        assert!(!wheel_over_bar(at(3000, 53)), "just below it");
+        assert!(!wheel_over_bar(at(500, 10)), "another screen");
+        // Released, and a strip of an unknown monitor, hold nothing.
+        resv_publish(&mgr.monitors, &[bar(0, 0)]);
+        assert!(!wheel_over_bar(at(3000, 10)));
+        let unknown = Reservation {
+            monitor: 99,
+            ..bar(0, 53)
+        };
+        resv_publish(&mgr.monitors, &[unknown]);
+        assert!(!wheel_over_bar(at(3000, 10)));
+    }
+
+    #[test]
     fn a_maximized_strip_stops_maximized_windows_and_their_slide() {
         let mut mgr = screens();
         mgr.monitors[1].base_work.bottom = 960; // the taskbar's 40 px
@@ -1231,16 +1333,61 @@ mod tests {
         // Windows maximizes a frame onto the work area, borders 8 px outside.
         let frame = r(0, 0, 1920, 1040);
         let rect = r(-8, -8, 1928, 1048);
-        assert_eq!(maximized_fit(rect, frame, frame), None, "already there");
         assert_eq!(
-            maximized_fit(rect, frame, r(0, 53, 1920, 1040)),
+            maximized_fit(rect, frame, frame, false),
+            None,
+            "already there"
+        );
+        assert_eq!(
+            maximized_fit(rect, frame, r(0, 53, 1920, 1040), false),
             Some(r(-8, 45, 1928, 1048)),
             "top strip: the borders stay outside the area"
         );
         assert_eq!(
-            maximized_fit(r(-8, 45, 1928, 1048), r(0, 53, 1920, 1040), frame),
+            maximized_fit(r(-8, 45, 1928, 1048), r(0, 53, 1920, 1040), frame, false),
             Some(rect),
             "released: back to where Windows had it"
+        );
+    }
+
+    #[test]
+    fn a_chromium_window_puts_the_top_of_its_rect_on_the_strip() {
+        use super::super::{maximized_fit, paints_its_top_border, RECT};
+        let r = |l, t, rt, b| RECT {
+            left: l,
+            top: t,
+            right: rt,
+            bottom: b,
+        };
+        assert!(
+            paints_its_top_border("Chrome_WidgetWin_1", 40),
+            "native caption"
+        );
+        assert!(
+            !paints_its_top_border("Chrome_WidgetWin_1", 0),
+            "own title bar (VS Code): its border is plain"
+        );
+        assert!(!paints_its_top_border("MozillaWindowClass", 40));
+        assert!(!paints_its_top_border("CabinetWClass", 40));
+        // OpenBot as measured at 175 %: 12 px of border around a frame that
+        // Astur put on a 93 px strip.
+        let area = r(0, 93, 3120, 2080);
+        let rect = r(-12, 81, 3132, 2092);
+        let frame = r(0, 93, 3120, 2080);
+        assert_eq!(
+            maximized_fit(rect, frame, area, true),
+            Some(r(-12, 93, 3132, 2092)),
+            "the top of the rect goes to 93; the bottom stays offscreen"
+        );
+        // Placed: the frame is now 12 px lower, and nothing moves again.
+        let (rect, frame) = (r(-12, 93, 3132, 2092), r(0, 105, 3120, 2080));
+        assert_eq!(maximized_fit(rect, frame, area, true), None, "stable");
+        // The strip released: the frame goes back on the area, the border off
+        // the screen, as Windows had it.
+        let screen = r(0, 0, 3120, 2080);
+        assert_eq!(
+            maximized_fit(rect, frame, screen, false),
+            Some(r(-12, -12, 3132, 2092))
         );
     }
 
@@ -1258,40 +1405,6 @@ mod tests {
         };
         let long = "command reserve --monitor 4097 --edge top --size 53 --maximized";
         assert!(send(&format!("{long} on")));
-    #[test]
-    fn a_wheel_over_a_reserved_strip_is_a_wheel_over_a_bar() {
-        use super::super::{resv_publish, strip_rect, wheel_over_bar, POINT, RECT};
-        let mgr = screens();
-        let full = mgr.monitors[1].full; // 2000..4000 x 0..1000
-        let rect = |edge, size| strip_rect(full, &bar(edge, size));
-        let r = |l, t, rt, b| RECT {
-            left: l,
-            top: t,
-            right: rt,
-            bottom: b,
-        };
-        assert_eq!(rect(0, 53), r(2000, 0, 4000, 53));
-        assert_eq!(rect(2, 53), r(2000, 947, 4000, 1000));
-        assert_eq!(rect(1, 30), r(3970, 0, 4000, 1000));
-        assert_eq!(rect(3, 30), r(2000, 0, 2030, 1000));
-
-        let at = |x, y| POINT { x, y };
-        resv_publish(&mgr.monitors, &[bar(0, 53)]);
-        assert!(wheel_over_bar(at(3000, 10)), "on the bar");
-        assert!(wheel_over_bar(at(2000, 52)), "its first pixels");
-        assert!(!wheel_over_bar(at(3000, 53)), "just below it");
-        assert!(!wheel_over_bar(at(500, 10)), "another screen");
-        // Released, and a strip of an unknown monitor, hold nothing.
-        resv_publish(&mgr.monitors, &[bar(0, 0)]);
-        assert!(!wheel_over_bar(at(3000, 10)));
-        let unknown = Reservation {
-            monitor: 99,
-            ..bar(0, 53)
-        };
-        resv_publish(&mgr.monitors, &[unknown]);
-        assert!(!wheel_over_bar(at(3000, 10)));
-    }
-
         assert!(send(&format!("{long} off")));
         assert!(!send(&format!("{long} maybe")));
         assert!(!send(long), "a flag needs its value");
@@ -1483,6 +1596,36 @@ mod tests {
 
     fn read_json(socket: &mut WebSocket<TcpStream>) -> Value {
         serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn maximized_changed_follows_each_monitor_and_only_when_asked_for() {
+        let server = TestServer::start();
+        let mut socket = server.connect();
+        socket
+            .send(Message::text("sub -e maximized_changed"))
+            .unwrap();
+        assert_eq!(read_json(&mut socket)["success"], true);
+        socket.send(Message::text("query monitors")).unwrap();
+        let query = read_json(&mut socket);
+        assert_eq!(query["data"]["maximized_events"], json!(true));
+        let monitors = query["data"]["monitors"].as_array().unwrap();
+        assert!(monitors.iter().all(|m| m["maximized"] == json!(false)));
+        let handle = monitors[0]["handle"].as_i64().unwrap();
+        // A layout-only change: nothing, since workspace_updated was not asked for.
+        let mut next = Snapshot::from_manager(&manager(false));
+        next.monitors[0].maximized = true;
+        server.update.send(next).unwrap();
+        let event = read_json(&mut socket);
+        assert_eq!(event["messageType"], "event_subscription");
+        assert_eq!(event["data"]["eventType"], "maximized_changed");
+        assert_eq!(event["data"]["monitor"].as_i64().unwrap(), handle);
+        assert_eq!(event["data"]["maximized"], json!(true));
+        let mut back = Snapshot::from_manager(&manager(false));
+        back.monitors[0].maximized = false;
+        server.update.send(back).unwrap();
+        let event = read_json(&mut socket);
+        assert_eq!(event["data"]["maximized"], json!(false));
     }
 
     #[test]
