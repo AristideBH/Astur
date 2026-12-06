@@ -107,6 +107,55 @@ status bar is): send `layouts`, read one line, `ok ` followed by this JSON
 shows: global in shared mode, per monitor with `per_monitor`. A reply sent in
 the same message as a `layout` command may still show the previous layout.
 
+## A bar that reserves its own space
+
+A bar that does not register as a Windows appbar (an auto-hiding one, say) can
+ask Astur to keep its strip free, instead of a hand-tuned outer gap:
+
+```
+command reserve --monitor <handle> --edge <top|right|bottom|left> --size <px>
+```
+
+`handle` is the monitor's, from `query monitors`; `size` is in physical pixels,
+measured from the screen's edge (bar thickness plus its margin), at most half
+the screen. Tiles stop there, with the outer gap on top, and so does the
+workspace slide, so the bar stays put. Maximized and fullscreen windows still
+take the whole screen. `--size 0` releases the strip at once.
+
+Add `--maximized on` to keep the strip from maximized windows too (an expanded
+bar, say): they then stop before it, and so does the slide of a switch with one.
+`--maximized off`, or leaving it out, keeps the default, so an auto-hiding bar
+still lets a maximized window cover the screen. A window that is fullscreen by
+itself (F11, a video, a game) always keeps the whole screen. The flag is part of
+each declaration: send it again with the size, and `off` gives the screen back
+at once. `query monitors` lists `reserve_maximized: true` when this build takes
+it.
+
+The reservation belongs to the connection. When it closes, Astur holds the
+strip for 10 seconds, so that a bar that reloads or restarts and declares it
+again moves no window. Nothing is saved: declare it after every connect, and
+again when the monitor's handle or the bar's size changes. `query monitors`
+lists the edges this build takes in `reserve_edges`, beside `monitors`: send
+the command only when it is there.
+
+## Knowing at once that a window is maximized
+
+Each monitor in `query monitors` has `maximized`: `true` while a maximized window
+is shown on it (one with a title bar: an app's own fullscreen does not count).
+Send `sub -e maximized_changed` to hear of a change as soon as Astur sees it,
+before the window has finished maximizing. The event does not turn
+`workspace_updated` on, and `all` does not include it. It is sent only for a
+monitor whose state changed, after the subscription reply:
+
+```json
+{"messageType": "event_subscription", "subscriptionId": "astur-workspaces",
+ "success": true, "error": null,
+ "data": {"eventType": "maximized_changed", "monitor": 65537, "maximized": true}}
+```
+
+`monitor` is the handle from `query monitors`. Send the subscription only when
+`maximized_events: true` is there, beside `monitors`.
+
 Only the workspace widget is supported. This is not a full GlazeWM API: binding
 modes, tiling-direction controls, other commands, and window title/process
 metadata are not exposed. Unsupported commands return a failure response.

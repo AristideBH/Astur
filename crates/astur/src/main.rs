@@ -47,7 +47,7 @@ use windows::Win32::Foundation::{
     SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    AlphaBlend, BeginPaint, BitBlt, CombineRgn, CreateBitmap, CreateCompatibleBitmap,
+    AlphaBlend, BeginPaint, BitBlt, ClientToScreen, CombineRgn, CreateBitmap, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
     EnumDisplayMonitors, ExtCreatePen, FillRect, GdiFlush, GetDC, GetMonitorInfoW, GetStockObject,
@@ -2245,12 +2245,17 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let suppress = LRESULT(1);
     // A click (any button) or the wheel (either axis) reveals a running motion
     // now, except an Alt+wheel that scrolls a strip: the command it queues
-    // re-aims the motion.
+    // re-aims the motion. Nor a wheel over a bar (Astur's, or a client's
+    // reserved strip: YASB's layout and workspace widgets turn on it): the bar
+    // queues a command that starts or re-aims a motion, and the next notches
+    // or a touchpad's inertia would cut it short.
     if GLIDE_BUSY.load(Ordering::Acquire)
         && (matches!(
             msg,
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-        ) || (matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) && !alt_wheel_scrolls(pt)))
+        ) || (matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+            && !alt_wheel_scrolls(pt)
+            && !wheel_over_bar(pt)))
     {
         cancel_glide();
     }
@@ -2719,6 +2724,12 @@ enum Cmd {
     /// normal title rates the queue never grows; it bounds kHz title spam and
     /// renames piling up behind a long command (BAR-10).
     BarRefresh,
+    /// A maximized window moved or was shown while a client's strip holds from
+    /// them (MAX_FIT): put it on its monitor's max_win.
+    FitMaximized(isize),
+    /// A window may have entered or left the maximized state: let the YASB
+    /// server compare its per-monitor `maximized` (hook-coalesced, MAX_PROBE).
+    MaxProbe,
     // Scrolling-layout keys (plan/scrolling.md "Keys"). No-ops off scrolling
     // monitors, except ResizeTile, which is Alt+Shift+H/L's old ResizeMaster
     // there. Signed counts and directions: < 0 left/up, > 0 right/down.
@@ -2792,6 +2803,8 @@ impl Cmd {
             Cmd::ToggleScratchpad => "ToggleScratchpad",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
+            Cmd::FitMaximized(_) => "FitMaximized",
+            Cmd::MaxProbe => "MaxProbe",
             Cmd::ScrollFocus(_) => "ScrollFocus",
             Cmd::ScrollMove(_) => "ScrollMove",
             Cmd::ScrollWheel { .. } => "ScrollWheel",
@@ -3016,6 +3029,65 @@ static BARHIT_L: [AtomicI32; MAX_BARS] = [const { AtomicI32::new(0) }; MAX_BARS]
 static BARHIT_T: [AtomicI32; MAX_BARS] = [const { AtomicI32::new(0) }; MAX_BARS];
 static BARHIT_R: [AtomicI32; MAX_BARS] = [const { AtomicI32::new(0) }; MAX_BARS];
 static BARHIT_B: [AtomicI32; MAX_BARS] = [const { AtomicI32::new(0) }; MAX_BARS];
+
+/// The screen rects of the strips clients reserve (`command reserve`), for the
+/// hook: written by set_reserved, read with plain loads like BARHIT_*.
+const MAX_RESV: usize = 8;
+static RESV_N: AtomicU32 = AtomicU32::new(0);
+static RESV_L: [AtomicI32; MAX_RESV] = [const { AtomicI32::new(0) }; MAX_RESV];
+static RESV_T: [AtomicI32; MAX_RESV] = [const { AtomicI32::new(0) }; MAX_RESV];
+static RESV_R: [AtomicI32; MAX_RESV] = [const { AtomicI32::new(0) }; MAX_RESV];
+static RESV_B: [AtomicI32; MAX_RESV] = [const { AtomicI32::new(0) }; MAX_RESV];
+
+/// The strip `r` takes from the screen `full`, as a rect.
+fn strip_rect(full: RECT, r: &yasb::Reservation) -> RECT {
+    let mut s = full;
+    match r.edge {
+        0 => s.bottom = full.top + r.size,
+        1 => s.left = full.right - r.size,
+        2 => s.top = full.bottom - r.size,
+        _ => s.right = full.left + r.size,
+    }
+    s
+}
+
+/// Publish the reserved strips (at most MAX_RESV) for `wheel_over_bar`.
+fn resv_publish(monitors: &[Monitor], reserved: &[yasb::Reservation]) {
+    let mut n = 0;
+    for r in reserved.iter().filter(|r| r.size > 0) {
+        let Some(m) = monitors.iter().find(|m| m.hmon == r.monitor) else {
+            continue;
+        };
+        if n == MAX_RESV {
+            break;
+        }
+        let s = strip_rect(m.full, r);
+        RESV_L[n].store(s.left, Ordering::Relaxed);
+        RESV_T[n].store(s.top, Ordering::Relaxed);
+        RESV_R[n].store(s.right, Ordering::Relaxed);
+        RESV_B[n].store(s.bottom, Ordering::Relaxed);
+        n += 1;
+    }
+    RESV_N.store(n as u32, Ordering::Release);
+}
+
+/// Is the wheel at `pt` over a bar: one of Astur's (BARHIT_*) or a client's
+/// reserved strip? Hook-legal: atomic loads only, and none when no bar exists.
+fn wheel_over_bar(pt: POINT) -> bool {
+    let inside = |l: &AtomicI32, t: &AtomicI32, r: &AtomicI32, b: &AtomicI32| {
+        pt.x >= l.load(Ordering::Relaxed)
+            && pt.x < r.load(Ordering::Relaxed)
+            && pt.y >= t.load(Ordering::Relaxed)
+            && pt.y < b.load(Ordering::Relaxed)
+    };
+    let strips = (RESV_N.load(Ordering::Acquire) as usize).min(MAX_RESV);
+    (0..strips).any(|i| inside(&RESV_L[i], &RESV_T[i], &RESV_R[i], &RESV_B[i]))
+        || (BARS_HOT.load(Ordering::Relaxed)
+            && (0..MAX_BARS).any(|i| {
+                BARHIT_HWND[i].load(Ordering::Relaxed) != 0
+                    && inside(&BARHIT_L[i], &BARHIT_T[i], &BARHIT_R[i], &BARHIT_B[i])
+            }))
+}
 
 /// Publish (or clear, with w=0 rects) a bar's wheel hit rect for the hook.
 fn barhit_publish(hwnd: isize, r: Option<RECT>) {
@@ -4942,11 +5014,14 @@ fn scroll_action(name: &str) -> Option<Cmd> {
 
 /// One physical display: its own workspaces, tiled on its own work area.
 struct Monitor {
-    hmon: isize,     // HMONITOR (raw) — identity across enumerations
-    full: RECT,      // whole monitor (rcMonitor): off-screen tests need it, not the work area
-    base_work: RECT, // taskbar-excluded area, before the bar is subtracted
-    work_area: RECT, // tiling area (base_work minus the status bar)
-    gaps: [i32; 4],  // outer gap per edge (top, right, bottom, left), set by reserve_bar
+    hmon: isize,      // HMONITOR (raw) — identity across enumerations
+    full: RECT,       // whole monitor (rcMonitor): off-screen tests need it, not the work area
+    base_work: RECT,  // taskbar-excluded area, before the bar is subtracted
+    work_area: RECT,  // tiling area (base_work minus the status bar)
+    unreserved: RECT, // work_area before an external bar's reservation (reserve_bar)
+    gaps: [i32; 4],   // outer gap per edge (top, right, bottom, left), set by reserve_bar
+    max_slide: RECT,  // unreserved, minus the strips declared `--maximized on` (slide_area)
+    max_win: RECT,    // base_work minus those strips: where a maximized window stops
     workspaces: Vec<Workspace>,
     active: usize, // index of the currently-shown workspace
 }
@@ -4962,6 +5037,9 @@ impl Monitor {
             full: work_area,
             base_work: work_area,
             work_area,
+            unreserved: work_area,
+            max_slide: work_area,
+            max_win: work_area,
             gaps: [0; 4],
             workspaces,
             active: 0,
@@ -5002,6 +5080,9 @@ struct Manager {
     /// pruned on destroy (Cmd::Remove), kept across a close-to-tray hide.
     /// Stored fitted to the tile area (natural_store). Not persisted.
     natural: HashMap<isize, (i32, i32)>,
+    /// Screen edges a workspace-server client's own bar holds (`command
+    /// reserve`); not persisted. See reserve_bar.
+    reserved: Vec<yasb::Reservation>,
 }
 
 impl Manager {
@@ -5938,7 +6019,9 @@ fn distribute_workspaces(
 /// Recompute every monitor's tiling work area from its base (taskbar-excluded)
 /// area, leaving room for the status bar so tiled windows never sit under it.
 /// Idempotent — safe to call again on config reload.
-unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config) {
+/// `reserved` are an external bar's strips, kept out of the tiling area while
+/// the workspace server that holds them runs.
+unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config, reserved: &[yasb::Reservation]) {
     let primary = primary_index(monitors);
     let mask = cfg.bar_monitor_mask();
     for (index, m) in monitors.iter_mut().enumerate() {
@@ -5969,6 +6052,183 @@ unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config) {
                 m.work_area.top += reserved;
             }
         }
+        m.unreserved = m.work_area;
+        m.max_slide = m.work_area;
+        m.max_win = m.base_work;
+        if !cfg.workspace_server() {
+            continue;
+        }
+        // Measured from the screen's edge, so a strip Windows already keeps
+        // (taskbar, appbar) is not counted twice.
+        for r in reserved.iter().filter(|r| r.monitor == m.hmon) {
+            apply_strip(&mut m.work_area, m.full, r);
+            // A maximized window keeps the screen, unless the client asked
+            // for its strip to hold there too (`--maximized on`).
+            if r.maximized {
+                apply_strip(&mut m.max_slide, m.full, r);
+                apply_strip(&mut m.max_win, m.full, r);
+            }
+        }
+    }
+}
+
+/// `area` less the strip `r`, measured from the screen `full`'s edge.
+fn apply_strip(area: &mut RECT, full: RECT, r: &yasb::Reservation) {
+    match r.edge {
+        0 => area.top = area.top.max(full.top + r.size),
+        1 => area.right = area.right.min(full.right - r.size),
+        2 => area.bottom = area.bottom.min(full.bottom - r.size),
+        _ => area.left = area.left.max(full.left + r.size),
+    }
+}
+
+/// Where a workspace switch slides: the tiling area, which leaves a
+/// reserved bar still. With a maximized window on either side the bar is
+/// covered or gone, and the slide takes its strip too, except a strip the
+/// client declared `--maximized on`: maximized windows stop before it.
+fn slide_area(m: &Monitor, maximized: bool) -> RECT {
+    if maximized {
+        m.max_slide
+    } else {
+        m.work_area
+    }
+}
+
+/// A maximized window's rect that puts its visible frame on `area`: its
+/// current `rect` moved by the difference between `area` and its `frame`
+/// (the invisible resize borders stay outside it). None when it is there.
+/// `top_on_rect`: put the TOP of the rect itself on `area.top` instead (see
+/// `paints_its_top_border`); left, right and bottom still follow the frame.
+fn maximized_fit(rect: RECT, frame: RECT, area: RECT, top_on_rect: bool) -> Option<RECT> {
+    let to = RECT {
+        left: rect.left + area.left - frame.left,
+        top: if top_on_rect {
+            area.top
+        } else {
+            rect.top + area.top - frame.top
+        },
+        right: rect.right + area.right - frame.right,
+        bottom: rect.bottom + area.bottom - frame.bottom,
+    };
+    (to != rect).then_some(to)
+}
+
+/// Does this window paint its own colour into the invisible border above its
+/// frame? Chromium and Electron windows with a NATIVE caption (OpenBot) do:
+/// the caption fills the 12 px or so that a native maximize leaves off the
+/// screen, and its title and buttons are laid out in all of it. Under a bar,
+/// those pixels are hidden behind it, so the top of the rect, not of the
+/// frame, goes on the bar's edge: the caption grows by that border, nothing
+/// is cut. One that draws its own title bar (VS Code: its client area starts
+/// at the frame, `client_below_frame` 0) has a plain border, which is better
+/// hidden: moved, it would show as a grey strip.
+fn paints_its_top_border(class: &str, client_below_frame: i32) -> bool {
+    class == "Chrome_WidgetWin_1" && client_below_frame > 4
+}
+
+/// Set while any client's strip holds from maximized windows (and for one
+/// pass after the last goes, which gives the screen back). Read by the
+/// WinEvent hook, so a maximize only costs it a load when nobody asked.
+static MAX_FIT: AtomicBool = AtomicBool::new(false);
+/// A `Cmd::MaxProbe` is queued and not yet run: the hook queues one at a time.
+static MAX_PROBE: AtomicBool = AtomicBool::new(false);
+
+/// Does monitor `m` show a maximized window (captioned: an app's own
+/// fullscreen is not one) on its active workspace?
+unsafe fn monitor_maximized(m: &Monitor) -> bool {
+    m.workspaces.get(m.active).is_some_and(|ws| {
+        shown_windows(ws).any(|h| {
+            let w = hwnd_from(h);
+            IsZoomed(w).as_bool()
+                && !IsIconic(w).as_bool()
+                && IsWindowVisible(w).as_bool()
+                && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0
+        })
+    })
+}
+
+/// Put maximized window `h` on its monitor's `max_win`: Windows maximizes to
+/// the taskbar's work area and knows no client bar. Only a real maximized
+/// window (captioned: an app's own fullscreen keeps the whole screen) that is
+/// shown. No-op where it already is, so Astur's own move, which raises another
+/// location event, ends the loop.
+unsafe fn fit_maximized(mgr: &Manager, h: isize) {
+    let hwnd = hwnd_from(h);
+    if !IsZoomed(hwnd).as_bool()
+        || IsIconic(hwnd).as_bool()
+        || !IsWindowVisible(hwnd).as_bool()
+        || GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0
+    {
+        return;
+    }
+    let mi = monitor_index_for_window(mgr, hwnd);
+    let (mut rect, Some(frame)) = (RECT::default(), frame_bounds(hwnd)) else {
+        return;
+    };
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return;
+    }
+    let m = &mgr.monitors[mi];
+    // Only with a strip on the top edge: without one, a native maximize
+    // already has the border off the screen and the frame is right.
+    let top_on_rect = m.max_win.top > m.base_work.top && {
+        let mut client = POINT { x: 0, y: 0 };
+        ClientToScreen(hwnd, &mut client).as_bool()
+            && paints_its_top_border(&window_class(hwnd), client.y - frame.top)
+    };
+    if let Some(to) = maximized_fit(rect, frame, m.max_win, top_on_rect) {
+        set_pos_raw(h, to);
+    }
+}
+
+/// `fit_maximized` for every shown window of every monitor's active workspace.
+unsafe fn fit_maximized_all(mgr: &Manager) {
+    for m in &mgr.monitors {
+        for &h in &m.workspaces[m.active].windows {
+            fit_maximized(mgr, h);
+        }
+    }
+}
+
+/// The clients' reservations changed: move what they move. The first changed
+/// monitor glides (the focused one when it is one), the others place at once.
+unsafe fn set_reserved(mgr: &mut Manager, reserved: Vec<yasb::Reservation>) {
+    mgr.reserved = reserved;
+    resv_publish(&mgr.monitors, &mgr.reserved);
+    let before: Vec<RECT> = mgr.monitors.iter().map(|m| m.work_area).collect();
+    let max_before: Vec<RECT> = mgr.monitors.iter().map(|m| m.max_win).collect();
+    reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
+    // Maximized windows follow their own area: moved when it changed, and
+    // once more after the last `--maximized on` strip is gone, so none stays
+    // short of the screen.
+    let max_changed = mgr
+        .monitors
+        .iter()
+        .zip(&max_before)
+        .any(|(m, b)| m.max_win != *b);
+    let max_on = mgr.reserved.iter().any(|r| r.maximized && r.size > 0);
+    if max_changed && (max_on || MAX_FIT.load(Ordering::Relaxed)) {
+        fit_maximized_all(mgr);
+    }
+    MAX_FIT.store(max_on, Ordering::Relaxed);
+    let mut changed: Vec<usize> = (0..mgr.monitors.len())
+        .filter(|&mi| mgr.monitors[mi].work_area != before[mi])
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    snap_clear();
+    cold_clear();
+    wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, false);
+    log_monitors(mgr);
+    ensure_visible_all(mgr);
+    changed.sort_by_key(|&mi| mi == mgr.focused_mon);
+    let last = changed.pop();
+    for mi in changed {
+        retile_monitor_opts(mgr, mi, true);
+    }
+    if let Some(mi) = last {
+        retile_monitor(mgr, mi);
     }
 }
 
@@ -12364,7 +12624,13 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     let hmon = mgr.monitors[mi].hmon;
     // Slide region = the tiling work area, NOT the full monitor. This excludes the
     // navbar, so the bar stays pinned above the slide instead of moving with it.
-    let full = mgr.monitors[mi].work_area;
+    let maximized = [old, n].iter().any(|&wi| {
+        mgr.monitors[mi].workspaces[wi]
+            .windows
+            .iter()
+            .any(|&h| IsZoomed(hwnd_from(h)).as_bool())
+    });
+    let full = slide_area(&mgr.monitors[mi], maximized);
     let (w, h) = (full.right - full.left, full.bottom - full.top);
 
     // Empty to empty: nothing but wallpaper would move, so no capture, no
@@ -12641,7 +12907,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
             }
         }
     }
-    reserve_bar(&mut fresh, &mgr.cfg);
+    reserve_bar(&mut fresh, &mgr.cfg, &mgr.reserved);
     mgr.monitors = fresh;
     mgr.primary = primary;
     // New monitors / work areas: new crop targets, every old crop stale.
@@ -12780,7 +13046,7 @@ unsafe fn refresh_work_areas(mgr: &mut Manager) {
     // Cached snapshots show the old layout (cold ones the old tile sizes).
     snap_clear();
     cold_clear();
-    reserve_bar(&mut mgr.monitors, &mgr.cfg);
+    reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
     wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, false);
     log_monitors(mgr);
     ensure_visible_all(mgr);
@@ -13801,7 +14067,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 // A lower count folds removed workspaces into workspace 0,
                 // and can make it the active one: their visibility flips.
                 normalize_visibility(mgr);
-                reserve_bar(&mut mgr.monitors, &mgr.cfg);
+                reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
             }
             if g.wm || g.anim {
                 // Bar height and the animation settings may have changed: new
@@ -14080,6 +14346,11 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         // its top). Cleared here too, before any title is read, so a rename
         // from now on queues exactly one more refresh.
         Cmd::BarRefresh => bar_refresh_clear(&BAR_REFRESH_QUEUED),
+        Cmd::FitMaximized(h) => fit_maximized(mgr, h),
+        Cmd::MaxProbe => {
+            MAX_PROBE.store(false, Ordering::Relaxed);
+            yasb::publish(mgr);
+        }
         Cmd::RetileFor(h) => {
             // A minimise (this command's MINIMIZESTART) drops the window's
             // DWM surface: cold until it is placed on screen again.
@@ -19914,7 +20185,7 @@ fn manager_loop(cfg: Config) {
                 monitor.active = active.min(monitor.workspaces.len().saturating_sub(1));
             }
         }
-        reserve_bar(&mut monitors, &cfg);
+        reserve_bar(&mut monitors, &cfg, &[]);
         let mut m = Manager {
             monitors,
             focused_mon: primary,
@@ -19923,6 +20194,7 @@ fn manager_loop(cfg: Config) {
             cfg,
             pending_launch_mon: 0,
             natural: HashMap::new(),
+            reserved: Vec::new(),
         };
         log_monitors(&m);
         assign_existing_windows(&mut m);
@@ -20591,6 +20863,38 @@ unsafe extern "system" fn win_event_proc(
     }
     if id_object != 0 || id_child != 0 || hwnd.0.is_null() {
         return;
+    }
+    // A client's strip holds from maximized windows (MAX_FIT): a maximize, a
+    // restore to maximized or a move of the shown window lands on the strip, so
+    // fit it. One atomic load when nobody asked. Any zoomed window, foreground
+    // or not: a maximize from another process leaves focus elsewhere. Astur's own fit raises one more event, which
+    // finds the window in place.
+    if MAX_FIT.load(Ordering::Relaxed)
+        && matches!(
+            event,
+            EVENT_OBJECT_LOCATIONCHANGE | EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND
+        )
+        && IsZoomed(hwnd).as_bool()
+    {
+        push_cmd(Cmd::FitMaximized(hwnd.0 as isize));
+    }
+    // The YASB server's `maximized_changed`: a zoomed state may have flipped.
+    // Only when the server runs, and one queued probe at a time.
+    if yasb::enabled()
+        && matches!(
+            event,
+            EVENT_OBJECT_LOCATIONCHANGE
+                | EVENT_SYSTEM_FOREGROUND
+                | EVENT_SYSTEM_MOVESIZEEND
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_HIDE
+                | EVENT_OBJECT_DESTROY
+                | EVENT_SYSTEM_MINIMIZESTART
+                | EVENT_SYSTEM_MINIMIZEEND
+        )
+        && !MAX_PROBE.swap(true, Ordering::Relaxed)
+    {
+        push_cmd(Cmd::MaxProbe);
     }
     match event {
         EVENT_OBJECT_SHOW => ev_count(EVC_SHOW),
@@ -28302,6 +28606,7 @@ mod tests {
             cfg: Config::defaults(),
             pending_launch_mon: 0,
             natural: HashMap::new(),
+            reserved: Vec::new(),
         }
     }
 

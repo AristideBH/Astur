@@ -20,6 +20,81 @@ const MAX_CLIENTS: usize = 16;
 const IO_TICK: Duration = Duration::from_millis(16);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// A client's bar keeps this much of one screen edge: tiling and the
+/// workspace slide stop before it. Maximized windows still take the screen,
+/// unless the client declared `--maximized on` for the strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Reservation {
+    pub monitor: isize,
+    /// Index into EDGES, in outer-gap order.
+    pub edge: usize,
+    /// Physical px from the screen's edge. Zero releases it.
+    pub size: i32,
+    /// Maximized windows stop before the strip too (`--maximized on`).
+    pub maximized: bool,
+}
+
+pub(super) const EDGES: [&str; 4] = ["top", "right", "bottom", "left"];
+
+/// How long a reservation outlives its client's connection: a bar that
+/// reloads or restarts declares it again, and no window moves.
+const RELEASE_GRACE: Duration = Duration::from_secs(10);
+
+/// What the clients hold between them.
+#[derive(Default)]
+struct Held {
+    /// Reservations whose client went, with the time they lapse.
+    orphans: Vec<(Reservation, Instant)>,
+    /// The last set handed to the manager.
+    applied: Vec<Reservation>,
+}
+
+fn same_strip(a: &Reservation, b: &Reservation) -> bool {
+    (a.monitor, a.edge) == (b.monitor, b.edge)
+}
+
+/// Put `new` in a client's list, in place of what it had for that strip. A
+/// release stays listed, so that it also ends an orphan of the strip.
+fn declare(own: &mut Vec<Reservation>, new: Reservation) {
+    own.retain(|r| !same_strip(r, &new));
+    own.push(new);
+}
+
+impl Held {
+    fn orphan(&mut self, lost: &[Reservation], now: Instant) {
+        for new in lost.iter().filter(|r| r.size > 0) {
+            self.orphans.retain(|(r, _)| !same_strip(r, new));
+            self.orphans.push((*new, now + RELEASE_GRACE));
+        }
+    }
+
+    /// The set to apply, given what connected clients declare, when it differs
+    /// from the last one. A declaration ends the orphan of its strip.
+    fn settle(&mut self, live: &[Reservation], now: Instant) -> Option<Vec<Reservation>> {
+        self.orphans
+            .retain(|(r, until)| now < *until && !live.iter().any(|l| same_strip(l, r)));
+        let mut all: Vec<Reservation> = Vec::new();
+        for new in live
+            .iter()
+            .chain(self.orphans.iter().map(|(r, _)| r))
+            .filter(|r| r.size > 0)
+        {
+            match all.iter_mut().find(|r| same_strip(r, new)) {
+                Some(r) => {
+                    r.size = r.size.max(new.size);
+                    r.maximized |= new.maximized;
+                }
+                None => all.push(*new),
+            }
+        }
+        all.sort_by_key(|r| (r.monitor, r.edge));
+        (all != self.applied).then(|| {
+            self.applied.clone_from(&all);
+            all
+        })
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Focus {
     Workspace {
@@ -37,6 +112,11 @@ pub(super) enum Focus {
         target: Option<(isize, usize)>,
         layout: String,
     },
+    /// One client's declaration. The server keeps it; the manager sees only
+    /// `Reserved`.
+    Reserve(Reservation),
+    /// Everything the clients hold now.
+    Reserved(Vec<Reservation>),
 }
 
 #[derive(Default)]
@@ -56,6 +136,8 @@ struct MonitorState {
     /// x, y, width, height of the whole monitor, physical pixels.
     rect: [i32; 4],
     active: usize,
+    /// A maximized window is shown on it (`maximized_changed` follows this).
+    maximized: bool,
     workspaces: Vec<WorkspaceState>,
 }
 
@@ -89,6 +171,7 @@ impl Snapshot {
                     a.handle == b.hmon
                         && a.rect == rect_of(&b.full)
                         && a.active == b.active
+                        && a.maximized == unsafe { super::monitor_maximized(b) }
                         && a.workspaces.len() == b.workspaces.len()
                         && a.workspaces
                             .iter()
@@ -120,6 +203,7 @@ impl Snapshot {
                     handle: m.hmon,
                     rect: rect_of(&m.full),
                     active: m.active,
+                    maximized: unsafe { super::monitor_maximized(m) },
                     workspaces: m
                         .workspaces
                         .iter()
@@ -218,6 +302,22 @@ impl Snapshot {
         )
     }
 
+    /// `command reserve`'s arguments, for a monitor of this model. A strip is
+    /// at most half the screen across it.
+    fn reservation(&self, monitor: &str, edge: &str, size: &str) -> Option<Reservation> {
+        let monitor: isize = monitor.parse().ok()?;
+        let [_, _, width, height] = self.monitors.iter().find(|m| m.handle == monitor)?.rect;
+        let edge = EDGES.iter().position(|e| *e == edge)?;
+        let across = if edge % 2 == 0 { height } else { width };
+        let size: i32 = size.parse().ok()?;
+        (0..=across / 2).contains(&size).then_some(Reservation {
+            monitor,
+            edge,
+            size,
+            maximized: false,
+        })
+    }
+
     fn monitors_json(&self) -> Value {
         let monitors: Vec<_> = self
             .monitors
@@ -258,11 +358,12 @@ impl Snapshot {
                 json!({"type": "monitor", "handle": m.handle,
                 "hardwareId": format!("astur-{}", m.handle),
                 "x": x, "y": y, "width": width, "height": height,
-                "tiling": self.tiling, "children": workspaces})
+                "tiling": self.tiling, "maximized": m.maximized, "children": workspaces})
             })
             .collect();
         // Astur's own field, like the ones on monitors and workspaces.
-        json!({"monitors": monitors, "layout_cycle": self.cycle()})
+        json!({"monitors": monitors, "layout_cycle": self.cycle(),
+            "reserve_edges": EDGES, "reserve_maximized": true, "maximized_events": true})
     }
 }
 
@@ -274,6 +375,11 @@ struct Published {
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the server is wanted: the window hook queues its maximized probe only then.
+pub(super) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
 static STATE: LazyLock<(Mutex<Published>, Condvar)> =
     LazyLock::new(|| (Mutex::new(Published::default()), Condvar::new()));
 
@@ -309,10 +415,17 @@ pub(super) fn layouts_reply() -> String {
 /// Runs only on the manager. Relative commands resolve here so rapid scroll
 /// commands accumulate, instead of all targeting the same stale snapshot.
 pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
+    // Before the gate: an emptied set must reach a manager that just turned
+    // the server off.
+    let focus = match focus {
+        Focus::Reserved(all) => return super::set_reserved(mgr, all),
+        other => other,
+    };
     if !mgr.cfg.workspace_server() || mgr.monitors.is_empty() {
         return;
     }
     let target = match focus {
+        Focus::Reserve(_) | Focus::Reserved(_) => None,
         Focus::Layout { target, layout } => return change_layout(mgr, target, &layout),
         Focus::Workspace { monitor, index } => mgr
             .mon_by_hmon(monitor)
@@ -395,7 +508,9 @@ fn dispatch(
         // Other names (YASB 3 adds window_managed, monitor_added and more) are
         // fine: those events just never come.
         ["sub", "-e", events @ ..]
-            if events.contains(&"workspace_updated") || events.contains(&"all") =>
+            if events.contains(&"workspace_updated")
+                || events.contains(&"all")
+                || events.contains(&"maximized_changed") =>
         {
             *subscribed = true;
             Ok(json!({"subscriptionId": "astur-workspaces"}))
@@ -445,6 +560,35 @@ fn dispatch(
                 json!({})
             })
         }
+        ["command", "reserve", "--monitor", monitor, "--edge", edge, "--size", size] => {
+            match snapshot.reservation(monitor, edge, size) {
+                Some(reservation) => {
+                    enqueue(Focus::Reserve(reservation));
+                    Ok(json!({}))
+                }
+                None => Err("unsupported reservation"),
+            }
+        }
+        // The same, with the strip also kept from maximized windows (`on`) or
+        // not (`off`, what the short form does).
+        ["command", "reserve", "--monitor", monitor, "--edge", edge, "--size", size, "--maximized", flag] =>
+        {
+            let maximized = match *flag {
+                "on" | "true" => Some(true),
+                "off" | "false" => Some(false),
+                _ => None,
+            };
+            match (snapshot.reservation(monitor, edge, size), maximized) {
+                (Some(reservation), Some(maximized)) => {
+                    enqueue(Focus::Reserve(Reservation {
+                        maximized,
+                        ..reservation
+                    }));
+                    Ok(json!({}))
+                }
+                _ => Err("unsupported reservation"),
+            }
+        }
         // YASB sends these after every event even for a workspace-only widget.
         ["query", "binding-modes"] => Ok(json!({"bindingModes": []})),
         _ => Err("Astur supports workspace queries, subscriptions, focus and layout commands only"),
@@ -473,6 +617,8 @@ enum Connection {
     Open {
         socket: WebSocket<TcpStream>,
         subscribed: bool,
+        /// `maximized_changed` asked for: what the client was last told, per monitor.
+        max_seen: Option<Vec<(isize, bool)>>,
         revision: u64,
     },
 }
@@ -480,6 +626,7 @@ enum Connection {
 struct Peer {
     connection: Option<Connection>,
     connected: Instant,
+    reserved: Vec<Reservation>,
 }
 
 fn handshake_result(
@@ -489,6 +636,7 @@ fn handshake_result(
         Ok(socket) => Some(Connection::Open {
             socket,
             subscribed: false,
+            max_seen: None,
             revision: 0,
         }),
         Err(HandshakeError::Interrupted(pending)) => Some(Connection::Handshake(pending)),
@@ -525,6 +673,7 @@ impl Peer {
             Connection::Open {
                 mut socket,
                 mut subscribed,
+                mut max_seen,
                 revision: old_revision,
             } => {
                 let was_subscribed = subscribed;
@@ -535,8 +684,37 @@ impl Peer {
                 for _ in 0..16 {
                     match socket.read() {
                         Ok(Message::Text(text)) => {
+                            let own = &mut self.reserved;
+                            let words: Vec<&str> = text.split_whitespace().collect();
                             let reply =
-                                dispatch(&text, snapshot, monitors, &mut subscribed, enqueue);
+                                dispatch(&text, snapshot, monitors, &mut subscribed, &mut |f| {
+                                    match f {
+                                        Focus::Reserve(r) => declare(own, r),
+                                        other => enqueue(other),
+                                    }
+                                });
+                            // `maximized_changed` rides its own flag: asking only for it
+                            // must not turn workspace_updated on.
+                            match words.as_slice() {
+                                ["sub", "-e", events @ ..]
+                                    if events.contains(&"maximized_changed") =>
+                                {
+                                    if !events.contains(&"workspace_updated")
+                                        && !events.contains(&"all")
+                                    {
+                                        subscribed = was_subscribed;
+                                    }
+                                    max_seen = Some(
+                                        snapshot
+                                            .monitors
+                                            .iter()
+                                            .map(|m| (m.handle, m.maximized))
+                                            .collect(),
+                                    );
+                                }
+                                ["unsub", ..] => max_seen = None,
+                                _ => {}
+                            }
                             if !pending_io(socket.send(reply)) {
                                 return false;
                             }
@@ -560,9 +738,39 @@ impl Peer {
                         return false;
                     }
                 }
+                if let Some(seen) = max_seen.as_mut() {
+                    for m in &snapshot.monitors {
+                        let known = seen.iter_mut().find(|(h, _)| *h == m.handle);
+                        let changed = match known {
+                            Some(e) => std::mem::replace(&mut e.1, m.maximized) != m.maximized,
+                            None => {
+                                seen.push((m.handle, m.maximized));
+                                m.maximized
+                            }
+                        };
+                        if changed {
+                            let event = Message::Text(
+                                json!({
+                                    "messageType": "event_subscription",
+                                    "subscriptionId": "astur-workspaces",
+                                    "success": true, "error": null,
+                                    "data": {"eventType": "maximized_changed",
+                                        "monitor": m.handle, "maximized": m.maximized},
+                                })
+                                .to_string()
+                                .into(),
+                            );
+                            if !pending_io(socket.send(event)) {
+                                return false;
+                            }
+                        }
+                    }
+                    seen.retain(|(h, _)| snapshot.monitors.iter().any(|m| m.handle == *h));
+                }
                 self.connection = Some(Connection::Open {
                     socket,
                     subscribed,
+                    max_seen,
                     revision,
                 });
                 return true;
@@ -575,6 +783,7 @@ impl Peer {
 struct Server {
     listener: TcpListener,
     peers: Vec<Peer>,
+    held: Held,
 }
 
 impl Server {
@@ -584,6 +793,7 @@ impl Server {
         Ok(Self {
             listener,
             peers: Vec::new(),
+            held: Held::default(),
         })
     }
 
@@ -617,11 +827,34 @@ impl Server {
                 self.peers.push(Peer {
                     connection,
                     connected: Instant::now(),
+                    reserved: Vec::new(),
                 });
             }
         }
-        self.peers
-            .retain_mut(|p| p.tick(revision, snapshot, monitors, &mut enqueue));
+        let (held, now) = (&mut self.held, Instant::now());
+        self.peers.retain_mut(|p| {
+            let alive = p.tick(revision, snapshot, monitors, &mut enqueue);
+            if !alive {
+                held.orphan(&p.reserved, now);
+            }
+            alive
+        });
+        let live: Vec<_> = self
+            .peers
+            .iter()
+            .flat_map(|p| p.reserved.iter().copied())
+            .collect();
+        if let Some(all) = self.held.settle(&live, now) {
+            enqueue(Focus::Reserved(all));
+        }
+    }
+}
+
+/// Drop the server and its clients, and what they reserved, without grace:
+/// nobody can come back to it.
+fn close(server: &mut Option<Server>) {
+    if server.take().is_some_and(|s| !s.held.applied.is_empty()) {
+        super::push_cmd(Cmd::YasbFocus(Focus::Reserved(Vec::new())));
     }
 }
 
@@ -635,14 +868,18 @@ pub(super) fn worker() {
         let (port, revision, snapshot) = {
             let mut state = STATE.0.lock().unwrap();
             if state.port == 0 {
-                server = None; // Close listeners and clients on hot disable.
+                if server.is_some() {
+                    drop(state);
+                    close(&mut server); // Listener and clients, on hot disable.
+                    continue;
+                }
                 bound_port = 0;
                 state = STATE.1.wait_while(state, |s| s.port == 0).unwrap();
             }
             (state.port, state.revision, Arc::clone(&state.snapshot))
         };
         if bound_port != port {
-            server = None;
+            close(&mut server);
             bound_port = 0;
             match Server::bind(port) {
                 Ok(new) => {
@@ -708,6 +945,7 @@ mod tests {
             cfg: super::super::Config::defaults(),
             pending_launch_mon: 0,
             natural: Default::default(),
+            reserved: Vec::new(),
         };
         mgr.cfg.per_monitor = per_monitor;
         mgr.cfg.workspace_names = vec!["Code \"main\"".into(), "Chat".into()];
@@ -888,6 +1126,315 @@ mod tests {
         assert!(!before.matches(&mgr), "published: workspace_updated");
     }
 
+    fn screens() -> Manager {
+        let mut mgr = manager(false);
+        for (i, m) in mgr.monitors.iter_mut().enumerate() {
+            let left = i as i32 * 2000;
+            let full = super::super::RECT {
+                left,
+                top: 0,
+                right: left + 2000,
+                bottom: 1000,
+            };
+            (m.full, m.base_work, m.work_area) = (full, full, full);
+        }
+        mgr.cfg.status_bar = super::super::config::StatusBar::from_name("yasb");
+        mgr
+    }
+
+    fn bar(edge: usize, size: i32) -> Reservation {
+        Reservation {
+            monitor: 0x1001,
+            edge,
+            size,
+            maximized: false,
+        }
+    }
+
+    #[test]
+    fn reserve_commands_name_a_monitor_an_edge_and_a_size() {
+        let state = Snapshot::from_manager(&screens());
+        let monitors = state.monitors_json();
+        assert_eq!(
+            monitors["reserve_edges"],
+            json!(["top", "right", "bottom", "left"])
+        );
+        let mut commands = Vec::new();
+        let mut send = |command: &str| {
+            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+                commands.push(f)
+            });
+            serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true
+        };
+        for bad in [
+            "command reserve",
+            "command reserve --monitor 4097 --edge bottom",
+            "command reserve --monitor 9 --edge bottom --size 100",
+            "command reserve --monitor 4097 --edge middle --size 100",
+            "command reserve --monitor 4097 --edge bottom --size -1",
+            "command reserve --monitor 4097 --edge bottom --size 501",
+            "command reserve --monitor 4097 --edge left --size 1001",
+            "command reserve --monitor 4097 --edge bottom --size 100 extra",
+        ] {
+            assert!(!send(bad), "{bad}");
+        }
+        assert!(send(
+            "command reserve --monitor 4097 --edge bottom --size 106"
+        ));
+        assert!(send("command reserve --monitor 4097 --edge left --size 0"));
+        assert_eq!(
+            commands,
+            vec![Focus::Reserve(bar(2, 106)), Focus::Reserve(bar(3, 0))]
+        );
+    }
+
+    #[test]
+    fn a_lost_reservation_is_held_for_the_widget_to_come_back() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let grace = RELEASE_GRACE.as_millis() as u64;
+        let mut held = Held::default();
+        assert_eq!(held.settle(&[], at(0)), None, "nothing to say");
+        let mine = [bar(2, 106)];
+        assert_eq!(held.settle(&mine, at(0)), Some(mine.to_vec()));
+        assert_eq!(held.settle(&mine, at(1)), None, "unchanged");
+        // The widget goes and comes back in time: nothing moves.
+        held.orphan(&mine, at(10));
+        assert_eq!(held.settle(&[], at(11)), None);
+        assert_eq!(held.settle(&mine, at(2000)), None);
+        // It goes for good.
+        held.orphan(&mine, at(3000));
+        assert_eq!(held.settle(&[], at(2999 + grace)), None);
+        assert_eq!(held.settle(&[], at(3000 + grace)), Some(vec![]));
+        // Coming back with another size, or releasing, applies at once.
+        held.settle(&mine, at(0));
+        held.orphan(&mine, at(0));
+        assert_eq!(held.settle(&[bar(2, 80)], at(1)), Some(vec![bar(2, 80)]));
+        held.orphan(&[bar(2, 80)], at(2));
+        assert_eq!(held.settle(&[bar(2, 0)], at(3)), Some(vec![]));
+        // Two clients on one edge: the larger strip; other edges are separate.
+        assert_eq!(
+            held.settle(&[bar(2, 50), bar(0, 20), bar(2, 70)], at(4)),
+            Some(vec![bar(0, 20), bar(2, 70)])
+        );
+    }
+
+    #[test]
+    fn a_reservation_shrinks_the_tiling_area_from_the_screen_edge() {
+        let mut mgr = screens();
+        // A Windows taskbar or an appbar already holds 40 px at the bottom.
+        mgr.monitors[1].base_work.bottom = 960;
+        let reserved = [bar(2, 106), bar(3, 30)];
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &reserved) };
+        let m = &mgr.monitors[1];
+        assert_eq!(
+            (
+                m.work_area.left,
+                m.work_area.top,
+                m.work_area.right,
+                m.work_area.bottom
+            ),
+            (2030, 0, 4000, 894),
+            "measured from the screen, not added to the taskbar"
+        );
+        assert_eq!((m.unreserved.left, m.unreserved.bottom), (2000, 960));
+        assert_eq!(mgr.monitors[0].work_area.bottom, 1000, "that screen only");
+        // A smaller strip than what Windows already keeps changes nothing.
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &[bar(2, 20)]) };
+        assert_eq!(mgr.monitors[1].work_area.bottom, 960);
+        // With the workspace server off there is no client to hold it.
+        mgr.cfg.status_bar = super::super::config::StatusBar::from_name("none");
+        assert!(!mgr.cfg.workspace_server());
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &reserved) };
+        assert_eq!(mgr.monitors[1].work_area.bottom, 960);
+    }
+
+    #[test]
+    fn a_switch_slides_the_whole_area_when_a_window_covers_the_bar() {
+        let mut mgr = screens();
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &[bar(2, 106)]) };
+        let m = &mgr.monitors[1];
+        assert_eq!(super::super::slide_area(m, false).bottom, 894, "bar stays");
+        assert_eq!(super::super::slide_area(m, true).bottom, 1000, "maximized");
+    }
+
+    #[test]
+    fn a_wheel_over_a_reserved_strip_is_a_wheel_over_a_bar() {
+        use super::super::{resv_publish, strip_rect, wheel_over_bar, POINT, RECT};
+        let mgr = screens();
+        let full = mgr.monitors[1].full; // 2000..4000 x 0..1000
+        let rect = |edge, size| strip_rect(full, &bar(edge, size));
+        let r = |l, t, rt, b| RECT {
+            left: l,
+            top: t,
+            right: rt,
+            bottom: b,
+        };
+        assert_eq!(rect(0, 53), r(2000, 0, 4000, 53));
+        assert_eq!(rect(2, 53), r(2000, 947, 4000, 1000));
+        assert_eq!(rect(1, 30), r(3970, 0, 4000, 1000));
+        assert_eq!(rect(3, 30), r(2000, 0, 2030, 1000));
+
+        let at = |x, y| POINT { x, y };
+        resv_publish(&mgr.monitors, &[bar(0, 53)]);
+        assert!(wheel_over_bar(at(3000, 10)), "on the bar");
+        assert!(wheel_over_bar(at(2000, 52)), "its first pixels");
+        assert!(!wheel_over_bar(at(3000, 53)), "just below it");
+        assert!(!wheel_over_bar(at(500, 10)), "another screen");
+        // Released, and a strip of an unknown monitor, hold nothing.
+        resv_publish(&mgr.monitors, &[bar(0, 0)]);
+        assert!(!wheel_over_bar(at(3000, 10)));
+        let unknown = Reservation {
+            monitor: 99,
+            ..bar(0, 53)
+        };
+        resv_publish(&mgr.monitors, &[unknown]);
+        assert!(!wheel_over_bar(at(3000, 10)));
+    }
+
+    #[test]
+    fn a_maximized_strip_stops_maximized_windows_and_their_slide() {
+        let mut mgr = screens();
+        mgr.monitors[1].base_work.bottom = 960; // the taskbar's 40 px
+        let held = Reservation {
+            maximized: true,
+            ..bar(2, 106)
+        };
+        let other = Reservation {
+            maximized: false,
+            ..bar(3, 30)
+        };
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &[held, other]) };
+        let m = &mgr.monitors[1];
+        // Only the flagged strip, measured from the screen like the tiling one.
+        assert_eq!((m.max_win.left, m.max_win.bottom), (2000, 894));
+        assert_eq!(super::super::slide_area(m, true).bottom, 894);
+        assert_eq!(super::super::slide_area(m, false).bottom, 894);
+        assert_eq!(m.work_area.left, 2030, "tiles still keep both");
+        // Without the flag nothing changes for maximized windows.
+        unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &[bar(2, 106)]) };
+        let m = &mgr.monitors[1];
+        assert_eq!(
+            m.max_win.bottom, 960,
+            "the taskbar's area, as Windows has it"
+        );
+        assert_eq!(super::super::slide_area(m, true).bottom, 960);
+    }
+
+    #[test]
+    fn a_maximized_window_is_moved_by_how_far_its_frame_is_off() {
+        use super::super::{maximized_fit, RECT};
+        let r = |l, t, rt, b| RECT {
+            left: l,
+            top: t,
+            right: rt,
+            bottom: b,
+        };
+        // Windows maximizes a frame onto the work area, borders 8 px outside.
+        let frame = r(0, 0, 1920, 1040);
+        let rect = r(-8, -8, 1928, 1048);
+        assert_eq!(
+            maximized_fit(rect, frame, frame, false),
+            None,
+            "already there"
+        );
+        assert_eq!(
+            maximized_fit(rect, frame, r(0, 53, 1920, 1040), false),
+            Some(r(-8, 45, 1928, 1048)),
+            "top strip: the borders stay outside the area"
+        );
+        assert_eq!(
+            maximized_fit(r(-8, 45, 1928, 1048), r(0, 53, 1920, 1040), frame, false),
+            Some(rect),
+            "released: back to where Windows had it"
+        );
+    }
+
+    #[test]
+    fn a_chromium_window_puts_the_top_of_its_rect_on_the_strip() {
+        use super::super::{maximized_fit, paints_its_top_border, RECT};
+        let r = |l, t, rt, b| RECT {
+            left: l,
+            top: t,
+            right: rt,
+            bottom: b,
+        };
+        assert!(
+            paints_its_top_border("Chrome_WidgetWin_1", 40),
+            "native caption"
+        );
+        assert!(
+            !paints_its_top_border("Chrome_WidgetWin_1", 0),
+            "own title bar (VS Code): its border is plain"
+        );
+        assert!(!paints_its_top_border("MozillaWindowClass", 40));
+        assert!(!paints_its_top_border("CabinetWClass", 40));
+        // OpenBot as measured at 175 %: 12 px of border around a frame that
+        // Astur put on a 93 px strip.
+        let area = r(0, 93, 3120, 2080);
+        let rect = r(-12, 81, 3132, 2092);
+        let frame = r(0, 93, 3120, 2080);
+        assert_eq!(
+            maximized_fit(rect, frame, area, true),
+            Some(r(-12, 93, 3132, 2092)),
+            "the top of the rect goes to 93; the bottom stays offscreen"
+        );
+        // Placed: the frame is now 12 px lower, and nothing moves again.
+        let (rect, frame) = (r(-12, 93, 3132, 2092), r(0, 105, 3120, 2080));
+        assert_eq!(maximized_fit(rect, frame, area, true), None, "stable");
+        // The strip released: the frame goes back on the area, the border off
+        // the screen, as Windows had it.
+        let screen = r(0, 0, 3120, 2080);
+        assert_eq!(
+            maximized_fit(rect, frame, screen, false),
+            Some(r(-12, -12, 3132, 2092))
+        );
+    }
+
+    #[test]
+    fn reserve_takes_a_maximized_flag_and_the_list_merges_it() {
+        let state = Snapshot::from_manager(&screens());
+        let monitors = state.monitors_json();
+        assert_eq!(monitors["reserve_maximized"], json!(true));
+        let mut commands = Vec::new();
+        let mut send = |command: &str| {
+            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+                commands.push(f)
+            });
+            serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true
+        };
+        let long = "command reserve --monitor 4097 --edge top --size 53 --maximized";
+        assert!(send(&format!("{long} on")));
+        assert!(send(&format!("{long} off")));
+        assert!(!send(&format!("{long} maybe")));
+        assert!(!send(long), "a flag needs its value");
+        assert_eq!(
+            commands,
+            vec![
+                Focus::Reserve(Reservation {
+                    maximized: true,
+                    ..bar(0, 53)
+                }),
+                Focus::Reserve(bar(0, 53)),
+            ]
+        );
+        // A strip flagged by one client stays flagged when two share an edge.
+        let mut held = Held::default();
+        let on = Reservation {
+            maximized: true,
+            ..bar(0, 53)
+        };
+        let at = Instant::now();
+        assert_eq!(
+            held.settle(&[bar(0, 60), on], at),
+            Some(vec![Reservation {
+                size: 60,
+                maximized: true,
+                ..bar(0, 53)
+            }])
+        );
+    }
+
     #[test]
     fn the_layout_cycle_is_served_as_it_steps_and_published() {
         let mut mgr = manager(false);
@@ -1049,6 +1596,74 @@ mod tests {
 
     fn read_json(socket: &mut WebSocket<TcpStream>) -> Value {
         serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn maximized_changed_follows_each_monitor_and_only_when_asked_for() {
+        let server = TestServer::start();
+        let mut socket = server.connect();
+        socket
+            .send(Message::text("sub -e maximized_changed"))
+            .unwrap();
+        assert_eq!(read_json(&mut socket)["success"], true);
+        socket.send(Message::text("query monitors")).unwrap();
+        let query = read_json(&mut socket);
+        assert_eq!(query["data"]["maximized_events"], json!(true));
+        let monitors = query["data"]["monitors"].as_array().unwrap();
+        assert!(monitors.iter().all(|m| m["maximized"] == json!(false)));
+        let handle = monitors[0]["handle"].as_i64().unwrap();
+        // A layout-only change: nothing, since workspace_updated was not asked for.
+        let mut next = Snapshot::from_manager(&manager(false));
+        next.monitors[0].maximized = true;
+        server.update.send(next).unwrap();
+        let event = read_json(&mut socket);
+        assert_eq!(event["messageType"], "event_subscription");
+        assert_eq!(event["data"]["eventType"], "maximized_changed");
+        assert_eq!(event["data"]["monitor"].as_i64().unwrap(), handle);
+        assert_eq!(event["data"]["maximized"], json!(true));
+        let mut back = Snapshot::from_manager(&manager(false));
+        back.monitors[0].maximized = false;
+        server.update.send(back).unwrap();
+        let event = read_json(&mut socket);
+        assert_eq!(event["data"]["maximized"], json!(false));
+    }
+
+    #[test]
+    fn a_reservation_survives_its_client_reconnecting() {
+        let server = TestServer::start();
+        server
+            .update
+            .send(Snapshot::from_manager(&screens()))
+            .unwrap();
+        let reserve = "command reserve --monitor 4097 --edge bottom --size 106";
+        let declare = |socket: &mut WebSocket<TcpStream>| loop {
+            // Refused until the server has the model with real screens.
+            socket.send(Message::text(reserve)).unwrap();
+            if read_json(socket)["success"] == true {
+                break;
+            }
+        };
+        let quiet = Duration::from_millis(100);
+        let mut socket = server.connect();
+        declare(&mut socket);
+        assert_eq!(
+            server.commands.recv_timeout(Duration::from_secs(3)),
+            Ok(Focus::Reserved(vec![bar(2, 106)])),
+            "the manager hears the set, never the declaration"
+        );
+        drop(socket);
+        assert!(server.commands.recv_timeout(quiet).is_err(), "held");
+        let mut socket = server.connect();
+        declare(&mut socket);
+        assert!(server.commands.recv_timeout(quiet).is_err(), "unchanged");
+        socket
+            .send(Message::text(reserve.replace("106", "0")))
+            .unwrap();
+        assert_eq!(
+            server.commands.recv_timeout(Duration::from_secs(3)),
+            Ok(Focus::Reserved(vec![])),
+            "released at once"
+        );
     }
 
     #[test]
