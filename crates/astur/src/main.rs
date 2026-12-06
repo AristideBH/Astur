@@ -2245,12 +2245,17 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let suppress = LRESULT(1);
     // A click (any button) or the wheel (either axis) reveals a running motion
     // now, except an Alt+wheel that scrolls a strip: the command it queues
-    // re-aims the motion.
+    // re-aims the motion. Nor a wheel over a bar (Astur's, or a client's
+    // reserved strip: YASB's layout and workspace widgets turn on it): the bar
+    // queues a command that starts or re-aims a motion, and the next notches
+    // or a touchpad's inertia would cut it short.
     if GLIDE_BUSY.load(Ordering::Acquire)
         && (matches!(
             msg,
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-        ) || (matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) && !alt_wheel_scrolls(pt)))
+        ) || (matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL)
+            && !alt_wheel_scrolls(pt)
+            && !wheel_over_bar(pt)))
     {
         cancel_glide();
     }
@@ -3026,6 +3031,65 @@ fn barhit_publish(hwnd: isize, r: Option<RECT>) {
     // Reuse the slot already holding this hwnd, else the first empty one.
     let slot = (0..MAX_BARS)
         .find(|&i| BARHIT_HWND[i].load(Ordering::Relaxed) == hwnd)
+/// The screen rects of the strips clients reserve (`command reserve`), for the
+/// hook: written by set_reserved, read with plain loads like BARHIT_*.
+const MAX_RESV: usize = 8;
+static RESV_N: AtomicU32 = AtomicU32::new(0);
+static RESV_L: [AtomicI32; MAX_RESV] = [const { AtomicI32::new(0) }; MAX_RESV];
+static RESV_T: [AtomicI32; MAX_RESV] = [const { AtomicI32::new(0) }; MAX_RESV];
+static RESV_R: [AtomicI32; MAX_RESV] = [const { AtomicI32::new(0) }; MAX_RESV];
+static RESV_B: [AtomicI32; MAX_RESV] = [const { AtomicI32::new(0) }; MAX_RESV];
+
+/// The strip `r` takes from the screen `full`, as a rect.
+fn strip_rect(full: RECT, r: &yasb::Reservation) -> RECT {
+    let mut s = full;
+    match r.edge {
+        0 => s.bottom = full.top + r.size,
+        1 => s.left = full.right - r.size,
+        2 => s.top = full.bottom - r.size,
+        _ => s.right = full.left + r.size,
+    }
+    s
+}
+
+/// Publish the reserved strips (at most MAX_RESV) for `wheel_over_bar`.
+fn resv_publish(monitors: &[Monitor], reserved: &[yasb::Reservation]) {
+    let mut n = 0;
+    for r in reserved.iter().filter(|r| r.size > 0) {
+        let Some(m) = monitors.iter().find(|m| m.hmon == r.monitor) else {
+            continue;
+        };
+        if n == MAX_RESV {
+            break;
+        }
+        let s = strip_rect(m.full, r);
+        RESV_L[n].store(s.left, Ordering::Relaxed);
+        RESV_T[n].store(s.top, Ordering::Relaxed);
+        RESV_R[n].store(s.right, Ordering::Relaxed);
+        RESV_B[n].store(s.bottom, Ordering::Relaxed);
+        n += 1;
+    }
+    RESV_N.store(n as u32, Ordering::Release);
+}
+
+/// Is the wheel at `pt` over a bar: one of Astur's (BARHIT_*) or a client's
+/// reserved strip? Hook-legal: atomic loads only, and none when no bar exists.
+fn wheel_over_bar(pt: POINT) -> bool {
+    let inside = |l: &AtomicI32, t: &AtomicI32, r: &AtomicI32, b: &AtomicI32| {
+        pt.x >= l.load(Ordering::Relaxed)
+            && pt.x < r.load(Ordering::Relaxed)
+            && pt.y >= t.load(Ordering::Relaxed)
+            && pt.y < b.load(Ordering::Relaxed)
+    };
+    let strips = (RESV_N.load(Ordering::Acquire) as usize).min(MAX_RESV);
+    (0..strips).any(|i| inside(&RESV_L[i], &RESV_T[i], &RESV_R[i], &RESV_B[i]))
+        || (BARS_HOT.load(Ordering::Relaxed)
+            && (0..MAX_BARS).any(|i| {
+                BARHIT_HWND[i].load(Ordering::Relaxed) != 0
+                    && inside(&BARHIT_L[i], &BARHIT_T[i], &BARHIT_R[i], &BARHIT_B[i])
+            }))
+}
+
         .or_else(|| (0..MAX_BARS).find(|&i| BARHIT_HWND[i].load(Ordering::Relaxed) == 0));
     let Some(i) = slot else {
         // More than MAX_BARS monitors: this bar silently loses wheel routing.
@@ -6131,6 +6195,7 @@ fn bar_reserved_px(height_logical: i32, floating: bool, margin_logical: i32, dpi
         }
 }
 
+    resv_publish(&mgr.monitors, &mgr.reserved);
 /// Resolve which managed monitor a window currently sits on.
 unsafe fn monitor_index_for_window(mgr: &Manager, hwnd: HWND) -> usize {
     let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize;
