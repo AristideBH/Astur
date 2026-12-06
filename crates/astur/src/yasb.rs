@@ -1163,6 +1163,40 @@ mod tests {
     }
 
     #[test]
+    fn a_wheel_over_a_reserved_strip_is_a_wheel_over_a_bar() {
+        use super::super::{resv_publish, strip_rect, wheel_over_bar, POINT, RECT};
+        let mgr = screens();
+        let full = mgr.monitors[1].full; // 2000..4000 x 0..1000
+        let rect = |edge, size| strip_rect(full, &bar(edge, size));
+        let r = |l, t, rt, b| RECT {
+            left: l,
+            top: t,
+            right: rt,
+            bottom: b,
+        };
+        assert_eq!(rect(0, 53), r(2000, 0, 4000, 53));
+        assert_eq!(rect(2, 53), r(2000, 947, 4000, 1000));
+        assert_eq!(rect(1, 30), r(3970, 0, 4000, 1000));
+        assert_eq!(rect(3, 30), r(2000, 0, 2030, 1000));
+
+        let at = |x, y| POINT { x, y };
+        resv_publish(&mgr.monitors, &[bar(0, 53)]);
+        assert!(wheel_over_bar(at(3000, 10)), "on the bar");
+        assert!(wheel_over_bar(at(2000, 52)), "its first pixels");
+        assert!(!wheel_over_bar(at(3000, 53)), "just below it");
+        assert!(!wheel_over_bar(at(500, 10)), "another screen");
+        // Released, and a strip of an unknown monitor, hold nothing.
+        resv_publish(&mgr.monitors, &[bar(0, 0)]);
+        assert!(!wheel_over_bar(at(3000, 10)));
+        let unknown = Reservation {
+            monitor: 99,
+            ..bar(0, 53)
+        };
+        resv_publish(&mgr.monitors, &[unknown]);
+        assert!(!wheel_over_bar(at(3000, 10)));
+    }
+
+    #[test]
     fn the_layout_cycle_is_served_as_it_steps_and_published() {
         let mut mgr = manager(false);
         let before = Snapshot::from_manager(&mgr);
