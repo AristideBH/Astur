@@ -10864,7 +10864,13 @@ unsafe fn glide_area(mgr: &Manager, m: &Monitor) -> (RECT, isize) {
     let mut bars = Vec::new();
     for s in strips {
         match find_bar(s) {
-            0 => return (m.work_area, 0),
+            0 => {
+                log_info!(
+                    "glide under bar: no bar window found on strip {:?}",
+                    (s.left, s.top, s.right, s.bottom)
+                );
+                return (m.work_area, 0);
+            }
             b => bars.push(b),
         }
     }
@@ -11525,7 +11531,7 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
         let _ = ShowWindow(overlay, SW_SHOWNA);
         // Showing raises a topmost window over a bar: put it back under.
         if req.below != 0 {
-            let _ = SetWindowPos(
+            let r = SetWindowPos(
                 overlay,
                 hwnd_from(req.below),
                 0,
@@ -11533,6 +11539,13 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            log_info!(
+                "glide under bar: below={:#x} area={}x{} result={:?}",
+                req.below,
+                w,
+                h,
+                r
             );
         }
         let _ = BitBlt(odc, 0, 0, w, h, backdc, 0, 0, SRCCOPY);
