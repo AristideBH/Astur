@@ -8048,7 +8048,12 @@ unsafe fn motion_start(
 ) {
     let mon = &mgr.monitors[mi];
     let wi = mon.active;
-    let wa = mon.work_area;
+    // A scrolling glide may also draw under a bar (glide_under_bar).
+    let (wa, below) = if mgr.cfg.glide_under_bar && map.own.is_some() {
+        glide_area(mgr, mon)
+    } else {
+        (mon.work_area, 0)
+    };
     let gf = global_focus(mgr);
     let (mut items, cold) = motion_tiles(mon.workspaces[wi].focused, rects, map, wa, gf, &mgr.cfg);
     // Nothing visibly moves: no overlay. A re-aim is sent anyway: the worker
@@ -8165,6 +8170,7 @@ unsafe fn motion_start(
         hmon: mon.hmon,
         rect: wa,
         area,
+        below,
         items,
         cold,
         dur_ms: ms as u64,
@@ -9816,7 +9822,15 @@ fn wp_publish(monitors: &[Monitor], cfg: &Config, delay: std::time::Duration, re
         WsAnim::from_cfg(cfg),
         &cfg.window_anim,
     );
-    let targets: Vec<(isize, RECT)> = monitors.iter().map(|m| (m.hmon, m.work_area)).collect();
+    let mut targets: Vec<(isize, RECT)> = monitors.iter().map(|m| (m.hmon, m.work_area)).collect();
+    if cfg.glide_under_bar {
+        // A scrolling glide drawn under a bar needs the wider crop too.
+        for m in monitors {
+            if m.unreserved != m.work_area {
+                targets.push((m.hmon, m.unreserved));
+            }
+        }
+    }
     let was = WP_WANTED.swap(wanted, Ordering::Relaxed);
     {
         let mut cur = WP_TARGETS.lock().unwrap();
@@ -10758,6 +10772,114 @@ fn shadow_slices(rc: RECT, r: i32) -> [(RECT, RECT); 8] {
     ]
 }
 
+/// The screen rect of the strip `r` keeps on `full`'s edge.
+fn strip_rect_of(full: RECT, r: &yasb::Reservation) -> RECT {
+    match r.edge {
+        0 => RECT {
+            bottom: full.top + r.size,
+            ..full
+        },
+        1 => RECT {
+            left: full.right - r.size,
+            ..full
+        },
+        2 => RECT {
+            top: full.bottom - r.size,
+            ..full
+        },
+        _ => RECT {
+            right: full.left + r.size,
+            ..full
+        },
+    }
+}
+
+/// Is a window at `win` the bar that holds `strip`? It lies mostly on it
+/// (at least 40 % of the strip) and is no bigger than a few strips: not a
+/// full-screen window that merely covers it.
+fn is_bar_for(win: RECT, strip: RECT) -> bool {
+    let area =
+        |r: RECT| i64::from((r.right - r.left).max(0)) * i64::from((r.bottom - r.top).max(0));
+    let both = RECT {
+        left: win.left.max(strip.left),
+        top: win.top.max(strip.top),
+        right: win.right.min(strip.right),
+        bottom: win.bottom.min(strip.bottom),
+    };
+    let strip_area = area(strip);
+    strip_area > 0 && area(both) * 10 >= strip_area * 4 && area(win) <= strip_area * 3
+}
+
+struct BarSearch {
+    strip: RECT,
+    pid: u32,
+    found: isize,
+}
+
+/// EnumWindows callback (top to bottom): the last match is the lowest.
+unsafe extern "system" fn bar_enum(top: HWND, lp: LPARAM) -> BOOL {
+    let s = &mut *(lp.0 as *mut BarSearch);
+    if !IsWindowVisible(top).as_bool()
+        || GetWindowLongPtrW(top, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0
+    {
+        return BOOL(1);
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(top, Some(&mut pid));
+    let mut r = RECT::default();
+    if pid != s.pid && GetWindowRect(top, &mut r).is_ok() && is_bar_for(r, s.strip) {
+        s.found = top.0 as isize;
+    }
+    BOOL(1)
+}
+
+/// The window of the bar holding `strip`, 0 when none stands there.
+unsafe fn find_bar(strip: RECT) -> isize {
+    let mut s = BarSearch {
+        strip,
+        pid: GetCurrentProcessId(),
+        found: 0,
+    };
+    let _ = EnumWindows(Some(bar_enum), LPARAM(&mut s as *mut BarSearch as isize));
+    s.found
+}
+
+/// Where a scrolling glide draws (glide_under_bar): the tiling area, or
+/// that area widened to the strips bars reserve, with the window the overlay
+/// then goes just below, so the bars stay on top. Widened only when every
+/// strip on the monitor has its bar found; otherwise the tiling area, 0.
+unsafe fn glide_area(mgr: &Manager, m: &Monitor) -> (RECT, isize) {
+    if !mgr.cfg.glide_under_bar {
+        return (m.work_area, 0);
+    }
+    let strips: Vec<RECT> = mgr
+        .reserved
+        .iter()
+        .filter(|r| r.monitor == m.hmon && r.size > 0)
+        .map(|r| strip_rect_of(m.full, r))
+        .collect();
+    if strips.is_empty() || m.unreserved == m.work_area {
+        return (m.work_area, 0);
+    }
+    let mut bars = Vec::new();
+    for s in strips {
+        match find_bar(s) {
+            0 => return (m.work_area, 0),
+            b => bars.push(b),
+        }
+    }
+    // The lowest of them in the stacking order: EnumWindows lists top first.
+    let order = |h: &isize| {
+        let (mut n, mut at) = (0, GetTopWindow(None).unwrap_or_default());
+        while !at.0.is_null() && at.0 as isize != *h {
+            n += 1;
+            at = GetWindow(at, GW_HWNDNEXT).unwrap_or_default();
+        }
+        n
+    };
+    let below = bars.into_iter().max_by_key(order).unwrap_or(0);
+    (m.unreserved, below)
+}
 /// A motion request handed from the manager to the glide worker: a new
 /// motion (`retarget` false: raise the overlay, signal, animate), or a re-aim
 /// of the one running (`retarget` true, the same generation: `items`
@@ -10779,6 +10901,7 @@ struct GlideReq {
     dpi: u32,                  // the monitor's, for the shadow reach
     queued: Option<Instant>,   // dispatch time, for the pickup probe (debug only)
     ex_style: WINDOW_EX_STYLE, // overlay_ex_style of the configured animation_ms
+    below: isize,              // window the overlay sits just under (a bar), 0 for none
 }
 static GLIDE_REQ: Mutex<Option<GlideReq>> = Mutex::new(None);
 static GLIDE_CV: Condvar = Condvar::new();
@@ -11329,6 +11452,17 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
         let _ = DestroyWindow(overlay);
         signal_glide_overlay_up();
         return;
+    }
+    if req.below != 0 {
+        let _ = SetWindowPos(
+            overlay,
+            hwnd_from(req.below),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 
     let odc = GetDC(overlay);
@@ -26846,6 +26980,28 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bar_window_is_told_from_a_window_that_only_covers_its_strip() {
+        let strip = RECT {
+            left: 0,
+            top: 0,
+            right: 40,
+            bottom: 1080,
+        };
+        let r = |l, t, rt, b| RECT {
+            left: l,
+            top: t,
+            right: rt,
+            bottom: b,
+        };
+        assert!(is_bar_for(r(0, 0, 40, 1080), strip));
+        assert!(is_bar_for(r(0, 20, 40, 1060), strip));
+        // A full-screen window covers the strip without being its bar.
+        assert!(!is_bar_for(r(0, 0, 1920, 1080), strip));
+        // A window elsewhere is not.
+        assert!(!is_bar_for(r(1880, 0, 1920, 1080), strip));
+    }
+
     use super::*;
 
     #[test]
