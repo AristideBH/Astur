@@ -10842,7 +10842,14 @@ unsafe fn find_bar(strip: RECT) -> isize {
         hits: Vec::new(),
     };
     let _ = EnumWindows(Some(bar_enum), LPARAM(&mut s as *mut BarSearch as isize));
-    bar_pick(&s.hits)
+    let pick = bar_pick(&s.hits);
+    if pick == 0 {
+        log_info!(
+            "glide under bar: windows on the strip (hwnd, pid, topmost): {:?}",
+            s.hits
+        );
+    }
+    pick
 }
 
 /// find_bar's choice among `hits` (window, process, topmost; top to bottom).
