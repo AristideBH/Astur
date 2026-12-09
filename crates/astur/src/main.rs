@@ -11538,25 +11538,21 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
         motion_step(&mut items, 0.0);
         motion_present(&mut items, origin);
         compose(&items);
-        let _ = ShowWindow(overlay, SW_SHOWNA);
-        // Showing raises a topmost window over a bar: put it back under.
         if req.below != 0 {
-            let r = SetWindowPos(
+            // Shown and put under the bar in one call: a plain show raises a
+            // topmost window over it, and any gap before the first blit shows
+            // the empty overlay (black) over the strip.
+            let _ = SetWindowPos(
                 overlay,
                 hwnd_from(req.below),
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            log_info!(
-                "glide under bar: below={:#x} area={}x{} result={:?}",
-                req.below,
-                w,
-                h,
-                r
-            );
+        } else {
+            let _ = ShowWindow(overlay, SW_SHOWNA);
         }
         let _ = BitBlt(odc, 0, 0, w, h, backdc, 0, 0, SRCCOPY);
         let _ = UpdateWindow(overlay);
