@@ -10813,35 +10813,45 @@ fn is_bar_for(win: RECT, strip: RECT) -> bool {
 struct BarSearch {
     strip: RECT,
     pid: u32,
-    found: isize,
+    hits: Vec<(isize, u32, bool)>, // window, process, topmost; top to bottom
 }
 
-/// EnumWindows callback (top to bottom): the last match is the lowest.
+/// EnumWindows callback (top to bottom): every window that stands on the strip.
 unsafe extern "system" fn bar_enum(top: HWND, lp: LPARAM) -> BOOL {
     let s = &mut *(lp.0 as *mut BarSearch);
-    if !IsWindowVisible(top).as_bool()
-        || GetWindowLongPtrW(top, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize == 0
-    {
+    if !IsWindowVisible(top).as_bool() {
         return BOOL(1);
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(top, Some(&mut pid));
     let mut r = RECT::default();
     if pid != s.pid && GetWindowRect(top, &mut r).is_ok() && is_bar_for(r, s.strip) {
-        s.found = top.0 as isize;
+        let topmost = GetWindowLongPtrW(top, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0;
+        s.hits.push((top.0 as isize, pid, topmost));
     }
     BOOL(1)
 }
 
-/// The window of the bar holding `strip`, 0 when none stands there.
+/// The lowest topmost window of the bar holding `strip`, 0 when none stands
+/// there or the bar is not on top (a window of its process, shadow aside,
+/// that is not topmost: the overlay, topmost, would then cover it).
 unsafe fn find_bar(strip: RECT) -> isize {
     let mut s = BarSearch {
         strip,
         pid: GetCurrentProcessId(),
-        found: 0,
+        hits: Vec::new(),
     };
     let _ = EnumWindows(Some(bar_enum), LPARAM(&mut s as *mut BarSearch as isize));
-    s.found
+    bar_pick(&s.hits)
+}
+
+/// find_bar's choice among `hits` (window, process, topmost; top to bottom).
+fn bar_pick(hits: &[(isize, u32, bool)]) -> isize {
+    let on_top = |p: u32| hits.iter().any(|h| h.1 == p && h.2);
+    if hits.iter().any(|h| !h.2 && on_top(h.1)) {
+        return 0;
+    }
+    hits.iter().rev().find(|h| h.2).map_or(0, |h| h.0)
 }
 
 /// Where a scrolling glide draws (glide_under_bar): the tiling area, or
@@ -27005,6 +27015,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bar_that_is_not_topmost_is_not_drawn_under() {
+        // (window, process, topmost), top to bottom.
+        assert_eq!(bar_pick(&[(1, 7, true), (2, 7, true), (3, 7, true)]), 3);
+        // The bar's shadow is topmost but the bar is not: the overlay would cover it.
+        assert_eq!(bar_pick(&[(1, 7, true), (2, 7, false)]), 0);
+        // A plain window of another process on the strip is not a bar.
+        assert_eq!(bar_pick(&[(1, 7, true), (2, 8, false)]), 1);
+        assert_eq!(bar_pick(&[]), 0);
+    }
+
     #[test]
     fn a_bar_window_is_told_from_a_window_that_only_covers_its_strip() {
         let strip = RECT {
