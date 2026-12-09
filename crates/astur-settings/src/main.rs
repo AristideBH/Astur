@@ -2073,6 +2073,17 @@ impl App {
                 0..=500,
                 " ms",
             );
+            toggle(
+                ui,
+                f,
+                (
+                    "Glide under the bar",
+                    "In the scrolling layout, columns also glide behind the strip a bar reserves, so a translucent bar shows them moving. Needs the bar's window to be found.",
+                    "glide_under_bar",
+                ),
+                &mut c.glide_under_bar,
+                d.glide_under_bar,
+            );
             pick(
                 ui,
                 f,
@@ -6571,6 +6582,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("focus_follows_mouse", b(c.focus_follows_mouse)),
         ("animations", b(c.animations)),
         ("animation_ms", c.animation_ms.to_string()),
+        ("glide_under_bar", b(c.glide_under_bar)),
         ("workspace_slide", b(c.workspace_slide)),
         ("workspace_anim", c.workspace_anim.clone()),
         ("window_anim", c.window_anim.clone()),

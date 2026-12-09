@@ -51,6 +51,7 @@ pub struct Config {
     pub outer_gap: i32,            // gap between windows and screen edge (the smallest edge's)
     pub outer_gap_extra: [i32; 4], // per edge above outer_gap: top, right, bottom, left
     pub inner_gap: i32,            // gap between adjacent windows
+    pub glide_under_bar: bool,     // a scrolling glide also covers the strip a bar reserves
     pub master_ratio: f32,         // fraction of width given to the master window
     pub workspaces: usize,         // shared: total; per_monitor: each (1..=MAX_WORKSPACES)
     pub workspace_keys: Vec<u32>,  // VK code per workspace; Alt+key switches, +Shift moves
@@ -1204,6 +1205,7 @@ impl Config {
             outer_gap: 8,
             outer_gap_extra: [0; 4],
             inner_gap: 8,
+            glide_under_bar: false,
             master_ratio: 0.55,
             workspaces: 10,
             workspace_keys: parse_keys("1 2 3 4 5 6 7 8 9 0"),
@@ -1783,6 +1785,10 @@ animations = true
 # place underneath); above 250 the animation blocks mouse input until it ends.
 # int 0-2000
 animation_ms = 140
+# Let the scrolling layout's glide play under a bar that reserves a strip, so a
+# translucent bar shows the columns moving behind it. Needs the bar's window
+# to be found; without it the glide stays inside the tiling area.  bool
+glide_under_bar = false
 # Workspace-switch animation style:
 #   off    - instant switch, no overlay
 #   slide  - old slides off one edge, new slides in from the other (default)
@@ -3110,6 +3116,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.inner_gap = n.clamp(0, 500);
                 }
             }
+            "glide_under_bar" => c.glide_under_bar = parse_bool(v),
             "master_ratio" => {
                 if let Ok(n) = v.parse::<f32>() {
                     c.master_ratio = n.clamp(0.1, 0.9);
@@ -3846,6 +3853,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         outer_gap,
         outer_gap_extra,
         inner_gap,
+        glide_under_bar,
         master_ratio,
         workspaces,
         workspace_keys,
@@ -4059,6 +4067,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(style: unfocused_opacity, border_enabled, focused_border, unfocused_border);
     // wp_publish: whether any animation reads the wallpaper cache.
     diff!(anim: animations, animation_ms, workspace_slide, workspace_anim, window_anim);
+    diff!(anim: glide_under_bar);
     // Everything the bar draws. Snapshot fields (colours, formats, zones)
     // would reach it through the manager's next bar update anyway; statics
     // read at paint (padding, cell width, gap, radius, fonts) need the rebuild.
