@@ -6092,9 +6092,13 @@ fn apply_strip(area: &mut RECT, full: RECT, r: &yasb::Reservation) {
 /// reserved bar still. With a maximized window on either side the bar is
 /// covered or gone, and the slide takes its strip too, except a strip the
 /// client declared `--maximized on`: maximized windows stop before it.
-fn slide_area(m: &Monitor, maximized: bool) -> RECT {
+/// `under_bar` (slide_under_bar) takes the strip too, the bar then showing
+/// frozen: the capture holds it.
+fn slide_area(m: &Monitor, maximized: bool, under_bar: bool) -> RECT {
     if maximized {
         m.max_slide
+    } else if under_bar {
+        m.unreserved
     } else {
         m.work_area
     }
@@ -12636,7 +12640,7 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
             .iter()
             .any(|&h| IsZoomed(hwnd_from(h)).as_bool())
     });
-    let full = slide_area(&mgr.monitors[mi], maximized);
+    let full = slide_area(&mgr.monitors[mi], maximized, mgr.cfg.slide_under_bar);
     let (w, h) = (full.right - full.left, full.bottom - full.top);
 
     // Empty to empty: nothing but wallpaper would move, so no capture, no
@@ -32220,6 +32224,27 @@ mod tests {
         assert_eq!(placement_show_cmd(false, false, true), na);
         assert_eq!(placement_show_cmd(true, true, true), min);
         assert_eq!(placement_show_cmd(true, false, true), na);
+    }
+
+    #[test]
+    fn the_slide_covers_a_bar_strip_only_when_asked() {
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 600,
+        };
+        let mut m = Monitor::new(1, full, 1);
+        m.unreserved = full;
+        m.work_area = RECT { left: 100, ..full };
+        m.max_slide = RECT { left: 50, ..full };
+        assert_eq!(slide_area(&m, false, false), m.work_area);
+        assert_eq!(slide_area(&m, false, true), full, "under the bar");
+        assert_eq!(
+            slide_area(&m, true, true),
+            m.max_slide,
+            "a maximized window keeps its rule"
+        );
     }
 
     #[test]

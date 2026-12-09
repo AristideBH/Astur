@@ -52,6 +52,7 @@ pub struct Config {
     pub outer_gap_extra: [i32; 4], // per edge above outer_gap: top, right, bottom, left
     pub inner_gap: i32,            // gap between adjacent windows
     pub gap_at_bar: bool,          // inner_gap, not outer_gap, on the edge a bar holds
+    pub slide_under_bar: bool,     // workspace slide also covers the strip a bar reserves
     pub master_ratio: f32,         // fraction of width given to the master window
     pub workspaces: usize,         // shared: total; per_monitor: each (1..=MAX_WORKSPACES)
     pub workspace_keys: Vec<u32>,  // VK code per workspace; Alt+key switches, +Shift moves
@@ -1206,6 +1207,7 @@ impl Config {
             outer_gap_extra: [0; 4],
             inner_gap: 8,
             gap_at_bar: false,
+            slide_under_bar: false,
             master_ratio: 0.55,
             workspaces: 10,
             workspace_keys: parse_keys("1 2 3 4 5 6 7 8 9 0"),
@@ -1789,6 +1791,10 @@ animations = true
 # place underneath); above 250 the animation blocks mouse input until it ends.
 # int 0-2000
 animation_ms = 140
+# Let the workspace slide play under a bar that reserves a strip, so a
+# translucent bar shows the windows moving behind it. The bar itself shows
+# frozen for the duration.  bool
+slide_under_bar = false
 # Workspace-switch animation style:
 #   off    - instant switch, no overlay
 #   slide  - old slides off one edge, new slides in from the other (default)
@@ -3117,6 +3123,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                 }
             }
             "gap_at_bar" => c.gap_at_bar = parse_bool(v),
+            "slide_under_bar" => c.slide_under_bar = parse_bool(v),
             "master_ratio" => {
                 if let Ok(n) = v.parse::<f32>() {
                     c.master_ratio = n.clamp(0.1, 0.9);
@@ -3854,6 +3861,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         outer_gap_extra,
         inner_gap,
         gap_at_bar,
+        slide_under_bar,
         master_ratio,
         workspaces,
         workspace_keys,
@@ -4110,6 +4118,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: clipboard_history, clipboard_limit, clipboard_prefix, emoji_picker);
     diff!(live: emoji_prefix, wallpaper_dir, workspace_wallpapers, ipc_enabled, ipc_pipe);
     diff!(live: ipc_allow_launch, foreground_lock_disable, async_window_pos);
+    diff!(live: slide_under_bar);
     diff!(live: yasb_enabled, yasb_port);
     diff!(live: persist_state, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.

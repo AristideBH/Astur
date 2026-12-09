@@ -1254,8 +1254,16 @@ mod tests {
         let mut mgr = screens();
         unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &[bar(2, 106)]) };
         let m = &mgr.monitors[1];
-        assert_eq!(super::super::slide_area(m, false).bottom, 894, "bar stays");
-        assert_eq!(super::super::slide_area(m, true).bottom, 1000, "maximized");
+        assert_eq!(
+            super::super::slide_area(m, false, false).bottom,
+            894,
+            "bar stays"
+        );
+        assert_eq!(
+            super::super::slide_area(m, true, false).bottom,
+            1000,
+            "maximized"
+        );
     }
 
     #[test]
@@ -1308,8 +1316,8 @@ mod tests {
         let m = &mgr.monitors[1];
         // Only the flagged strip, measured from the screen like the tiling one.
         assert_eq!((m.max_win.left, m.max_win.bottom), (2000, 894));
-        assert_eq!(super::super::slide_area(m, true).bottom, 894);
-        assert_eq!(super::super::slide_area(m, false).bottom, 894);
+        assert_eq!(super::super::slide_area(m, true, false).bottom, 894);
+        assert_eq!(super::super::slide_area(m, false, false).bottom, 894);
         assert_eq!(m.work_area.left, 2030, "tiles still keep both");
         // Without the flag nothing changes for maximized windows.
         unsafe { super::super::reserve_bar(&mut mgr.monitors, &mgr.cfg, &[bar(2, 106)]) };
@@ -1318,7 +1326,7 @@ mod tests {
             m.max_win.bottom, 960,
             "the taskbar's area, as Windows has it"
         );
-        assert_eq!(super::super::slide_area(m, true).bottom, 960);
+        assert_eq!(super::super::slide_area(m, true, false).bottom, 960);
     }
 
     #[test]

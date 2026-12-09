@@ -2084,6 +2084,17 @@ impl App {
                 0..=500,
                 " ms",
             );
+            toggle(
+                ui,
+                f,
+                (
+                    "Slide under the bar",
+                    "The workspace slide also covers the strip a bar reserves, so windows move behind a translucent bar. The bar looks frozen while it plays.",
+                    "slide_under_bar",
+                ),
+                &mut c.slide_under_bar,
+                d.slide_under_bar,
+            );
             pick(
                 ui,
                 f,
@@ -6583,6 +6594,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("focus_follows_mouse", b(c.focus_follows_mouse)),
         ("animations", b(c.animations)),
         ("animation_ms", c.animation_ms.to_string()),
+        ("slide_under_bar", b(c.slide_under_bar)),
         ("workspace_slide", b(c.workspace_slide)),
         ("workspace_anim", c.workspace_anim.clone()),
         ("window_anim", c.window_anim.clone()),
