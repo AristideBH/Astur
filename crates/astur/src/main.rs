@@ -11523,6 +11523,18 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
         motion_present(&mut items, origin);
         compose(&items);
         let _ = ShowWindow(overlay, SW_SHOWNA);
+        // Showing raises a topmost window over a bar: put it back under.
+        if req.below != 0 {
+            let _ = SetWindowPos(
+                overlay,
+                hwnd_from(req.below),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
         let _ = BitBlt(odc, 0, 0, w, h, backdc, 0, 0, SRCCOPY);
         let _ = UpdateWindow(overlay);
         let _ = DwmFlush();
