@@ -9827,7 +9827,7 @@ fn wp_publish(monitors: &[Monitor], cfg: &Config, delay: std::time::Duration, re
         // A scrolling glide drawn under a bar needs the wider crop too.
         for m in monitors {
             if m.unreserved != m.work_area {
-                targets.push((m.hmon, m.unreserved));
+                targets.push((m.hmon, glide_box(m.unreserved, m.work_area)));
             }
         }
     }
@@ -10861,6 +10861,24 @@ fn bar_pick(hits: &[(isize, u32, bool)]) -> isize {
     hits.iter().rev().find(|h| h.2).map_or(0, |h| h.0)
 }
 
+/// The tiling area widened to the strips bars reserve, one pixel short on a
+/// side with no strip. A topmost window covering the whole monitor makes
+/// YASB (hide_on_fullscreen) drop its bar from the top; one pixel short, it
+/// does not (measured).
+fn glide_box(unreserved: RECT, work: RECT) -> RECT {
+    let mut r = unreserved;
+    if r.bottom == work.bottom {
+        r.bottom -= 1;
+    } else if r.right == work.right {
+        r.right -= 1;
+    } else if r.top == work.top {
+        r.top += 1;
+    } else {
+        r.left += 1;
+    }
+    r
+}
+
 /// Where a scrolling glide draws (glide_under_bar): the tiling area, or
 /// that area widened to the strips bars reserve, with the window the overlay
 /// then goes just below, so the bars stay on top. Widened only when every
@@ -10901,7 +10919,7 @@ unsafe fn glide_area(mgr: &Manager, m: &Monitor) -> (RECT, isize) {
         n
     };
     let below = bars.into_iter().max_by_key(order).unwrap_or(0);
-    (m.unreserved, below)
+    (glide_box(m.unreserved, m.work_area), below)
 }
 /// A motion request handed from the manager to the glide worker: a new
 /// motion (`retarget` false: raise the overlay, signal, animate), or a re-aim
@@ -27027,6 +27045,21 @@ mod tests {
         // A plain window of another process on the strip is not a bar.
         assert_eq!(bar_pick(&[(1, 7, true), (2, 8, false)]), 1);
         assert_eq!(bar_pick(&[]), 0);
+    }
+
+    #[test]
+    fn the_glide_box_stops_one_pixel_short_of_the_whole_monitor() {
+        let r = |l, t, rt, b| RECT {
+            left: l,
+            top: t,
+            right: rt,
+            bottom: b,
+        };
+        let full = r(0, 0, 3120, 2080);
+        // A bar on the left: the box keeps it, and is short on the bottom.
+        assert_eq!(glide_box(full, r(93, 0, 3120, 2080)), r(0, 0, 3120, 2079));
+        // Bars on the left and bottom: short on the right.
+        assert_eq!(glide_box(full, r(93, 0, 3120, 2000)), r(0, 0, 3119, 2080));
     }
 
     #[test]
