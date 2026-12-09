@@ -6051,6 +6051,9 @@ unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config, reserved: &[yasb::
             } else {
                 m.work_area.top += reserved;
             }
+            if cfg.gap_at_bar {
+                m.gaps[if cfg.bar_bottom { 2 } else { 0 }] = cfg.inner_gap;
+            }
         }
         m.unreserved = m.work_area;
         m.max_slide = m.work_area;
@@ -6062,6 +6065,9 @@ unsafe fn reserve_bar(monitors: &mut [Monitor], cfg: &Config, reserved: &[yasb::
         // (taskbar, appbar) is not counted twice.
         for r in reserved.iter().filter(|r| r.monitor == m.hmon) {
             apply_strip(&mut m.work_area, m.full, r);
+            if cfg.gap_at_bar && r.size > 0 {
+                m.gaps[r.edge] = cfg.inner_gap;
+            }
             // A maximized window keeps the screen, unless the client asked
             // for its strip to hold there too (`--maximized on`).
             if r.maximized {
@@ -32214,5 +32220,39 @@ mod tests {
         assert_eq!(placement_show_cmd(false, false, true), na);
         assert_eq!(placement_show_cmd(true, true, true), min);
         assert_eq!(placement_show_cmd(true, false, true), na);
+    }
+
+    #[test]
+    fn the_edge_a_bar_holds_takes_the_inner_gap_only_when_asked() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 600,
+        };
+        let strip = |edge, size| yasb::Reservation {
+            monitor: 1,
+            edge,
+            size,
+            maximized: false,
+        };
+        let gaps = |gap_at_bar, reserved: &[yasb::Reservation]| {
+            let mut cfg = Config::defaults();
+            (cfg.yasb_enabled, cfg.bar_height) = (true, 0);
+            (cfg.outer_gap, cfg.outer_gap_extra, cfg.inner_gap) = (16, [0; 4], 4);
+            cfg.gap_at_bar = gap_at_bar;
+            let mut monitors = [Monitor::new(1, area, 1)];
+            unsafe { reserve_bar(&mut monitors, &cfg, reserved) };
+            monitors[0].gaps
+        };
+        assert_eq!(gaps(false, &[strip(0, 50)]), [16; 4]);
+        assert_eq!(gaps(true, &[strip(0, 50)]), [4, 16, 16, 16]);
+        assert_eq!(gaps(true, &[strip(2, 50)]), [16, 16, 4, 16]);
+        assert_eq!(
+            gaps(true, &[strip(0, 0)]),
+            [16; 4],
+            "a released strip is no bar"
+        );
+        assert_eq!(gaps(true, &[]), [16; 4]);
     }
 }

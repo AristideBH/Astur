@@ -51,6 +51,7 @@ pub struct Config {
     pub outer_gap: i32,            // gap between windows and screen edge (the smallest edge's)
     pub outer_gap_extra: [i32; 4], // per edge above outer_gap: top, right, bottom, left
     pub inner_gap: i32,            // gap between adjacent windows
+    pub gap_at_bar: bool,          // inner_gap, not outer_gap, on the edge a bar holds
     pub master_ratio: f32,         // fraction of width given to the master window
     pub workspaces: usize,         // shared: total; per_monitor: each (1..=MAX_WORKSPACES)
     pub workspace_keys: Vec<u32>,  // VK code per workspace; Alt+key switches, +Shift moves
@@ -1204,6 +1205,7 @@ impl Config {
             outer_gap: 8,
             outer_gap_extra: [0; 4],
             inner_gap: 8,
+            gap_at_bar: false,
             master_ratio: 0.55,
             workspaces: 10,
             workspace_keys: parse_keys("1 2 3 4 5 6 7 8 9 0"),
@@ -1751,6 +1753,10 @@ outer_gap = 8
 monitor_outer_gaps =
 # Gap in pixels between adjacent windows.  int (>= 0)
 inner_gap = 8
+# On the screen edge a bar holds (the bar's strip, declared by a YASB widget or
+# Astur's own bar), use inner_gap instead of outer_gap, so windows sit as far
+# from the bar as from each other.  bool
+gap_at_bar = false
 
 # ---------------------------------------------------------------------------
 # Focus & cursor behaviour
@@ -3110,6 +3116,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
                     c.inner_gap = n.clamp(0, 500);
                 }
             }
+            "gap_at_bar" => c.gap_at_bar = parse_bool(v),
             "master_ratio" => {
                 if let Ok(n) = v.parse::<f32>() {
                     c.master_ratio = n.clamp(0.1, 0.9);
@@ -3846,6 +3853,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         outer_gap,
         outer_gap_extra,
         inner_gap,
+        gap_at_bar,
         master_ratio,
         workspaces,
         workspace_keys,
@@ -4045,7 +4053,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     }
     // Workspace model and tile geometry. The bar keys here feed reserve_bar
     // (the work area the tiles fill), so they re-tile as well as rebuild.
-    diff!(wm: per_monitor, workspaces, outer_gap, inner_gap, master_ratio, layout);
+    diff!(wm: per_monitor, workspaces, outer_gap, inner_gap, gap_at_bar, master_ratio, layout);
     diff!(wm: monitor_layouts, workspace_layouts, scroll_default_width);
     diff!(wm: scroll_width_presets);
     diff!(wm: outer_gap_extra, monitor_outer_gaps);

@@ -1556,6 +1556,17 @@ impl App {
             0..=100,
             " px",
         );
+        toggle(
+            ui,
+            f,
+            (
+                "Inner gap next to the bar",
+                "On the edge the bar holds, use the inner gap instead of the outer gap.",
+                "gap_at_bar",
+            ),
+            &mut c.gap_at_bar,
+            d.gap_at_bar,
+        );
         section(ui, f, "Per monitor");
         let opts: Vec<(&str, &str)> = std::iter::once(("", "Same as default"))
             .chain(LAYOUTS.iter().map(|&l| (l, layout_label(l))))
@@ -6567,6 +6578,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("tab_bar_height", c.tab_bar_height.to_string()),
         ("outer_gap", gaps_text(c.outer_gaps(), ", ")),
         ("inner_gap", c.inner_gap.to_string()),
+        ("gap_at_bar", b(c.gap_at_bar)),
         ("cursor_follows_focus", b(c.cursor_follows_focus)),
         ("focus_follows_mouse", b(c.focus_follows_mouse)),
         ("animations", b(c.animations)),
