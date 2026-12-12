@@ -160,6 +160,8 @@ pub struct Config {
     pub ipc_pipe: String,
     /// GlazeWM-compatible workspace API for YASB, bound to IPv4 loopback only.
     pub yasb_enabled: bool,
+    /// Win+Tab goes to a listening bar instead of Task View.
+    pub yasb_win_tab: bool,
     pub yasb_port: u16,
     /// `status_bar`; `None` in a file from before 3.0 (see `bar_choice`).
     pub status_bar: Option<StatusBar>,
@@ -1358,6 +1360,7 @@ impl Config {
             ipc_pipe: "astur".to_string(),
             yasb_enabled: false,
             yasb_port: 6123,
+            yasb_win_tab: false,
             status_bar: None,
             ipc_allow_launch: false,
             foreground_lock_disable: true,
@@ -2131,6 +2134,9 @@ status_bar = rsb
 # On with status_bar = rsb or yasb whatever this says.
 yasb_enabled = false
 yasb_port = 6123
+# Send Win+Tab to a bar that subscribes to task_switcher on this server,
+# instead of Windows Task View. Without such a client Windows keeps Win+Tab.
+yasb_win_tab = false
 
 # Windows normally refuses to let a background app steal the foreground. Astur
 # disables that timeout so focus changes land reliably. It is a SYSTEM-WIDE
@@ -3556,6 +3562,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "media_enabled" => c.media_enabled = parse_bool(v),
             "ipc_enabled" => c.ipc_enabled = parse_bool(v),
             "yasb_enabled" => c.yasb_enabled = parse_bool(v),
+            "yasb_win_tab" => c.yasb_win_tab = parse_bool(v),
             "yasb_port" => {
                 if let Ok(port @ 1..=65535) = v.parse::<u16>() {
                     c.yasb_port = port;
@@ -4134,6 +4141,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         ipc_pipe,
         yasb_enabled,
         yasb_port,
+        yasb_win_tab,
         status_bar,
         ipc_allow_launch,
         foreground_lock_disable,
@@ -4321,7 +4329,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: emoji_prefix, wallpaper_dir, workspace_wallpapers, ipc_enabled, ipc_pipe);
     diff!(live: ipc_allow_launch, foreground_lock_disable, async_window_pos);
     diff!(live: slide_under_bar);
-    diff!(live: yasb_enabled, yasb_port);
+    diff!(live: yasb_enabled, yasb_port, yasb_win_tab);
     diff!(live: persist_state, remember_layouts, remember_windows, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);

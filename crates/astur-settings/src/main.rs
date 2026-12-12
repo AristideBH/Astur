@@ -3088,6 +3088,15 @@ impl App {
                 },
             );
         });
+        when(ui, f, serving, |ui, f| {
+            toggle(
+                ui,
+                f,
+                ("Win+Tab for the bar", "Win+Tab goes to a bar that listens for it, instead of Windows Task View. Without one, Windows keeps the shortcut.", "yasb_win_tab"),
+                &mut c.yasb_win_tab,
+                d.yasb_win_tab,
+            );
+        });
         if !f.on() {
             let endpoint = format!("ws://127.0.0.1:{}", c.yasb_port);
             let yaml = YASB_WIDGET_YAML.replace("ws://127.0.0.1:6123", &endpoint);
@@ -6932,6 +6941,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("ipc_allow_launch", b(c.ipc_allow_launch)),
         ("yasb_enabled", b(c.yasb_enabled)),
         ("yasb_port", c.yasb_port.to_string()),
+        ("yasb_win_tab", b(c.yasb_win_tab)),
         // Empty (Undo back to a file without one) reads as no line: the old
         // keys decide, as in a file from before 3.0.
         (

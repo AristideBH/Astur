@@ -4,7 +4,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -416,6 +416,62 @@ fn describe_windows(
     data
 }
 
+/// What the keyboard hook saw of Win+Tab, for a bar's own switcher
+/// (`yasb_win_tab`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Switcher {
+    /// Tab while Win is down. `first` opens the switcher, `repeat` is the
+    /// keyboard's auto-repeat of a held Tab.
+    Press {
+        shift: bool,
+        first: bool,
+        repeat: bool,
+    },
+    /// Win came up: take the selection.
+    Release,
+    /// Escape, or a release Astur never saw: close without acting.
+    Cancel,
+}
+
+/// The option is on and the server wanted.
+pub(super) static SWITCHER_WANTED: AtomicBool = AtomicBool::new(false);
+/// Clients that asked for `task_switcher`.
+static SWITCHER_LISTENERS: AtomicUsize = AtomicUsize::new(0);
+/// Hook to server thread; held only to push or take.
+static SWITCHER_KEYS: Mutex<Vec<Switcher>> = Mutex::new(Vec::new());
+
+/// May the hook take Win+Tab from Windows: only while a bar listens, so Task
+/// View keeps working when it is closed or has no switcher.
+pub(super) fn switcher_ready() -> bool {
+    SWITCHER_WANTED.load(Ordering::Relaxed) && SWITCHER_LISTENERS.load(Ordering::Relaxed) > 0
+}
+
+pub(super) fn switcher_key(key: Switcher) {
+    SWITCHER_KEYS.lock().unwrap().push(key);
+    STATE.1.notify_one();
+}
+
+fn switcher_message(key: Switcher) -> Message {
+    let data = match key {
+        Switcher::Press {
+            shift,
+            first,
+            repeat,
+        } => json!({"eventType": "task_switcher", "action": "press",
+            "shift": shift, "first": first, "repeat": repeat}),
+        Switcher::Release => json!({"eventType": "task_switcher", "action": "release"}),
+        Switcher::Cancel => json!({"eventType": "task_switcher", "action": "cancel"}),
+    };
+    Message::Text(
+        json!({
+            "messageType": "event_subscription", "subscriptionId": "astur-workspaces",
+            "success": true, "error": null, "data": data,
+        })
+        .to_string()
+        .into(),
+    )
+}
+
 #[derive(Default)]
 struct Published {
     port: u16, // zero = disabled
@@ -581,13 +637,18 @@ fn dispatch(
             monitors,
             &super::recent_windows(),
             super::window_labels,
-        )),
+        ))
+        .map(|mut data| {
+            data["task_switcher"] = SWITCHER_WANTED.load(Ordering::Relaxed).into();
+            data
+        }),
         // Other names (YASB 3 adds window_managed, monitor_added and more) are
         // fine: those events just never come.
         ["sub", "-e", events @ ..]
             if events.contains(&"workspace_updated")
                 || events.contains(&"all")
-                || events.contains(&"maximized_changed") =>
+                || events.contains(&"maximized_changed")
+                || events.contains(&"task_switcher") =>
         {
             *subscribed = true;
             Ok(json!({"subscriptionId": "astur-workspaces"}))
@@ -712,6 +773,8 @@ struct Peer {
     connection: Option<Connection>,
     connected: Instant,
     reserved: Vec<Reservation>,
+    /// Asked for `task_switcher` by name (`all` does not take Win+Tab).
+    switcher: bool,
 }
 
 fn handshake_result(
@@ -778,26 +841,34 @@ impl Peer {
                                         other => enqueue(other),
                                     }
                                 });
-                            // `maximized_changed` rides its own flag: asking only for it
-                            // must not turn workspace_updated on.
+                            // `maximized_changed` and `task_switcher` ride their own
+                            // flags: asking only for them must not turn
+                            // workspace_updated on.
                             match words.as_slice() {
-                                ["sub", "-e", events @ ..]
-                                    if events.contains(&"maximized_changed") =>
-                                {
-                                    if !events.contains(&"workspace_updated")
+                                ["sub", "-e", events @ ..] => {
+                                    let maximized = events.contains(&"maximized_changed");
+                                    let switcher = events.contains(&"task_switcher");
+                                    if (maximized || switcher)
+                                        && !events.contains(&"workspace_updated")
                                         && !events.contains(&"all")
                                     {
                                         subscribed = was_subscribed;
                                     }
-                                    max_seen = Some(
-                                        snapshot
-                                            .monitors
-                                            .iter()
-                                            .map(|m| (m.handle, m.maximized))
-                                            .collect(),
-                                    );
+                                    if maximized {
+                                        max_seen = Some(
+                                            snapshot
+                                                .monitors
+                                                .iter()
+                                                .map(|m| (m.handle, m.maximized))
+                                                .collect(),
+                                        );
+                                    }
+                                    self.switcher |= switcher;
                                 }
-                                ["unsub", ..] => max_seen = None,
+                                ["unsub", ..] => {
+                                    max_seen = None;
+                                    self.switcher = false;
+                                }
                                 _ => {}
                             }
                             if !pending_io(socket.send(reply)) {
@@ -913,6 +984,7 @@ impl Server {
                     connection,
                     connected: Instant::now(),
                     reserved: Vec::new(),
+                    switcher: false,
                 });
             }
         }
@@ -935,9 +1007,27 @@ impl Server {
     }
 }
 
+impl Server {
+    /// Hand the hook's Win+Tab keys to the clients that asked; how many did.
+    fn send_switcher(&mut self, keys: &[Switcher]) -> usize {
+        self.peers.retain_mut(|p| {
+            if !p.switcher {
+                return true;
+            }
+            let Some(Connection::Open { socket, .. }) = p.connection.as_mut() else {
+                return true;
+            };
+            keys.iter()
+                .all(|key| pending_io(socket.send(switcher_message(*key))))
+        });
+        self.peers.iter().filter(|p| p.switcher).count()
+    }
+}
+
 /// Drop the server and its clients, and what they reserved, without grace:
 /// nobody can come back to it.
 fn close(server: &mut Option<Server>) {
+    SWITCHER_LISTENERS.store(0, Ordering::Relaxed);
     if server.take().is_some_and(|s| !s.held.applied.is_empty()) {
         super::push_cmd(Cmd::YasbFocus(Focus::Reserved(Vec::new())));
     }
@@ -998,6 +1088,8 @@ pub(super) fn worker() {
             server.tick(revision, &snapshot, &monitors, |focus| {
                 super::push_cmd(Cmd::YasbFocus(focus))
             });
+            let keys = std::mem::take(&mut *SWITCHER_KEYS.lock().unwrap());
+            SWITCHER_LISTENERS.store(server.send_switcher(&keys), Ordering::Relaxed);
         }
         let state = STATE.0.lock().unwrap();
         // Model changes wake immediately. The short timeout services sockets;
@@ -1171,6 +1263,50 @@ mod tests {
             assert_eq!(reply["success"], ok, "{id}");
         }
         assert_eq!(commands, vec![Focus::Window(456)]);
+    }
+
+    #[test]
+    fn task_switcher_keys_reach_only_clients_that_asked() {
+        let mut server = Server::bind(0).unwrap();
+        let port = server.listener.local_addr().unwrap().port();
+        let client = std::thread::spawn(move || {
+            let (mut socket, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
+            socket.send(Message::text("sub -e task_switcher")).unwrap();
+            let reply: Value =
+                serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(reply["success"], true);
+            let mut events = Vec::new();
+            for _ in 0..3 {
+                let event: Value =
+                    serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+                events.push(event["data"].clone());
+            }
+            events
+        });
+        let snapshot = Snapshot::from_manager(&manager(false));
+        let monitors = snapshot.monitors_json();
+        let start = Instant::now();
+        while server.send_switcher(&[]) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "never subscribed");
+            server.tick(1, &snapshot, &monitors, |_| {});
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        server.send_switcher(&[
+            Switcher::Press {
+                shift: true,
+                first: true,
+                repeat: false,
+            },
+            Switcher::Release,
+            Switcher::Cancel,
+        ]);
+        let events = client.join().unwrap();
+        assert_eq!(events[0]["eventType"], "task_switcher");
+        assert_eq!(events[0]["action"], "press");
+        assert_eq!(events[0]["shift"], true);
+        assert_eq!(events[0]["first"], true);
+        assert_eq!(events[1]["action"], "release");
+        assert_eq!(events[2]["action"], "cancel");
     }
 
     #[test]

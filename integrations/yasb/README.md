@@ -197,3 +197,21 @@ if minimised and focuses it. Send it only when `query monitors` has
 `window_focus: true`. A title change alone sends no `workspace_updated`: query
 when the switcher opens. Windows of hidden workspaces are hidden, so a live
 DWM thumbnail of them stays blank.
+
+## Win+Tab for the bar's own switcher
+
+Turn on **Win+Tab for the bar** (`yasb_win_tab = true`). A client sends
+`sub -e task_switcher` (`all` does not include it). While one is connected,
+Win+Tab goes to it instead of Task View; `query monitors` has
+`task_switcher: true` when the option is on. Events have `eventType:
+"task_switcher"` and:
+
+| `action` | When | Extra fields |
+|---|---|---|
+| `press` | Tab with Win held | `first` (open the switcher), `shift` (step back), `repeat` (held Tab) |
+| `release` | Win released: take the selection | |
+| `cancel` | Escape, or a release Astur could not see: close | |
+
+The switcher needs no keyboard focus: move the selection on `press`, then on
+`release` send `command focus --container-id <id>`. Over a window running as
+administrator Astur sees no keys, so Windows Task View opens.

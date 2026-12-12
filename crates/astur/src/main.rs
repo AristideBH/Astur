@@ -1592,6 +1592,10 @@ unsafe fn main_reset(why: &str) {
         log_info!("main key hold forgotten ({why})");
     }
     FAKE_ALT.store(false, Ordering::Relaxed);
+    if WIN_TAB_OPEN.swap(false, Ordering::Relaxed) {
+        yasb::switcher_key(yasb::Switcher::Cancel);
+    }
+    WIN_TAB_TAKEN.store(0, Ordering::Relaxed);
     // A missed Win / Alt up would mask the next lone Start tap. Not the only
     // guard: the elevated-foreground reset runs only while a hold is tracked
     // (never for a passed-through key's mouse chord), so keyboard_proc also
@@ -1808,6 +1812,114 @@ unsafe fn inject_key(vk: VIRTUAL_KEY, up: bool) {
 /// synthesizing an injected Alt+Tab for the system while swallowing the
 /// physical keys. A passed-through main key (Win, Alt, Ctrl+Win) reaches apps;
 /// only bound keys are swallowed, with the mask key (`needs_mask`).
+/// A Win+Tab switcher session is open (`yasb_win_tab`).
+static WIN_TAB_OPEN: AtomicBool = AtomicBool::new(false);
+/// The Tab / Escape downs taken from apps, whose ups must go too.
+static WIN_TAB_TAKEN: AtomicU8 = AtomicU8::new(0);
+
+/// What a key means to the bar's Win+Tab switcher; None = not its business.
+/// `open`: a session is running. `ready`: a bar listens for one. `win_down`:
+/// for Tab / Escape, a Win is held; for a Win key itself, the OTHER one (up)
+/// or this one already (down).
+#[allow(clippy::too_many_arguments)]
+fn win_tab_event(
+    vk: u32,
+    down: bool,
+    open: bool,
+    ready: bool,
+    win_down: bool,
+    ctrl_or_alt: bool,
+    shift: bool,
+    repeat: bool,
+) -> Option<yasb::Switcher> {
+    let win_key = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
+    if win_key {
+        // A fresh Win press with a session open: its release was never seen.
+        return match (open && !win_down, down) {
+            (true, false) => Some(yasb::Switcher::Release),
+            (true, true) => Some(yasb::Switcher::Cancel),
+            _ => None,
+        };
+    }
+    if !down || !win_down {
+        None
+    } else if vk == VK_TAB.0 as u32 && !ctrl_or_alt && (open || ready) {
+        Some(yasb::Switcher::Press {
+            shift,
+            first: !open,
+            repeat,
+        })
+    } else if vk == VK_ESCAPE.0 as u32 && open {
+        Some(yasb::Switcher::Cancel)
+    } else {
+        None
+    }
+}
+
+/// keyboard_proc's half of win_tab_event. True = swallow the key.
+unsafe fn win_tab_key(vk: u32, down: bool, up: bool) -> bool {
+    let (tab, esc) = (vk == VK_TAB.0 as u32, vk == VK_ESCAPE.0 as u32);
+    let bit: u8 = if tab {
+        1
+    } else if esc {
+        2
+    } else {
+        0
+    };
+    if up && bit != 0 {
+        return WIN_TAB_TAKEN.fetch_and(!bit, Ordering::Relaxed) & bit != 0;
+    }
+    let win_key = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
+    if !win_key && bit == 0 {
+        return false;
+    }
+    let open = WIN_TAB_OPEN.load(Ordering::Relaxed);
+    let ready = tab && yasb::switcher_ready();
+    // Idle cost: two atomic loads per Win, Tab or Escape.
+    if !open && !ready {
+        return false;
+    }
+    let win_down = if win_key && down {
+        vk_down(VIRTUAL_KEY(vk as u16))
+    } else if win_key {
+        vk_down(if vk == VK_LWIN.0 as u32 {
+            VK_RWIN
+        } else {
+            VK_LWIN
+        })
+    } else {
+        vk_down(VK_LWIN) || vk_down(VK_RWIN)
+    };
+    let Some(event) = win_tab_event(
+        vk,
+        down,
+        open,
+        ready,
+        win_down,
+        vk_down(VK_CONTROL) || vk_down(VK_MENU),
+        vk_down(VK_SHIFT),
+        WIN_TAB_TAKEN.load(Ordering::Relaxed) & bit != 0,
+    ) else {
+        return false;
+    };
+    match event {
+        yasb::Switcher::Press { first, .. } => {
+            // Windows saw Win go down: without another key it opens Start on
+            // the release.
+            if first {
+                inject_mask();
+            }
+            WIN_TAB_OPEN.store(true, Ordering::Relaxed);
+        }
+        _ => WIN_TAB_OPEN.store(false, Ordering::Relaxed),
+    }
+    yasb::switcher_key(event);
+    if bit != 0 {
+        WIN_TAB_TAKEN.fetch_or(bit, Ordering::Relaxed);
+    }
+    bit != 0
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     hook_alive_stamp();
     if code == HC_ACTION as i32 {
@@ -1958,6 +2070,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
                     return LRESULT(1); // swallow all non-modifier keys while open
                 }
+            }
+
+            // The bar's own Win+Tab (`yasb_win_tab`), before the bindings.
+            if win_tab_key(kb.vkCode, down, up) {
+                reveal.0 = false;
+                return LRESULT(1);
             }
 
             // The reserved main key (Left Alt or Caps Lock): tracked here and
@@ -22256,6 +22374,10 @@ fn apply_theme(cfg: &Config) {
     LAUNCHER_ENABLED.store(cfg.launcher_enabled, Ordering::Relaxed);
     SYSMENU_ENABLED.store(cfg.system_menu_enabled, Ordering::Relaxed);
     ALT_TAB_REPLACE.store(cfg.alt_tab_replacement, Ordering::Relaxed);
+    yasb::SWITCHER_WANTED.store(
+        cfg.yasb_win_tab && cfg.workspace_server(),
+        Ordering::Relaxed,
+    );
     LA_W_CFG.store(cfg.launcher_width, Ordering::Relaxed);
     LA_WIDE_W_CFG.store(cfg.launcher_wide_width, Ordering::Relaxed);
     LA_H_CFG.store(cfg.launcher_height, Ordering::Relaxed);
@@ -30870,6 +30992,31 @@ mod tests {
     /// #28: a layout switch changes the active workspace only; a hidden one
     /// keeps its workspace_layouts entry, a blank one its monitor's layout.
     /// A reload's clear (the WM drops every switch) restores the file.
+    #[test]
+    fn win_tab_takes_only_its_own_keys() {
+        use yasb::Switcher::{Cancel, Press, Release};
+        let (tab, esc, win) = (VK_TAB.0 as u32, VK_ESCAPE.0 as u32, VK_LWIN.0 as u32);
+        let ev = |vk, down, open, ready, win_down, other| {
+            win_tab_event(vk, down, open, ready, win_down, other, false, false)
+        };
+        let first = Press {
+            shift: false,
+            first: true,
+            repeat: false,
+        };
+        assert_eq!(ev(tab, true, false, true, true, false), Some(first));
+        assert_eq!(ev(tab, true, false, false, true, false), None, "no bar");
+        assert_eq!(ev(tab, true, false, true, false, false), None, "no Win");
+        assert_eq!(ev(tab, true, false, true, true, true), None, "Ctrl / Alt");
+        assert_eq!(ev(esc, true, false, true, true, false), None);
+        assert_eq!(ev(esc, true, true, false, true, false), Some(Cancel));
+        assert_eq!(ev(win, false, true, false, false, false), Some(Release));
+        assert_eq!(ev(win, false, true, false, true, false), None, "other Win");
+        assert_eq!(ev(win, false, false, true, false, false), None);
+        assert_eq!(ev(win, true, true, false, false, false), Some(Cancel));
+        assert_eq!(ev(win, true, true, false, true, false), None, "repeat");
+    }
+
     #[test]
     fn layout_switches_are_per_workspace() {
         let mut mgr = test_manager(1, 3);
