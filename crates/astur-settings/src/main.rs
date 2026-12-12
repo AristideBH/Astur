@@ -2974,6 +2974,13 @@ impl App {
             &mut c.remember_layouts,
             d.remember_layouts,
         );
+        toggle(
+            ui,
+            f,
+            ("Remember window workspaces", "When Astur restarts, each window still open goes back to its workspace. Not after a reboot.", "remember_windows"),
+            &mut c.remember_windows,
+            d.remember_windows,
+        );
         more(ui, f, "extras", |ui, f| {
             text(
                 ui,
@@ -6665,6 +6672,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("async_window_pos", b(c.async_window_pos)),
         ("persist_state", b(c.persist_state)),
         ("remember_layouts", b(c.remember_layouts)),
+        ("remember_windows", b(c.remember_windows)),
         ("config_folder", c.config_folder.clone()),
         ("log_level", c.log_level.clone()),
         ("main_key", c.main_key.name().to_string()),
