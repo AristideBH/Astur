@@ -7042,6 +7042,115 @@ fn restore_layouts(monitors: &mut [Monitor], saved: &LayoutState) {
     }
 }
 
+/// One managed window's place (`remember_windows`): a `window=` line of
+/// state.conf. hwnd, pid and class together identify it, as in rescue.lst,
+/// so a recycled HWND never moves another app's window.
+#[derive(Clone, Debug, PartialEq)]
+struct SavedWindow {
+    mi: usize,
+    wi: usize,
+    floating: bool,
+    focused: bool,
+    hwnd: isize,
+    pid: u32,
+    class: String,
+}
+
+fn window_state_lines(mgr: &Manager, ident: impl Fn(isize) -> (u32, String)) -> String {
+    let mut text = String::new();
+    for (mi, m) in mgr.monitors.iter().enumerate() {
+        for (wi, ws) in m.workspaces.iter().enumerate() {
+            for &h in &ws.windows {
+                let (pid, class) = ident(h);
+                text.push_str(&format!(
+                    "window={mi} {wi} {} {} {h} {pid} {class}\n",
+                    u8::from(ws.floating.contains(&h)),
+                    u8::from(ws.focused == h),
+                ));
+            }
+        }
+    }
+    text
+}
+
+fn parse_window_state(text: &str) -> Vec<SavedWindow> {
+    text.lines()
+        .filter_map(|line| {
+            let mut it = line.strip_prefix("window=")?.splitn(7, ' ');
+            Some(SavedWindow {
+                mi: it.next()?.parse().ok()?,
+                wi: it.next()?.parse().ok()?,
+                floating: it.next()? == "1",
+                focused: it.next()? == "1",
+                hwnd: it.next()?.parse().ok()?,
+                pid: it.next()?.parse().ok()?,
+                class: it.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn load_window_state() -> Vec<SavedWindow> {
+    let path = config_path("ASTUR_STATE", "state.conf");
+    std::fs::read_to_string(path)
+        .map(|text| parse_window_state(&text))
+        .unwrap_or_default()
+}
+
+unsafe fn window_ident(h: isize) -> (u32, String) {
+    let hwnd = hwnd_from(h);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    (pid, window_class(hwnd))
+}
+
+/// Send each adopted window back to its saved workspace, in its saved order.
+/// Only windows still on the same monitor: one moved to another screen while
+/// Astur was off stays where the user put it.
+fn restore_window_places(
+    mgr: &mut Manager,
+    saved: &[SavedWindow],
+    ident: impl Fn(isize) -> (u32, String),
+) {
+    for s in saved {
+        let at = mgr.monitors.iter().enumerate().find_map(|(mi, m)| {
+            let wi = m
+                .workspaces
+                .iter()
+                .position(|ws| ws.windows.contains(&s.hwnd))?;
+            Some((mi, wi))
+        });
+        let Some((mi, from)) = at else { continue };
+        if mi != s.mi || s.wi >= mgr.monitors[mi].workspaces.len() {
+            continue;
+        }
+        let (pid, class) = ident(s.hwnd);
+        if pid != s.pid || class != s.class {
+            continue;
+        }
+        let ws = &mut mgr.monitors[mi].workspaces;
+        ws[from].windows.retain(|&h| h != s.hwnd);
+        ws[from].floating.retain(|&h| h != s.hwnd);
+        ws[s.wi].windows.push(s.hwnd);
+        if s.floating {
+            ws[s.wi].floating.push(s.hwnd);
+        }
+        if s.focused {
+            ws[s.wi].focused = s.hwnd;
+        }
+    }
+    // A workspace whose focused window left falls back to its last one.
+    for ws in mgr
+        .monitors
+        .iter_mut()
+        .flat_map(|m| m.workspaces.iter_mut())
+    {
+        if !ws.windows.contains(&ws.focused) {
+            ws.focused = ws.windows.last().copied().unwrap_or(0);
+        }
+    }
+}
+
 fn manager_state_text(mgr: &Manager) -> String {
     let active = mgr
         .monitors
@@ -7065,11 +7174,14 @@ fn manager_state_text(mgr: &Manager) -> String {
             .join(";");
         text.push_str(&format!("layouts={layouts}\n"));
     }
+    if mgr.cfg.remember_windows {
+        text.push_str(&window_state_lines(mgr, |h| unsafe { window_ident(h) }));
+    }
     text
 }
 
 fn queue_manager_state(mgr: &Manager) {
-    if !mgr.cfg.persist_state && !mgr.cfg.remember_layouts {
+    if !mgr.cfg.persist_state && !mgr.cfg.remember_layouts && !mgr.cfg.remember_windows {
         return;
     }
     *STATE_REQ.lock().unwrap() = Some(manager_state_text(mgr));
@@ -20894,10 +21006,17 @@ fn manager_loop(cfg: Config) {
         };
         log_monitors(&m);
         assign_existing_windows(&mut m);
+        if m.cfg.remember_windows {
+            restore_window_places(&mut m, &load_window_state(), |h| window_ident(h));
+        }
         // Into MANAGED before the startup placement, not after it: an app
         // hiding one of these windows meanwhile queues RemoveHidden only once
         // the window is managed (see the EVENT_OBJECT_HIDE arm).
         sync_managed(&m);
+        // Those sent back to a hidden workspace leave the screen.
+        if m.cfg.remember_windows {
+            normalize_visibility(&m);
+        }
         // Adopted windows are columns of their own; show the focused one.
         ensure_visible_all(&mut m);
         // Warm the wallpaper cache now, not on the first animation. Until it
@@ -20931,6 +21050,9 @@ fn manager_loop(cfg: Config) {
     let mut drag_generation = 0;
     let mut next_drag = Instant::now();
     let mut recheck = BorderRecheck::default();
+    // What state.conf last got for `remember_windows`: windows open, close and
+    // move without a workspace switch, the other thing that writes it.
+    let mut saved_state = String::new();
     loop {
         let (cmd, depth, burst) = {
             let mut q = CMDQ.lock().unwrap();
@@ -21083,6 +21205,13 @@ fn manager_loop(cfg: Config) {
             tab_bars_publish(&mgr);
         }
         sync_managed(&mgr);
+        if mgr.cfg.remember_windows {
+            let text = manager_state_text(&mgr);
+            if text != saved_state {
+                queue_manager_state(&mgr);
+                saved_state = text;
+            }
+        }
         if let (Some((t0, name, swp0, skip0)), Some(t1)) = (probe, t1) {
             log_debug!(
                 "cmd {name} process={}us tail={}us swp={} swp_skipped={} queued={depth}",
@@ -30672,6 +30801,38 @@ mod tests {
             parse_layout_state("layouts=nope,grid"),
             [[None, Some("grid")]]
         );
+    }
+
+    #[test]
+    fn remembered_windows_return_to_their_workspace_in_order() {
+        let ident = |h: isize| (h as u32 + 1, "A B".to_string());
+        let mut old = test_manager(2, 3);
+        old.monitors[0].workspaces[1].windows = vec![12, 11];
+        old.monitors[0].workspaces[1].floating = vec![11];
+        old.monitors[0].workspaces[1].focused = 12;
+        old.monitors[1].workspaces[2].windows = vec![21];
+        let saved = parse_window_state(&window_state_lines(&old, ident));
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[0].class, "A B");
+        // A restart: everything is on the active workspace, 21 moved screens,
+        // 30 is new and 11's handle now belongs to another process.
+        let mut new = test_manager(2, 3);
+        new.monitors[0].workspaces[0].windows = vec![11, 12, 30, 21];
+        new.monitors[0].workspaces[0].focused = 12;
+        restore_window_places(&mut new, &saved, |h| {
+            if h == 11 {
+                (999, "A B".to_string())
+            } else {
+                ident(h)
+            }
+        });
+        assert_eq!(new.monitors[0].workspaces[0].windows, [11, 30, 21]);
+        assert_eq!(new.monitors[0].workspaces[0].focused, 21);
+        assert_eq!(new.monitors[0].workspaces[1].windows, [12]);
+        assert_eq!(new.monitors[0].workspaces[1].focused, 12);
+        restore_window_places(&mut new, &saved, ident);
+        assert_eq!(new.monitors[0].workspaces[1].windows, [12, 11]);
+        assert_eq!(new.monitors[0].workspaces[1].floating, [11]);
     }
 
     #[test]

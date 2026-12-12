@@ -180,6 +180,8 @@ pub struct Config {
     pub persist_state: bool,
     /// Each workspace's runtime layout switch survives a restart.
     pub remember_layouts: bool,
+    /// Each open window returns to its workspace when Astur restarts.
+    pub remember_windows: bool,
     /// Where the Astur folder lives (#26): `appdata` (%APPDATA%\Astur) or
     /// `home` (%USERPROFILE%\.astur). The WM moves the folder there at
     /// startup (`folder_move`); nothing applies it live.
@@ -1362,6 +1364,7 @@ impl Config {
             async_window_pos: true,
             persist_state: true,
             remember_layouts: false,
+            remember_windows: false,
             config_folder: "appdata".to_string(),
             log_level: "error".to_string(),
             unknown_keys: Vec::new(),
@@ -2079,6 +2082,9 @@ persist_state = true
 # it to, instead of the configured one. A saved change to layout,
 # monitor_layouts or workspace_layouts wins over it.
 remember_layouts = false
+# When Astur restarts, each window still open goes back to its workspace,
+# in its order and floating or not. Not across a reboot.
+remember_windows = false
 # Where Astur keeps its folder: this file, navbar.conf, the log, state and
 # the default wallpaper folder.
 #   appdata = %APPDATA%\\Astur (default)
@@ -3563,6 +3569,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             }
             "persist_state" => c.persist_state = parse_bool(v),
             "remember_layouts" => c.remember_layouts = parse_bool(v),
+            "remember_windows" => c.remember_windows = parse_bool(v),
             "config_folder" => {
                 let m = v.to_ascii_lowercase();
                 if matches!(m.as_str(), "appdata" | "home") {
@@ -4133,6 +4140,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         async_window_pos,
         persist_state,
         remember_layouts,
+        remember_windows,
         config_folder,
         log_level,
         unknown_keys,
@@ -4314,7 +4322,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: ipc_allow_launch, foreground_lock_disable, async_window_pos);
     diff!(live: slide_under_bar);
     diff!(live: yasb_enabled, yasb_port);
-    diff!(live: persist_state, remember_layouts, log_level, unknown_keys, extra_hotkeys, window_rules);
+    diff!(live: persist_state, remember_layouts, remember_windows, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);
     diff!(live: ignore_classes, float_classes, key_focus_next, key_focus_prev);
