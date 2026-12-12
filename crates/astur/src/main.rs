@@ -12943,8 +12943,16 @@ struct Arriving(Vec<(isize, HWND)>);
 
 impl Arriving {
     unsafe fn register(overlay: HWND, hwnds: &[isize]) -> Arriving {
+        // A later thumbnail draws on top: register from the bottom up.
+        let mut stacked = hwnds.to_vec();
+        stacked.sort_by_cached_key(|&h| {
+            let above = std::iter::successors(Some(hwnd_from(h)), |&w| {
+                GetWindow(w, GW_HWNDPREV).ok().filter(|w| !w.0.is_null())
+            });
+            std::cmp::Reverse(above.count())
+        });
         Arriving(
-            hwnds
+            stacked
                 .iter()
                 .filter_map(|&h| {
                     let hwnd = hwnd_from(h);
@@ -14131,9 +14139,6 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
         style_window(hwnd_from(prev), false, &mgr.cfg);
     }
     probe.mark("style");
-    if dispatched != 0 {
-        SLIDE_PLACED.store(dispatched, Ordering::SeqCst);
-    }
     // Only now, with the switch done and styled underneath: the worker then
     // holds COVER_HOLD_MS more for the first paint and reveals.
     if let Some(v) = held {
@@ -14156,6 +14161,10 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     // over a window on another monitor, and the fast hover poll would otherwise
     // yank focus straight back off the workspace we just switched to.
     bump_follow_settle();
+    // After the focus, which raises its window: live ones keep that order.
+    if dispatched != 0 {
+        SLIDE_PLACED.store(dispatched, Ordering::SeqCst);
+    }
 }
 
 /// Re-enumerate monitors after a display change. Preserves each surviving
