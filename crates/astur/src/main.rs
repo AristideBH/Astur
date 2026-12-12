@@ -6303,6 +6303,15 @@ fn hex_decode(value: &str) -> Option<String> {
     String::from_utf8(bytes?).ok()
 }
 
+/// Does a reload keep the runtime layout switches? Only with
+/// `remember_layouts`, and only while the file's own layouts stay the same.
+fn keeps_layout_switches(old: &Config, new: &Config) -> bool {
+    new.remember_layouts
+        && old.layout == new.layout
+        && old.monitor_layouts == new.monitor_layouts
+        && old.workspace_layouts == new.workspace_layouts
+}
+
 fn load_active_state() -> Vec<usize> {
     let path = config_path("ASTUR_STATE", "state.conf");
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -6319,17 +6328,72 @@ fn load_active_state() -> Vec<usize> {
         .unwrap_or_default()
 }
 
-fn queue_manager_state(mgr: &Manager) {
-    if !mgr.cfg.persist_state {
-        return;
+/// The `layouts=` line of state.conf: monitors split by `;`, their workspaces
+/// by `,`, an empty entry = no runtime switch.
+type LayoutState = Vec<Vec<Option<&'static str>>>;
+
+fn parse_layout_state(text: &str) -> LayoutState {
+    let Some(line) = text.lines().find_map(|l| l.strip_prefix("layouts=")) else {
+        return Vec::new();
+    };
+    line.split(';')
+        .map(|monitor| {
+            monitor
+                .split(',')
+                .map(|name| config::LAYOUTS.iter().copied().find(|l| *l == name.trim()))
+                .collect()
+        })
+        .collect()
+}
+
+fn load_layout_state() -> LayoutState {
+    let path = config_path("ASTUR_STATE", "state.conf");
+    std::fs::read_to_string(path)
+        .map(|text| parse_layout_state(&text))
+        .unwrap_or_default()
+}
+
+/// Put the saved runtime switches back (`remember_layouts`). Monitors and
+/// workspaces that no longer exist are dropped.
+fn restore_layouts(monitors: &mut [Monitor], saved: &LayoutState) {
+    for (monitor, layouts) in monitors.iter_mut().zip(saved) {
+        for (ws, layout) in monitor.workspaces.iter_mut().zip(layouts) {
+            ws.layout = *layout;
+        }
     }
+}
+
+fn manager_state_text(mgr: &Manager) -> String {
     let active = mgr
         .monitors
         .iter()
         .map(|monitor| monitor.active.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    *STATE_REQ.lock().unwrap() = Some(format!("version=1\nactive={active}\n"));
+    let mut text = format!("version=1\nactive={active}\n");
+    if mgr.cfg.remember_layouts {
+        let layouts = mgr
+            .monitors
+            .iter()
+            .map(|m| {
+                m.workspaces
+                    .iter()
+                    .map(|ws| ws.layout.unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        text.push_str(&format!("layouts={layouts}\n"));
+    }
+    text
+}
+
+fn queue_manager_state(mgr: &Manager) {
+    if !mgr.cfg.persist_state && !mgr.cfg.remember_layouts {
+        return;
+    }
+    *STATE_REQ.lock().unwrap() = Some(manager_state_text(mgr));
     STATE_CV.notify_one();
 }
 
@@ -13182,6 +13246,9 @@ unsafe fn set_layout_of(mgr: &mut Manager, mi: usize, wi: usize, layout: &str) {
         cold_clear();
     }
     mgr.monitors[mi].workspaces[wi].layout = Some(new);
+    if mgr.cfg.remember_layouts {
+        queue_manager_state(mgr);
+    }
     ensure_visible(mgr, mi, wi);
     if wi == active {
         retile_monitor(mgr, mi);
@@ -13762,19 +13829,25 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             }
             // Which animations were on: their caches are current (below).
             let (slid, glided) = (slide_enabled(&mgr.cfg), glide_enabled(&mgr.cfg));
+            let keep_layouts = !full && keeps_layout_switches(&mgr.cfg, &cfg);
             mgr.cfg = *cfg;
-            // The file wins over runtime layout switches on EVERY reload, as
+            // The file wins over runtime layout switches on every reload, as
             // it did while the layout was global (the diff above saw the
             // switch in mgr.cfg). Now the switch lives on the workspace
             // (#28), so the diff cannot see it: drop every switch, and
-            // re-tile if a workspace's layout moved.
-            for mi in 0..mgr.monitors.len() {
-                for wi in 0..mgr.monitors[mi].workspaces.len() {
-                    if let Some(l) = mgr.monitors[mi].workspaces[wi].layout.take() {
-                        g.wm |= l != mgr.layout(mi, wi);
+            // re-tile if a workspace's layout moved. `remember_layouts` keeps
+            // them unless the file's own layouts changed.
+            if !keep_layouts {
+                for mi in 0..mgr.monitors.len() {
+                    for wi in 0..mgr.monitors[mi].workspaces.len() {
+                        if let Some(l) = mgr.monitors[mi].workspaces[wi].layout.take() {
+                            g.wm |= l != mgr.layout(mi, wi);
+                        }
                     }
                 }
             }
+            // The option may just have been turned on, or a switch dropped.
+            queue_manager_state(mgr);
             // Gaps/opacity may have changed — cached snapshots are now stale.
             // Each cache too after an off spell of its own animation: a switch
             // with the slide off neither captures nor drops the workspace it
@@ -19913,6 +19986,9 @@ fn manager_loop(cfg: Config) {
             for (monitor, active) in monitors.iter_mut().zip(load_active_state()) {
                 monitor.active = active.min(monitor.workspaces.len().saturating_sub(1));
             }
+        }
+        if cfg.remember_layouts {
+            restore_layouts(&mut monitors, &load_layout_state());
         }
         reserve_bar(&mut monitors, &cfg);
         let mut m = Manager {
@@ -29289,6 +29365,38 @@ mod tests {
         unsafe { set_workspace_layout(&mut mgr, 1, "bogus") };
         unsafe { set_workspace_layout(&mut mgr, 9, "grid") };
         assert_eq!(mgr.active_layout(1), next);
+    }
+
+    #[test]
+    fn remembered_layouts_round_trip_through_the_state_file() {
+        let mut mgr = test_manager(2, 3);
+        mgr.cfg.remember_layouts = true;
+        mgr.monitors[0].workspaces[1].layout = Some("grid");
+        mgr.monitors[1].workspaces[0].layout = Some("scrolling");
+        let saved = parse_layout_state(&manager_state_text(&mgr));
+        let mut back = test_manager(2, 3);
+        restore_layouts(&mut back.monitors, &saved);
+        assert_eq!(back.monitors[0].workspaces[0].layout, None);
+        assert_eq!(back.monitors[0].workspaces[1].layout, Some("grid"));
+        assert_eq!(back.monitors[1].workspaces[0].layout, Some("scrolling"));
+        mgr.cfg.remember_layouts = false;
+        assert!(!manager_state_text(&mgr).contains("layouts="));
+        assert!(parse_layout_state("version=1\nactive=0\n").is_empty());
+        assert_eq!(
+            parse_layout_state("layouts=nope,grid"),
+            [[None, Some("grid")]]
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_layout_switches_only_while_the_file_layouts_hold() {
+        let old = Config::defaults();
+        let mut new = old.clone();
+        assert!(!keeps_layout_switches(&old, &new), "off by default");
+        new.remember_layouts = true;
+        assert!(keeps_layout_switches(&old, &new));
+        new.workspace_layouts = vec!["grid".into()];
+        assert!(!keeps_layout_switches(&old, &new));
     }
 
     /// #28: a layout switch changes the active workspace only; a hidden one
