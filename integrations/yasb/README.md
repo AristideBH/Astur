@@ -179,3 +179,21 @@ Protocol checked against [YASB's client](https://github.com/amnweb/yasb/blob/552
 Loopback protocol tests cover subscriptions, state updates, switching commands,
 reconnects, incomplete handshakes, and browser rejection. Visual styling and
 mixed-monitor behavior should also be checked in your installed YASB version.
+
+## Windows, for a switcher or an overview
+
+Each workspace's `children` in `query monitors` are its windows:
+
+| Field | Meaning |
+|---|---|
+| `id`, `handle` | `window-<handle>`, and the Win32 window handle. |
+| `title`, `className`, `processName` | Read when you ask; `processName` has no `.exe`. |
+| `hasFocus` | The focused window. |
+| `focusOrder` | 0 = most recently focused; `null` = not focused since Astur started. |
+| `displayState`, `state.type` | `shown` / `hidden` workspace; `tiling` / `floating`. |
+
+`command focus --container-id <id>` shows that window's workspace, restores it
+if minimised and focuses it. Send it only when `query monitors` has
+`window_focus: true`. A title change alone sends no `workspace_updated`: query
+when the switcher opens. Windows of hidden workspaces are hidden, so a live
+DWM thumbnail of them stays blank.

@@ -121,6 +121,8 @@ pub(super) enum Focus {
     Reserve(Reservation),
     /// Everything the clients hold now.
     Reserved(Vec<Reservation>),
+    /// Focus one tracked window, showing its workspace first.
+    Window(isize),
 }
 
 #[derive(Default)]
@@ -255,6 +257,16 @@ impl Snapshot {
         })
     }
 
+    /// The tracked window a `window-<handle>` id names.
+    fn window(&self, id: &str) -> Option<isize> {
+        let h: isize = id.strip_prefix("window-")?.parse().ok()?;
+        self.monitors
+            .iter()
+            .flat_map(|m| &m.workspaces)
+            .any(|w| w.windows.contains(&h))
+            .then_some(h)
+    }
+
     /// Workspace `number`'s `workspace_icons` entry, "" when it has none.
     fn icon(&self, number: usize) -> &str {
         self.icons.get(number - 1).map_or("", String::as_str)
@@ -344,6 +356,7 @@ impl Snapshot {
                         let windows: Vec<_> = w.windows.iter().map(|h| json!({
                     "type": "window", "id": format!("window-{h}"), "handle": h,
                     "title": "", "className": "", "processName": "",
+                    "hasFocus": mi == self.focused && wi == m.active && w.focused == *h,
                     "displayState": if wi == m.active { "shown" } else { "hidden" },
                     "state": {"type": if w.floating.contains(h) { "floating" } else { "tiling" }},
                 })).collect();
@@ -369,8 +382,38 @@ impl Snapshot {
         // `focus_flags` and `reserve_edges`: what this build takes, so that a
         // widget sends neither to GlazeWM or to an older Astur, which refuse.
         json!({"monitors": monitors, "layout_cycle": self.cycle(),
-            "focus_flags": [KEEP_CURSOR], "reserve_edges": EDGES, "reserve_maximized": true, "maximized_events": true})
+            "focus_flags": [KEEP_CURSOR], "reserve_edges": EDGES, "reserve_maximized": true, "maximized_events": true, "window_focus": true})
     }
+}
+
+/// `monitors` with what only a client that asks needs: each window's title,
+/// class, process name and place in the recently used order (0 = latest, null
+/// = not focused since Astur started). Read on this worker at query time, so it
+/// is current and costs the manager nothing.
+fn describe_windows(
+    monitors: &Value,
+    recent: &[isize],
+    describe: impl Fn(isize) -> (String, String, String),
+) -> Value {
+    let mut data = monitors.clone();
+    fn each(v: &mut Value) -> impl Iterator<Item = &mut Value> {
+        v.as_array_mut().into_iter().flatten()
+    }
+    for monitor in each(&mut data["monitors"]) {
+        for workspace in each(&mut monitor["children"]) {
+            for window in each(&mut workspace["children"]) {
+                let Some(h) = window["handle"].as_i64().map(|h| h as isize) else {
+                    continue;
+                };
+                let (title, class, process) = describe(h);
+                window["title"] = title.into();
+                window["className"] = class.into();
+                window["processName"] = process.into();
+                window["focusOrder"] = json!(recent.iter().position(|w| *w == h));
+            }
+        }
+    }
+    data
 }
 
 #[derive(Default)]
@@ -434,6 +477,8 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
         Focus::KeepCursor(inner) => return keeping_cursor(mgr, |mgr| focus_workspace(mgr, *inner)),
         Focus::Reserve(_) | Focus::Reserved(_) => None,
         Focus::Layout { target, layout } => return change_layout(mgr, target, &layout),
+        // Switches to its workspace, restores it if minimised, focuses it.
+        Focus::Window(h) => return super::process(mgr, Cmd::ActivateWindow(h)),
         Focus::Workspace { monitor, index } => mgr
             .mon_by_hmon(monitor)
             .filter(|&mi| index < mgr.monitors[mi].workspaces.len())
@@ -532,7 +577,11 @@ fn dispatch(
         })
     };
     let result = match parts.as_slice() {
-        ["query", "monitors"] => Ok(monitors.clone()),
+        ["query", "monitors"] => Ok(describe_windows(
+            monitors,
+            &super::recent_windows(),
+            super::window_labels,
+        )),
         // Other names (YASB 3 adds window_managed, monitor_added and more) are
         // fine: those events just never come.
         ["sub", "-e", events @ ..]
@@ -553,6 +602,14 @@ fn dispatch(
                 Ok(json!({}))
             }
             None => Err("unknown workspace"),
+        },
+        // GlazeWM's form, with the window `id` from `query monitors`.
+        ["command", "focus", "--container-id", id] => match snapshot.window(id) {
+            Some(h) => {
+                focus(Focus::Window(h));
+                Ok(json!({}))
+            }
+            None => Err("unknown window"),
         },
         ["command", "focus", flag] => {
             let cycle = match *flag {
@@ -1084,6 +1141,36 @@ mod tests {
         let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
         assert_eq!(reply["success"], true);
         assert!(subscribed);
+    }
+
+    #[test]
+    fn windows_are_described_on_query_and_focused_by_id() {
+        let mut mgr = manager(false);
+        mgr.monitors[1].workspaces[1].focused = 456;
+        let state = Snapshot::from_manager(&mgr);
+        let data = describe_windows(&state.monitors_json(), &[456, 999, 123], |h| {
+            (format!("t{h}"), "c".to_string(), "p".to_string())
+        });
+        let windows = &data["monitors"][1]["children"][1]["children"];
+        assert_eq!(windows[0]["title"], "t123");
+        assert_eq!(windows[0]["processName"], "p");
+        assert_eq!(windows[0]["className"], "c");
+        assert_eq!(windows[0]["focusOrder"], 2);
+        assert_eq!(windows[0]["hasFocus"], false);
+        assert_eq!(windows[1]["focusOrder"], 0);
+        assert_eq!(windows[1]["hasFocus"], true);
+        assert_eq!(data["window_focus"], true);
+        let monitors = state.monitors_json();
+        let mut commands = Vec::new();
+        for (id, ok) in [("window-456", true), ("window-999", false), ("456", false)] {
+            let command = format!("command focus --container-id {id}");
+            let reply = dispatch(&command, &state, &monitors, &mut false, &mut |f| {
+                commands.push(f)
+            });
+            let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            assert_eq!(reply["success"], ok, "{id}");
+        }
+        assert_eq!(commands, vec![Focus::Window(456)]);
     }
 
     #[test]
