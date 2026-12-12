@@ -191,6 +191,7 @@ Each workspace's `children` in `query monitors` are its windows:
 | `hasFocus` | The focused window. |
 | `focusOrder` | 0 = most recently focused; `null` = not focused since Astur started. |
 | `displayState`, `state.type` | `shown` / `hidden` workspace; `tiling` / `floating`. |
+| `rect` | `x`, `y`, `width`, `height` in physical pixels, same space as the monitor. A tiled window: where the layout puts it, also on a hidden workspace (scrolling columns may lie off screen). Others: the current frame; `null` when minimised. |
 
 `command focus --container-id <id>` shows that window's workspace, restores it
 if minimised and focuses it. Send it only when `query monitors` has

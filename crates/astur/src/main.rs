@@ -7351,10 +7351,11 @@ fn recent_windows() -> Vec<isize> {
     WINDOW_MRU.lock().unwrap().iter().copied().collect()
 }
 
-/// (title, class, process name without `.exe`) of a window, for the workspace
-/// server. GetWindowTextW reads another process's caption without asking it,
-/// so a hung app cannot stall the caller.
-fn window_labels(h: isize) -> (String, String, String) {
+/// (title, class, process name without `.exe`, visible frame as x, y, width,
+/// height) of a window, for the workspace server. None for the frame of a
+/// minimised window. GetWindowTextW reads another process's caption without
+/// asking it, so a hung app cannot stall the caller.
+fn window_labels(h: isize) -> (String, String, String, Option<[i32; 4]>) {
     let hwnd = hwnd_from(h);
     unsafe {
         let process = window_exe(hwnd)
@@ -7363,7 +7364,11 @@ fn window_labels(h: isize) -> (String, String, String) {
                 Some(stem.to_string_lossy().into_owned())
             })
             .unwrap_or_default();
-        (window_title(hwnd), window_class(hwnd), process)
+        let frame = (!IsIconic(hwnd).as_bool())
+            .then(|| frame_bounds(hwnd))
+            .flatten()
+            .map(|r| [r.left, r.top, r.right - r.left, r.bottom - r.top]);
+        (window_title(hwnd), window_class(hwnd), process, frame)
     }
 }
 

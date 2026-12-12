@@ -155,6 +155,8 @@ struct MonitorState {
 }
 
 struct WorkspaceState {
+    /// Where the layout puts each tiled window, shown or not.
+    tiles: Vec<(isize, [i32; 4])>,
     windows: Vec<isize>,
     floating: Vec<isize>,
     focused: isize,
@@ -163,6 +165,22 @@ struct WorkspaceState {
 
 fn rect_of(r: &super::RECT) -> [i32; 4] {
     [r.left, r.top, r.right - r.left, r.bottom - r.top]
+}
+
+/// workspace_layout as x, y, width, height; nothing with tiling off, when
+/// windows stay wherever they are.
+fn tiles_of(mgr: &Manager, mi: usize, wi: usize) -> Vec<(isize, [i32; 4])> {
+    if !mgr.tiling {
+        return Vec::new();
+    }
+    unsafe { super::workspace_layout(mgr, mi, wi) }
+        .into_iter()
+        .map(|(h, r)| (h, rect_of(&r)))
+        .collect()
+}
+
+fn rect_json([x, y, width, height]: [i32; 4]) -> Value {
+    json!({"x": x, "y": y, "width": width, "height": height})
 }
 
 impl Snapshot {
@@ -195,6 +213,7 @@ impl Snapshot {
                                     && a.floating == b.floating
                                     && a.focused == b.focused
                                     && a.layout == mgr.layout(mi, wi)
+                                    && a.tiles == tiles_of(mgr, mi, wi)
                             })
                 })
     }
@@ -222,6 +241,7 @@ impl Snapshot {
                         .iter()
                         .enumerate()
                         .map(|(wi, w)| WorkspaceState {
+                            tiles: tiles_of(mgr, mi, wi),
                             // The toggled-away scratchpad is not shown (#22).
                             windows: super::shown_windows(w).collect(),
                             floating: w.floating.clone(),
@@ -364,6 +384,7 @@ impl Snapshot {
                     "type": "window", "id": format!("window-{h}"), "handle": h,
                     "title": "", "className": "", "processName": "",
                     "hasFocus": mi == self.focused && wi == m.active && w.focused == *h,
+                    "rect": w.tiles.iter().find(|(t, _)| t == h).map(|&(_, r)| rect_json(r)),
                     "displayState": if wi == m.active { "shown" } else { "hidden" },
                     "state": {"type": if w.floating.contains(h) { "floating" } else { "tiling" }},
                 })).collect();
@@ -395,12 +416,13 @@ impl Snapshot {
 
 /// `monitors` with what only a client that asks needs: each window's title,
 /// class, process name and place in the recently used order (0 = latest, null
-/// = not focused since Astur started). Read on this worker at query time, so it
-/// is current and costs the manager nothing.
+/// = not focused since Astur started), plus the frame of a window the layout
+/// does not place. Read on this worker at query time, so it is current and
+/// costs the manager nothing.
 fn describe_windows(
     monitors: &Value,
     recent: &[isize],
-    describe: impl Fn(isize) -> (String, String, String),
+    describe: impl Fn(isize) -> (String, String, String, Option<[i32; 4]>),
 ) -> Value {
     let mut data = monitors.clone();
     fn each(v: &mut Value) -> impl Iterator<Item = &mut Value> {
@@ -412,7 +434,10 @@ fn describe_windows(
                 let Some(h) = window["handle"].as_i64().map(|h| h as isize) else {
                     continue;
                 };
-                let (title, class, process) = describe(h);
+                let (title, class, process, frame) = describe(h);
+                if window["rect"].is_null() {
+                    window["rect"] = frame.map(rect_json).unwrap_or(Value::Null);
+                }
                 window["title"] = title.into();
                 window["className"] = class.into();
                 window["processName"] = process.into();
@@ -1276,7 +1301,8 @@ mod tests {
         mgr.monitors[1].workspaces[1].focused = 456;
         let state = Snapshot::from_manager(&mgr);
         let data = describe_windows(&state.monitors_json(), &[456, 999, 123], |h| {
-            (format!("t{h}"), "c".to_string(), "p".to_string())
+            let frame = (h == 123).then_some([1, 2, 3, 4]);
+            (format!("t{h}"), "c".to_string(), "p".to_string(), frame)
         });
         let windows = &data["monitors"][1]["children"][1]["children"];
         assert_eq!(windows[0]["title"], "t123");
@@ -1287,6 +1313,23 @@ mod tests {
         assert_eq!(windows[1]["focusOrder"], 0);
         assert_eq!(windows[1]["hasFocus"], true);
         assert_eq!(data["window_focus"], true);
+        // No tile (fake handles are not windows): the live frame, or null.
+        assert_eq!(windows[0]["rect"], rect_json([1, 2, 3, 4]));
+        assert_eq!(windows[1]["rect"], Value::Null);
+        // A tile wins over the live frame.
+        let mut tiled = Snapshot::from_manager(&mgr);
+        tiled.monitors[1].workspaces[1].tiles = vec![(123, [9, 8, 7, 6])];
+        let data = describe_windows(&tiled.monitors_json(), &[], |_| {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                Some([1, 2, 3, 4]),
+            )
+        });
+        let windows = &data["monitors"][1]["children"][1]["children"];
+        assert_eq!(windows[0]["rect"], rect_json([9, 8, 7, 6]));
+        assert_eq!(windows[1]["rect"], rect_json([1, 2, 3, 4]));
         let monitors = state.monitors_json();
         let mut commands = Vec::new();
         for (id, ok) in [("window-456", true), ("window-999", false), ("456", false)] {
