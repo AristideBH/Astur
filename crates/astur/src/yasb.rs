@@ -140,6 +140,7 @@ struct Snapshot {
     per_monitor: bool,
     labels: Vec<String>,
     icons: Vec<String>,
+    wallpapers: Vec<String>,
     layout_cycle: Vec<String>,
     tiling: bool,
 }
@@ -190,6 +191,7 @@ impl Snapshot {
             && self.per_monitor == mgr.cfg.per_monitor
             && self.labels == mgr.cfg.workspace_names
             && self.icons == mgr.cfg.workspace_icons
+            && self.wallpapers == mgr.cfg.workspace_wallpapers
             && self.layout_cycle == mgr.cfg.layout_cycle
             && self.tiling == mgr.tiling
             && self.monitors.len() == mgr.monitors.len()
@@ -225,6 +227,7 @@ impl Snapshot {
             per_monitor: mgr.cfg.per_monitor,
             labels: mgr.cfg.workspace_names.clone(),
             icons: mgr.cfg.workspace_icons.clone(),
+            wallpapers: mgr.cfg.workspace_wallpapers.clone(),
             layout_cycle: mgr.cfg.layout_cycle.clone(),
             tiling: mgr.tiling,
             monitors: mgr
@@ -295,6 +298,12 @@ impl Snapshot {
     }
 
     /// Workspace `number`'s `workspace_icons` entry, "" when it has none.
+    /// The picture Astur sets when workspace `number` is shown.
+    fn wallpaper(&self, number: usize) -> Option<&str> {
+        let path = self.wallpapers.get(number - 1)?.trim();
+        (!path.is_empty()).then_some(path)
+    }
+
     fn icon(&self, number: usize) -> &str {
         self.icons.get(number - 1).map_or("", String::as_str)
     }
@@ -395,6 +404,7 @@ impl Snapshot {
                             "children": windows,
                             // Astur's own fields; YASB's GlazeWM client ignores them.
                             "layout": w.layout, "icon": self.icon(number),
+                            "wallpaper": self.wallpaper(number),
                             "windows": w.windows.len(), "empty": w.windows.is_empty(),
                         })
                     })
@@ -1427,6 +1437,26 @@ mod tests {
         }
         mgr.tiling = false;
         assert_eq!(send(&mgr, ok), (Some("tiling is off".into()), vec![]));
+    }
+
+    #[test]
+    fn each_workspace_carries_its_wallpaper_and_a_change_publishes() {
+        let mut mgr = manager(false);
+        mgr.cfg.workspace_wallpapers = vec![r"C:\a.jpg".into(), "".into()];
+        let state = Snapshot::from_manager(&mgr);
+        let data = state.monitors_json();
+        // Primary is monitor 1: it owns workspaces 1, 3, 5.
+        let primary = &data["monitors"][1]["children"];
+        assert_eq!(primary[0]["wallpaper"], r"C:\a.jpg");
+        assert_eq!(primary[1]["wallpaper"], Value::Null, "past the list");
+        assert_eq!(
+            data["monitors"][0]["children"][0]["wallpaper"],
+            Value::Null,
+            "blank"
+        );
+        assert!(state.matches(&mgr));
+        mgr.cfg.workspace_wallpapers[1] = r"C:\b.jpg".into();
+        assert!(!state.matches(&mgr));
     }
 
     #[test]
