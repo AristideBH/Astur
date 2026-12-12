@@ -2118,6 +2118,28 @@ impl App {
                 ui,
                 f,
                 (
+                    "Wallpaper slides with the workspace",
+                    "With the slide style, a workspace's own wallpaper slides in with its windows. The pictures are prepared at screen size.",
+                    "wallpaper_slide",
+                ),
+                &mut c.wallpaper_slide,
+                d.wallpaper_slide,
+            );
+            toggle(
+                ui,
+                f,
+                (
+                    "Four-finger swipe",
+                    "Swipe four fingers left or right on the touchpad to change workspace. Set the same Windows gesture to Nothing (Settings, Bluetooth and devices, Touchpad).",
+                    "touchpad_swipe",
+                ),
+                &mut c.touchpad_swipe,
+                d.touchpad_swipe,
+            );
+            toggle(
+                ui,
+                f,
+                (
                     "Glide under the bar",
                     "In the scrolling layout, columns also glide behind the strip a bar reserves, so a translucent bar shows them moving. Needs the bar's window to be found.",
                     "glide_under_bar",
@@ -6851,6 +6873,8 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("animations", b(c.animations)),
         ("animation_ms", c.animation_ms.to_string()),
         ("slide_under_bar", b(c.slide_under_bar)),
+        ("wallpaper_slide", b(c.wallpaper_slide)),
+        ("touchpad_swipe", b(c.touchpad_swipe)),
         ("glide_under_bar", b(c.glide_under_bar)),
         ("workspace_slide", b(c.workspace_slide)),
         ("workspace_anim", c.workspace_anim.clone()),

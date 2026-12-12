@@ -27,6 +27,8 @@ use std::time::Instant;
 
 mod layout;
 mod marker;
+mod touchpad;
+mod wallslide;
 mod yasb;
 // Config now lives in the shared `astur-config` crate (the settings GUI parses the
 // same model). Aliased to `config` so the rest of this file is unchanged.
@@ -3117,6 +3119,10 @@ enum Dir {
 
 /// Commands sent from the hooks to the manager thread.
 enum Cmd {
+    /// A four-finger swipe began (`touchpad_swipe`): +1 next, -1 previous.
+    Swipe(i32),
+    /// Its fingers lifted: whether the switch stays.
+    SwipeEnd(bool),
     /// Adopt (or follow) a window. The u32 is the WinEvent that asked, so a
     /// rejection can say what triggered it.
     Add(isize, u32),
@@ -3264,6 +3270,8 @@ impl Cmd {
             Cmd::BarClick(..) => "BarClick",
             Cmd::BarFocus(_) => "BarFocus",
             Cmd::BarCycle(..) => "BarCycle",
+            Cmd::Swipe(_) => "Swipe",
+            Cmd::SwipeEnd(_) => "SwipeEnd",
             Cmd::BarAction { .. } => "BarAction",
             Cmd::Extra(_) => "Extra",
             Cmd::SetLayout(_) => "SetLayout",
@@ -3355,6 +3363,8 @@ static WINDOW_MRU: Mutex<VecDeque<isize>> = Mutex::new(VecDeque::new());
 static WALLPAPER_REQ: Mutex<Option<String>> = Mutex::new(None);
 static WALLPAPER_CV: Condvar = Condvar::new();
 static WALLPAPER_LAST: Mutex<String> = Mutex::new(String::new());
+/// `wallpaper_slide`: Windows gets the screen-sized copies.
+static WALLPAPER_PREPARED: AtomicBool = AtomicBool::new(false);
 static STATE_REQ: Mutex<Option<String>> = Mutex::new(None);
 static STATE_CV: Condvar = Condvar::new();
 static MRU_REQ: Mutex<Option<String>> = Mutex::new(None);
@@ -7062,7 +7072,12 @@ fn wallpaper_worker() {
                 slot = WALLPAPER_CV.wait(slot).unwrap();
             }
         };
-        let mut wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let file = if WALLPAPER_PREPARED.load(Ordering::Relaxed) {
+            wallslide::apply_path(&path)
+        } else {
+            path.clone()
+        };
+        let mut wide: Vec<u16> = file.encode_utf16().chain(std::iter::once(0)).collect();
         let applied = unsafe {
             SystemParametersInfoW(
                 SPI_SETDESKWALLPAPER,
@@ -9953,6 +9968,12 @@ struct SlideReq {
     queued: Option<Instant>,   // dispatch time, for the pickup probe (debug only)
     gen: u64,                  // SLIDE_GEN of this request (see the overlay state notes)
     ex_style: WINDOW_EX_STYLE, // overlay_ex_style of the configured animation_ms
+    // The incoming workspace's own wallpaper (`wallpaper_slide`), monitor
+    // sized: it slides in with the windows.
+    wall: Option<isize>,
+    monitor: RECT, // whole monitor: where `wall` sits
+    driven: bool,  // follows the fingers (`touchpad_swipe`)
+    new_ws: usize, // workspace `in_bmp` shows: given back if a swipe is cancelled
 }
 static SLIDE_REQ: Mutex<Option<SlideReq>> = Mutex::new(None);
 static SLIDE_CV: Condvar = Condvar::new();
@@ -10578,6 +10599,15 @@ fn wp_publish(monitors: &[Monitor], cfg: &Config, delay: std::time::Duration, re
                 targets.push((m.hmon, glide_box(m.unreserved, m.work_area)));
             }
         }
+    }
+    touchpad::set_enabled(cfg.touchpad_swipe);
+    WALLPAPER_PREPARED.store(cfg.wallpaper_slide, Ordering::Relaxed);
+    if cfg.wallpaper_slide {
+        let sizes: Vec<(i32, i32)> = monitors
+            .iter()
+            .map(|m| (m.full.right - m.full.left, m.full.bottom - m.full.top))
+            .collect();
+        wallslide::prepare(&cfg.workspace_wallpapers, &sizes);
     }
     let was = WP_WANTED.swap(wanted, Ordering::Relaxed);
     {
@@ -12859,6 +12889,9 @@ fn transition_worker() {
     }
 }
 
+/// Longest a swipe's overlay follows resting fingers.
+const SWIPE_CAP_MS: u64 = 8_000;
+
 /// How long the switch overlay holds the outgoing frame on a FIRST visit (no
 /// cached incoming snapshot) before revealing — long enough for the destination's
 /// first paint to land underneath, short enough to read as instant. Without this
@@ -12923,13 +12956,17 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // reveal — killing the "background flashes through the windows" pop a
     // freshly-shown (surface-discarded) window makes before it repaints.
     let have_incoming = in_raw != 0;
+    let wall = req.wall;
+    let driven = req.driven;
+    // Something moves in: windows, their wallpaper, or the fingers ask for it.
+    let moving = have_incoming || wall.is_some() || driven;
     // The still wallpaper backdrop, only when a frame will read it: moving
     // slide frames. A first visit holds frame 0 and fade blends whole
     // captures, so neither touches it. It comes ready-made from the capture
     // thread, never rendered here: this used to be a PrintWindow right here,
     // squarely on the manager's critical path, since the manager waits for our
     // signal before it switches. Stale or missing = the flat filmstrip (wp == 0).
-    let wants_wp = slide_wants_wallpaper(req.mode, have_incoming);
+    let wants_wp = wall.is_none() && slide_wants_wallpaper(req.mode, have_incoming || driven);
     let wp = if wants_wp { wpc.get(req.hmon, full) } else { 0 };
     probe.mark("wallpaper");
     if wants_wp && wp == 0 {
@@ -13034,7 +13071,9 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     if aborted {
         probe.note(format_args!("late=torn-down"));
     } else {
-        let anim_ms = if have_incoming {
+        let anim_ms = if driven {
+            SWIPE_CAP_MS
+        } else if moving {
             req.dur_ms
         } else {
             COVER_HOLD_MS
@@ -13078,7 +13117,38 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // window rects are blitted on top (sliding), so the gaps stay put. Without
     // one (capture failed) it falls back to a flat full-frame filmstrip.
     let compose = |off: i32| {
-        if wp != 0 {
+        if let Some(wall) = wall {
+            // Two pictures side by side: the screen as it was, then the new
+            // wallpaper with the incoming windows on it.
+            let _ = BitBlt(backdc, off, 0, w, h, outdc, 0, 0, SRCCOPY);
+            let at = off + req.dir * w;
+            wallslide::blit(
+                backdc,
+                at,
+                0,
+                w,
+                h,
+                wall,
+                full.left - req.monitor.left,
+                full.top - req.monitor.top,
+            );
+            if have_incoming {
+                for r in &req.in_rects {
+                    let (rw, rh) = (r.right - r.left, r.bottom - r.top);
+                    let _ = BitBlt(
+                        backdc,
+                        r.left + at,
+                        r.top,
+                        rw,
+                        rh,
+                        indc,
+                        r.left,
+                        r.top,
+                        SRCCOPY,
+                    );
+                }
+            }
+        } else if wp != 0 {
             let _ = BitBlt(backdc, 0, 0, w, h, wpdc, 0, 0, SRCCOPY);
             for r in out_rects {
                 let (rw, rh) = (r.right - r.left, r.bottom - r.top);
@@ -13109,8 +13179,20 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
                 );
             }
         } else {
+            if !have_incoming {
+                let _ = windows::Win32::Graphics::Gdi::PatBlt(
+                    backdc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    windows::Win32::Graphics::Gdi::BLACKNESS,
+                );
+            }
             let _ = BitBlt(backdc, off, 0, w, h, outdc, 0, 0, SRCCOPY);
-            let _ = BitBlt(backdc, off + req.dir * w, 0, w, h, indc, 0, 0, SRCCOPY);
+            if have_incoming {
+                let _ = BitBlt(backdc, off + req.dir * w, 0, w, h, indc, 0, 0, SRCCOPY);
+            }
         }
     };
 
@@ -13142,6 +13224,10 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     let mut hold_at = start;
     let mut released_at: Option<Instant> = None;
     let mut holds = 0u32;
+    // A swipe: (when the fingers lifted, where they were, whether it stays).
+    let mut lifted: Option<(Instant, f64, bool)> = None;
+    let mut shown_off = 0i32;
+    let mut stayed = true;
     loop {
         while PeekMessageW(&mut msg, overlay, 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -13186,7 +13272,37 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
                 _ => {}
             }
         } else {
-            let done = if !have_incoming {
+            let done = if driven && !back.is_invalid() {
+                if lifted.is_none() {
+                    lifted = touchpad::released()
+                        .map(|commit| (Instant::now(), f64::from(touchpad::progress()), commit));
+                }
+                let (p, done) = match lifted {
+                    None => (
+                        f64::from(touchpad::progress()),
+                        start.elapsed().as_millis() as u64 >= SWIPE_CAP_MS,
+                    ),
+                    Some((at, from, commit)) => {
+                        let goal = if commit { 1.0 } else { 0.0 };
+                        // The rest of the way takes its share of the slide.
+                        let ms = (dur * f64::abs(goal - from)).max(70.0);
+                        let t = (at.elapsed().as_secs_f64() * 1000.0 / ms).min(1.0);
+                        stayed = commit;
+                        let p = from + (goal - from) * (1.0 - (1.0 - t).powi(3));
+                        let settled =
+                            SWIPE_SETTLED.load(Ordering::SeqCst) || at.elapsed().as_millis() > 500;
+                        (p, t >= 1.0 && settled)
+                    }
+                };
+                let off = (target as f64 * p).round() as i32;
+                if off != shown_off {
+                    shown_off = off;
+                    compose(off);
+                    let _ = BitBlt(odc, 0, 0, w, h, backdc, 0, 0, SRCCOPY);
+                    presented = true;
+                }
+                done
+            } else if !moving {
                 // First visit: hold frame 0 (already on screen) for the cover
                 // window, then the synced reveal. Deliberately NO recompose —
                 // blitting the (window-less) incoming would slide the outgoing
@@ -13275,6 +13391,13 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
             }
         }
     }
+    // The desktop shows the new picture before the overlay leaves: Windows
+    // applies its own late. Not after a hold: that switch has its own.
+    if let Some(wall) = wall {
+        if stayed && holds == 0 && !aborted {
+            wallslide::show_cover(req.monitor, wall);
+        }
+    }
     glass_clear(k); // cap hit or reset: off the glass before the teardown too
     if holds > 0 {
         probe.note(format_args!("holds={holds}"));
@@ -13298,7 +13421,19 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // DwmFlush, `in` freed (it was the destination's snapshot, re-created
     // from the outgoing capture when that workspace is next left).
     drop(home);
-    drop(req.in_bmp);
+    match req.in_bmp {
+        Some(bmp) if !stayed => SNAP_RETURNS.lock().unwrap().push(SnapReturn {
+            key: (req.hmon, req.new_ws),
+            gen: k,
+            snap: Snap {
+                bmp,
+                rects: req.in_rects,
+                w,
+                h,
+            },
+        }),
+        other => drop(other),
+    }
     // Sync the reveal to a DWM composition pass. The real windows were placed
     // (and styled) under the overlay long ago, but tearing the overlay down
     // off-vblank can expose a frame before DWM has recomposited them — the
@@ -13535,6 +13670,78 @@ fn clip_local(r: RECT, origin: RECT, w: i32, h: i32) -> Option<RECT> {
     (local.left < local.right && local.top < local.bottom).then_some(local)
 }
 
+/// How the switch in progress is shown. Manager thread only.
+const SWITCH_NORMAL: u8 = 0;
+const SWITCH_DRIVEN: u8 = 1;
+/// A cancelled swipe going back: instant, under the overlay still up.
+const SWITCH_BACK: u8 = 2;
+static SWITCH_KIND: AtomicU8 = AtomicU8::new(SWITCH_NORMAL);
+/// The swipe in progress: (monitor, direction, switched already).
+static SWIPE: Mutex<Option<(isize, i32, bool)>> = Mutex::new(None);
+/// The manager has finished with a released swipe.
+static SWIPE_SETTLED: AtomicBool = AtomicBool::new(false);
+
+fn workspace_wallpaper(mgr: &Manager, mi: usize, wi: usize) -> &str {
+    let index = if mgr.cfg.per_monitor {
+        wi
+    } else {
+        mgr.ml_to_global(mi, wi)
+    };
+    mgr.cfg
+        .workspace_wallpapers
+        .get(index)
+        .map_or("", |p| p.trim())
+}
+
+fn on_swipe(event: touchpad::Event) {
+    push_cmd(match event {
+        touchpad::Event::Start(dir) => Cmd::Swipe(dir),
+        touchpad::Event::End(commit) => Cmd::SwipeEnd(commit),
+    });
+}
+
+/// Fingers moved: switch underneath an overlay that follows them. Without the
+/// slide style there is nothing to follow, so the switch waits for the lift.
+/// No wrap-around at either end, as Windows desktops.
+unsafe fn swipe_start(mgr: &mut Manager, dir: i32) {
+    *SWIPE.lock().unwrap() = None;
+    SWIPE_SETTLED.store(false, Ordering::SeqCst);
+    let mi = mgr.focused_mon;
+    let Some(m) = mgr.monitors.get(mi) else {
+        return;
+    };
+    let next = m.active as i32 + dir;
+    if !mgr.cfg.touchpad_swipe || next < 0 || next as usize >= m.workspaces.len() {
+        return;
+    }
+    let hmon = m.hmon;
+    let follow = slide_enabled(&mgr.cfg) && WsAnim::from_cfg(&mgr.cfg) == WsAnim::Slide;
+    *SWIPE.lock().unwrap() = Some((hmon, dir, follow));
+    if follow {
+        SWITCH_KIND.store(SWITCH_DRIVEN, Ordering::Relaxed);
+        process(mgr, Cmd::BarCycle(hmon, dir));
+        SWITCH_KIND.store(SWITCH_NORMAL, Ordering::Relaxed);
+    }
+}
+
+unsafe fn swipe_end(mgr: &mut Manager, commit: bool) {
+    let swipe = SWIPE.lock().unwrap().take();
+    if let Some((hmon, dir, switched)) = swipe {
+        if switched && !commit {
+            SWITCH_KIND.store(SWITCH_BACK, Ordering::Relaxed);
+            process(mgr, Cmd::BarCycle(hmon, -dir));
+            SWITCH_KIND.store(SWITCH_NORMAL, Ordering::Relaxed);
+        } else if switched {
+            if let Some(mi) = mgr.mon_by_hmon(hmon) {
+                queue_workspace_wallpaper(mgr, mi, mgr.monitors[mi].active);
+            }
+        } else if commit {
+            process(mgr, Cmd::BarCycle(hmon, dir));
+        }
+    }
+    SWIPE_SETTLED.store(true, Ordering::SeqCst);
+}
+
 /// Switch one monitor to workspace `n`, then focus. Workspaces are never cleared
 /// — only shown/hidden. When the slide compositor is enabled the switch is still
 /// done instantly and correctly here (so window management can never break);
@@ -13557,9 +13764,26 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     bump_follow_settle();
     // Not gated on tiling: the transition is cosmetic and works in float mode too.
     let mode = WsAnim::from_cfg(&mgr.cfg);
-    let mut want_slide = slide_enabled(&mgr.cfg);
+    let kind = SWITCH_KIND.load(Ordering::Relaxed);
+    let driven = kind == SWITCH_DRIVEN;
+    let mut want_slide = slide_enabled(&mgr.cfg) && kind != SWITCH_BACK;
     let dir = if n > old { 1 } else { -1 };
     let hmon = mgr.monitors[mi].hmon;
+    let monitor = mgr.monitors[mi].full;
+    let wall = if want_slide && mgr.cfg.wallpaper_slide && mode == WsAnim::Slide {
+        let next = workspace_wallpaper(mgr, mi, n);
+        (!next.is_empty() && next != workspace_wallpaper(mgr, mi, old))
+            .then(|| {
+                wallslide::bitmap(
+                    next,
+                    monitor.right - monitor.left,
+                    monitor.bottom - monitor.top,
+                )
+            })
+            .flatten()
+    } else {
+        None
+    };
     // Slide region = the tiling work area, NOT the full monitor. This excludes the
     // navbar, so the bar stays pinned above the slide instead of moving with it.
     let maximized = [old, n].iter().any(|&wi| {
@@ -13579,6 +13803,7 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     // pending by a handshake timeout would otherwise play later over this
     // switch.
     if want_slide
+        && wall.is_none()
         && mgr.monitors[mi].workspaces[old].windows.is_empty()
         && mgr.monitors[mi].workspaces[n].windows.is_empty()
     {
@@ -13689,7 +13914,13 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
             mode,
             queued: probe_now(),
             gen: k,
+            // Fingers must reach the pad's listener, not the overlay; a
+            // swipe's overlay is otherwise the same.
             ex_style: overlay_ex_style(mgr.cfg.animation_ms),
+            wall,
+            monitor,
+            driven,
+            new_ws: n,
         });
         probe.mark("dispatch");
         let up = wait_slide_overlay_up(k);
@@ -13706,11 +13937,18 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     // workspace left normally (its focus was in view then); it matters when
     // the focus was set while hidden (an app activating a window there).
     ensure_visible(mgr, mi, n);
+    if kind == SWITCH_BACK {
+        // The worker hands the cancelled swipe's snapshot of `old` back.
+        snap_keep(hmon, old, SLIDE_GEN.load(Ordering::SeqCst));
+    }
     // The real, correct switch — instant placement, on this thread. Cannot fail.
     // Now hidden under the overlay (if sliding).
     switch_plain(mgr, mi, old, n);
     probe.mark("plain");
-    queue_workspace_wallpaper(mgr, mi, n);
+    // A swipe changes the picture once the fingers lift (`swipe_end`).
+    if !driven {
+        queue_workspace_wallpaper(mgr, mi, n);
+    }
     queue_manager_state(mgr);
 
     // A captured switch settled `old`'s snapshot before its dispatch (the
@@ -14925,6 +15163,8 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             set_workspace_layout(mgr, mgr.focused_mon, step);
         }
         Cmd::ToggleScratchpad => toggle_scratchpad(mgr),
+        Cmd::Swipe(dir) => swipe_start(mgr, dir),
+        Cmd::SwipeEnd(commit) => swipe_end(mgr, commit),
         Cmd::BarCycle(hmon, dir) => {
             // Wheel over the bar: previous/next workspace on that monitor (wraps).
             if let Some(mi) = mgr.mon_by_hmon(hmon) {
@@ -28024,6 +28264,13 @@ fn main() {
         // Wallpaper/state/rescue writes can involve disk/shell I/O; keep them off
         // manager/hooks.
         spawn_named("wallpaper", wallpaper_worker);
+        // Screen-sized wallpapers (wallpaper_slide) and the window that shows
+        // one while Windows catches up; the touchpad listener (touchpad_swipe).
+        spawn_named("wallslide-load", || {
+            wallslide::loader_worker(config_path("ASTUR_WALLCACHE", "wallcache"))
+        });
+        spawn_named("wallslide-cover", wallslide::cover_thread);
+        spawn_named("touchpad", || touchpad::run(on_swipe));
         spawn_named("state", state_worker);
         spawn_named("mru", mru_worker);
         spawn_named("rescue", rescue_worker);

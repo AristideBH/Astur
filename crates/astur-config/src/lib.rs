@@ -162,6 +162,10 @@ pub struct Config {
     pub yasb_enabled: bool,
     /// Win+Tab goes to a listening bar instead of Task View.
     pub yasb_win_tab: bool,
+    /// Per-workspace wallpapers slide with the windows.
+    pub wallpaper_slide: bool,
+    /// Four-finger touchpad swipe switches workspace.
+    pub touchpad_swipe: bool,
     pub yasb_port: u16,
     /// `status_bar`; `None` in a file from before 3.0 (see `bar_choice`).
     pub status_bar: Option<StatusBar>,
@@ -1361,6 +1365,8 @@ impl Config {
             yasb_enabled: false,
             yasb_port: 6123,
             yasb_win_tab: false,
+            wallpaper_slide: false,
+            touchpad_swipe: false,
             status_bar: None,
             ipc_allow_launch: false,
             foreground_lock_disable: true,
@@ -2079,6 +2085,11 @@ emoji_prefix = :
 wallpaper_dir =
 # One wallpaper path per workspace, separated by ;;. Empty positions do nothing.
 workspace_wallpapers =
+# With workspace_anim = slide: the new wallpaper slides in with the windows.
+wallpaper_slide = false
+# Swipe four fingers left / right on the touchpad to change workspace. Set the
+# same Windows gesture to Nothing (Settings > Bluetooth & devices > Touchpad).
+touchpad_swipe = false
 media_enabled = false
 persist_state = true
 # Each workspace comes back after a restart with the layout you last switched
@@ -3563,6 +3574,8 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "ipc_enabled" => c.ipc_enabled = parse_bool(v),
             "yasb_enabled" => c.yasb_enabled = parse_bool(v),
             "yasb_win_tab" => c.yasb_win_tab = parse_bool(v),
+            "wallpaper_slide" => c.wallpaper_slide = parse_bool(v),
+            "touchpad_swipe" => c.touchpad_swipe = parse_bool(v),
             "yasb_port" => {
                 if let Ok(port @ 1..=65535) = v.parse::<u16>() {
                     c.yasb_port = port;
@@ -4142,6 +4155,8 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         yasb_enabled,
         yasb_port,
         yasb_win_tab,
+        wallpaper_slide,
+        touchpad_swipe,
         status_bar,
         ipc_allow_launch,
         foreground_lock_disable,
@@ -4329,6 +4344,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: emoji_prefix, wallpaper_dir, workspace_wallpapers, ipc_enabled, ipc_pipe);
     diff!(live: ipc_allow_launch, foreground_lock_disable, async_window_pos);
     diff!(live: slide_under_bar);
+    diff!(live: wallpaper_slide, touchpad_swipe);
     diff!(live: yasb_enabled, yasb_port, yasb_win_tab);
     diff!(live: persist_state, remember_layouts, remember_windows, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
