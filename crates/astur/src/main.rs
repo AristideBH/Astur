@@ -7041,8 +7041,36 @@ fn expand_env(text: &str, var: impl Fn(&str) -> Option<String>) -> String {
     out
 }
 
+/// The picture the desktop shows (or is about to): what a slide leaves behind.
+static WALLPAPER_SHOWN: Mutex<String> = Mutex::new(String::new());
+
+fn shown_wallpaper() -> String {
+    let mut shown = WALLPAPER_SHOWN.lock().unwrap();
+    if shown.is_empty() {
+        let mut buf = [0u16; 1024];
+        // SAFETY: the buffer's length is passed along with it.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                windows::Win32::UI::WindowsAndMessaging::SPI_GETDESKWALLPAPER,
+                buf.len() as u32,
+                Some(buf.as_mut_ptr().cast()),
+                Default::default(),
+            )
+        }
+        .is_ok();
+        if ok {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            *shown = String::from_utf16_lossy(&buf[..len]);
+        }
+    }
+    shown.clone()
+}
+
 fn queue_wallpaper(path: &str) {
     let path = path.trim();
+    if !path.is_empty() {
+        *WALLPAPER_SHOWN.lock().unwrap() = path.to_string();
+    }
     if path.is_empty() || *WALLPAPER_LAST.lock().unwrap() == path {
         return;
     }
@@ -9968,10 +9996,12 @@ struct SlideReq {
     queued: Option<Instant>,   // dispatch time, for the pickup probe (debug only)
     gen: u64,                  // SLIDE_GEN of this request (see the overlay state notes)
     ex_style: WINDOW_EX_STYLE, // overlay_ex_style of the configured animation_ms
-    // The incoming workspace's own wallpaper (`wallpaper_slide`), monitor
-    // sized: it slides in with the windows.
-    wall: Option<isize>,
-    monitor: RECT, // whole monitor: where `wall` sits
+    // `wallpaper_slide`: the (leaving, arriving) pictures, monitor sized. The
+    // same one twice stays still.
+    walls: Option<(isize, isize)>,
+    monitor: RECT, // whole monitor: where the pictures sit
+    // No snapshot of the arriving workspace: its windows, shown live by DWM.
+    in_hwnds: Vec<isize>,
     driven: bool,  // follows the fingers (`touchpad_swipe`)
     new_ws: usize, // workspace `in_bmp` shows: given back if a swipe is cancelled
 }
@@ -10607,7 +10637,9 @@ fn wp_publish(monitors: &[Monitor], cfg: &Config, delay: std::time::Duration, re
             .iter()
             .map(|m| (m.full.right - m.full.left, m.full.bottom - m.full.top))
             .collect();
-        wallslide::prepare(&cfg.workspace_wallpapers, &sizes);
+        let mut pictures = cfg.workspace_wallpapers.clone();
+        pictures.push(shown_wallpaper());
+        wallslide::prepare(&pictures, &sizes);
     }
     let was = WP_WANTED.swap(wanted, Ordering::Relaxed);
     {
@@ -12892,6 +12924,68 @@ fn transition_worker() {
 /// Longest a swipe's overlay follows resting fingers.
 const SWIPE_CAP_MS: u64 = 8_000;
 
+/// How much farther than their wallpaper the windows travel (parallax).
+const PARALLAX: f64 = 0.15;
+
+/// How far the windows are when their wallpaper is at `off`.
+fn parallax(off: i32) -> i32 {
+    (f64::from(off) * (1.0 + PARALLAX)).round() as i32
+}
+
+/// The SLIDE_GEN whose switch the manager has carried out under its overlay.
+static SLIDE_PLACED: AtomicU64 = AtomicU64::new(0);
+/// The swipe in progress shows live windows: a cancel lets them leave first.
+static SWIPE_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// DWM thumbnails of the arriving windows, `at` px off their places.
+/// Unregistered on drop.
+struct Arriving(Vec<(isize, HWND)>);
+
+impl Arriving {
+    unsafe fn register(overlay: HWND, hwnds: &[isize]) -> Arriving {
+        Arriving(
+            hwnds
+                .iter()
+                .filter_map(|&h| {
+                    let hwnd = hwnd_from(h);
+                    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                        return None;
+                    }
+                    Some((DwmRegisterThumbnail(overlay, hwnd).ok()?, hwnd))
+                })
+                .collect(),
+        )
+    }
+
+    unsafe fn place(&self, origin: RECT, at: i32) {
+        for &(thumb, hwnd) in &self.0 {
+            let Some(r) = frame_bounds(hwnd) else {
+                continue;
+            };
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE,
+                rcDestination: rect_offset(r, at - origin.left, -origin.top),
+                rcSource: RECT::default(),
+                opacity: 255,
+                fVisible: BOOL(1),
+                fSourceClientAreaOnly: BOOL(0),
+            };
+            let _ = DwmUpdateThumbnailProperties(thumb, &props);
+        }
+    }
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        for &(thumb, _) in &self.0 {
+            // SAFETY: each id came from DwmRegisterThumbnail, dropped once.
+            unsafe {
+                let _ = DwmUnregisterThumbnail(thumb);
+            }
+        }
+    }
+}
+
 /// How long the switch overlay holds the outgoing frame on a FIRST visit (no
 /// cached incoming snapshot) before revealing — long enough for the destination's
 /// first paint to land underneath, short enough to read as instant. Without this
@@ -12956,17 +13050,19 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // reveal — killing the "background flashes through the windows" pop a
     // freshly-shown (surface-discarded) window makes before it repaints.
     let have_incoming = in_raw != 0;
-    let wall = req.wall;
+    let walls = req.walls;
     let driven = req.driven;
+    let live = !have_incoming && !req.in_hwnds.is_empty();
     // Something moves in: windows, their wallpaper, or the fingers ask for it.
-    let moving = have_incoming || wall.is_some() || driven;
+    let moving = have_incoming || live || walls.is_some() || driven;
     // The still wallpaper backdrop, only when a frame will read it: moving
     // slide frames. A first visit holds frame 0 and fade blends whole
     // captures, so neither touches it. It comes ready-made from the capture
     // thread, never rendered here: this used to be a PrintWindow right here,
     // squarely on the manager's critical path, since the manager waits for our
     // signal before it switches. Stale or missing = the flat filmstrip (wp == 0).
-    let wants_wp = wall.is_none() && slide_wants_wallpaper(req.mode, have_incoming || driven);
+    let wants_wp =
+        walls.is_none() && slide_wants_wallpaper(req.mode, have_incoming || live || driven);
     let wp = if wants_wp { wpc.get(req.hmon, full) } else { 0 };
     probe.mark("wallpaper");
     if wants_wp && wp == 0 {
@@ -13078,8 +13174,26 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
         } else {
             COVER_HOLD_MS
         };
-        glass_on(k, req.hmon, now_ms() + anim_ms);
+        glass_on(
+            k,
+            req.hmon,
+            now_ms() + anim_ms + if live { PLACED_WAIT_MS } else { 0 },
+        );
     }
+    // Live windows exist only once the switch under us has shown them.
+    let arriving = if live && !aborted {
+        let t = Instant::now();
+        while SLIDE_PLACED.load(Ordering::SeqCst) < k
+            && (t.elapsed().as_millis() as u64) < PLACED_WAIT_MS
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Arriving::register(overlay, &req.in_hwnds)
+    } else {
+        Arriving(Vec::new())
+    };
+    // Off screen until the first moving frame.
+    arriving.place(full, 2 * w);
     // The animation clock starts at the signal, before the fade's top overlay
     // is set up: that setup ends in a DwmFlush (~1 frame, measured 17 ms on
     // the bench desktop) and would otherwise be added to every fade's end.
@@ -13117,23 +13231,18 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // window rects are blitted on top (sliding), so the gaps stay put. Without
     // one (capture failed) it falls back to a flat full-frame filmstrip.
     let compose = |off: i32| {
-        if let Some(wall) = wall {
-            // Two pictures side by side: the screen as it was, then the new
-            // wallpaper with the incoming windows on it.
-            let _ = BitBlt(backdc, off, 0, w, h, outdc, 0, 0, SRCCOPY);
-            let at = off + req.dir * w;
-            wallslide::blit(
-                backdc,
-                at,
-                0,
-                w,
-                h,
-                wall,
-                full.left - req.monitor.left,
-                full.top - req.monitor.top,
-            );
-            if have_incoming {
-                for r in &req.in_rects {
+        if let Some((from, to)) = walls {
+            // Wallpapers side by side, the windows of each moving a bit
+            // farther over them.
+            let still = from == to;
+            let bg = if still { 0 } else { off };
+            let (sx, sy) = (full.left - req.monitor.left, full.top - req.monitor.top);
+            wallslide::blit(backdc, bg, 0, w, h, from, sx, sy);
+            if !still {
+                wallslide::blit(backdc, bg + req.dir * w, 0, w, h, to, sx, sy);
+            }
+            let windows = |rects: &[RECT], dc: HDC, at: i32| {
+                for r in rects {
                     let (rw, rh) = (r.right - r.left, r.bottom - r.top);
                     let _ = BitBlt(
                         backdc,
@@ -13141,12 +13250,16 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
                         r.top,
                         rw,
                         rh,
-                        indc,
+                        dc,
                         r.left,
                         r.top,
                         SRCCOPY,
                     );
                 }
+            };
+            windows(out_rects, outdc, parallax(off));
+            if have_incoming {
+                windows(&req.in_rects, indc, parallax(off) + parallax(req.dir * w));
             }
         } else if wp != 0 {
             let _ = BitBlt(backdc, 0, 0, w, h, wpdc, 0, 0, SRCCOPY);
@@ -13299,6 +13412,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
                     shown_off = off;
                     compose(off);
                     let _ = BitBlt(odc, 0, 0, w, h, backdc, 0, 0, SRCCOPY);
+                    arriving.place(full, arriving_at(walls, off, req.dir * w));
                     presented = true;
                 }
                 done
@@ -13350,6 +13464,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
                     _ => {
                         let off = (target as f64 * ease_in_out_cubic(t)).round() as i32;
                         compose(off);
+                        arriving.place(full, arriving_at(walls, off, req.dir * w));
                     }
                 }
                 let _ = BitBlt(odc, 0, 0, w, h, backdc, 0, 0, SRCCOPY);
@@ -13393,9 +13508,9 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     }
     // The desktop shows the new picture before the overlay leaves: Windows
     // applies its own late. Not after a hold: that switch has its own.
-    if let Some(wall) = wall {
-        if stayed && holds == 0 && !aborted {
-            wallslide::show_cover(req.monitor, wall);
+    if let Some((from, to)) = walls {
+        if from != to && stayed && holds == 0 && !aborted {
+            wallslide::show_cover(req.monitor, to);
         }
     }
     glass_clear(k); // cap hit or reset: off the glass before the teardown too
@@ -13465,6 +13580,18 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
         frame_us.len()
     ));
 }
+
+/// Where the arriving windows are, `screen` being one screen toward them.
+fn arriving_at(walls: Option<(isize, isize)>, off: i32, screen: i32) -> i32 {
+    if walls.is_some() {
+        parallax(off) + parallax(screen)
+    } else {
+        off + screen
+    }
+}
+
+/// Longest the overlay waits for the switch under it before showing live windows.
+const PLACED_WAIT_MS: u64 = 250;
 
 /// Fade's top overlay (ANIM-9): the incoming snapshot on a second, layered
 /// popup at `full`, above the outgoing overlay, shown at alpha 0 (so the screen
@@ -13651,8 +13778,10 @@ unsafe fn ws_window_rects(mgr: &Manager, mi: usize, wsi: usize, origin: RECT) ->
         .iter()
         .filter(|&&hwin| !scratch_hidden(hwin))
         .filter_map(|&hwin| {
-            let mut r = RECT::default();
-            GetWindowRect(hwnd_from(hwin), &mut r).ok()?;
+            let r = frame_bounds(hwnd_from(hwin)).or_else(|| {
+                let mut r = RECT::default();
+                GetWindowRect(hwnd_from(hwin), &mut r).ok().map(|()| r)
+            })?;
             clip_local(r, origin, w, h)
         })
         .collect()
@@ -13728,6 +13857,10 @@ unsafe fn swipe_end(mgr: &mut Manager, commit: bool) {
     let swipe = SWIPE.lock().unwrap().take();
     if let Some((hmon, dir, switched)) = swipe {
         if switched && !commit {
+            // Hiding live windows now would blank them mid-way back.
+            if SWIPE_LIVE.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
             SWITCH_KIND.store(SWITCH_BACK, Ordering::Relaxed);
             process(mgr, Cmd::BarCycle(hmon, -dir));
             SWITCH_KIND.store(SWITCH_NORMAL, Ordering::Relaxed);
@@ -13770,17 +13903,14 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     let dir = if n > old { 1 } else { -1 };
     let hmon = mgr.monitors[mi].hmon;
     let monitor = mgr.monitors[mi].full;
-    let wall = if want_slide && mgr.cfg.wallpaper_slide && mode == WsAnim::Slide {
-        let next = workspace_wallpaper(mgr, mi, n);
-        (!next.is_empty() && next != workspace_wallpaper(mgr, mi, old))
-            .then(|| {
-                wallslide::bitmap(
-                    next,
-                    monitor.right - monitor.left,
-                    monitor.bottom - monitor.top,
-                )
-            })
-            .flatten()
+    let walls = if want_slide && mgr.cfg.wallpaper_slide && mode == WsAnim::Slide {
+        let shown = shown_wallpaper();
+        let next = match workspace_wallpaper(mgr, mi, n) {
+            "" => shown.as_str(),
+            own => own,
+        };
+        let size = (monitor.right - monitor.left, monitor.bottom - monitor.top);
+        wallslide::bitmap(&shown, size.0, size.1).zip(wallslide::bitmap(next, size.0, size.1))
     } else {
         None
     };
@@ -13803,7 +13933,7 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     // pending by a handshake timeout would otherwise play later over this
     // switch.
     if want_slide
-        && wall.is_none()
+        && walls.is_none_or(|(from, to)| from == to)
         && mgr.monitors[mi].workspaces[old].windows.is_empty()
         && mgr.monitors[mi].workspaces[n].windows.is_empty()
     {
@@ -13854,6 +13984,7 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     };
     probe.mark("capture");
 
+    let mut dispatched = 0;
     // Push: the worker raises an overlay showing the outgoing image (frame 0 ==
     // current screen, so no visible change) and signals back once it covers the
     // monitor. We then do the real switch UNDERNEATH it — that's what stops the
@@ -13885,6 +14016,20 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
         // The worker takes its still wallpaper backdrop from the capture
         // thread's cache (flat filmstrip when none is current).
         let k = SLIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        dispatched = k;
+        let in_hwnds: Vec<isize> = if in_bmp.is_none() && mode == WsAnim::Slide {
+            mgr.monitors[mi].workspaces[n]
+                .windows
+                .iter()
+                .copied()
+                .filter(|&h| !scratch_hidden(h))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if driven {
+            SWIPE_LIVE.store(!in_hwnds.is_empty(), Ordering::SeqCst);
+        }
         // Decide `old`'s snapshot before the capture can come back. Never an
         // image that may hold one of our overlays (a mid-slide or mid-glide
         // frame): it would slide in as `old` next time, so that drops the
@@ -13917,8 +14062,9 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
             // Fingers must reach the pad's listener, not the overlay; a
             // swipe's overlay is otherwise the same.
             ex_style: overlay_ex_style(mgr.cfg.animation_ms),
-            wall,
+            walls,
             monitor,
+            in_hwnds,
             driven,
             new_ws: n,
         });
@@ -13985,6 +14131,9 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
         style_window(hwnd_from(prev), false, &mgr.cfg);
     }
     probe.mark("style");
+    if dispatched != 0 {
+        SLIDE_PLACED.store(dispatched, Ordering::SeqCst);
+    }
     // Only now, with the switch done and styled underneath: the worker then
     // holds COVER_HOLD_MS more for the first paint and reveals.
     if let Some(v) = held {
