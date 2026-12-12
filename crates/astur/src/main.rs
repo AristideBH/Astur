@@ -6373,6 +6373,27 @@ fn load_launcher_mru() {
     *LAUNCHER_MRU.lock().unwrap() = Some(map);
 }
 
+/// Windows by last focus, latest first (for the workspace server).
+fn recent_windows() -> Vec<isize> {
+    WINDOW_MRU.lock().unwrap().iter().copied().collect()
+}
+
+/// (title, class, process name without `.exe`) of a window, for the workspace
+/// server. GetWindowTextW reads another process's caption without asking it,
+/// so a hung app cannot stall the caller.
+fn window_labels(h: isize) -> (String, String, String) {
+    let hwnd = hwnd_from(h);
+    unsafe {
+        let process = window_exe(hwnd)
+            .and_then(|exe| {
+                let stem = std::path::Path::new(&exe).file_stem()?;
+                Some(stem.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        (window_title(hwnd), window_class(hwnd), process)
+    }
+}
+
 fn touch_window_mru(hwnd: isize) {
     let mut order = WINDOW_MRU.lock().unwrap();
     order.retain(|item| *item != hwnd);
