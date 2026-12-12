@@ -198,6 +198,12 @@ if minimised and focuses it. Send it only when `query monitors` has
 when the switcher opens. Windows of hidden workspaces are hidden, so a live
 DWM thumbnail of them stays blank.
 
+`command move --container-id <id> --workspace <name>` sends a window to the
+workspace of that `name` (from `query monitors`) without going there: no switch,
+no pointer move. Send it only when `query monitors` has `window_move: true`.
+`success` means queued; errors are `unknown window`, `unknown workspace` and
+`tiling is off`. `workspace_updated` follows.
+
 ## Win+Tab for the bar's own switcher
 
 Turn on **Win+Tab for the bar** (`yasb_win_tab = true`). A client sends

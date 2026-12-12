@@ -15895,6 +15895,96 @@ unsafe fn focus_adjacent_monitor(mgr: &mut Manager, mi: usize, dir: Dir) {
 
 /// Alt+Shift+Left/Right with no neighbour that way: move `h` to the adjacent
 /// monitor's active workspace (a new column there on scrolling).
+/// The server's `command move`: send `h` to another workspace and stay put.
+/// No workspace switch, no focused-monitor change, no pointer move. Nothing
+/// happens with tiling off, as for the Move hotkeys.
+unsafe fn send_window(mgr: &mut Manager, h: isize, to_mi: usize, to_wi: usize) {
+    if !mgr.tiling || scratch_hidden(h) {
+        return;
+    }
+    let Some((from_mi, from_wi)) = mgr.locate(h) else {
+        return;
+    };
+    if (from_mi, from_wi) == (to_mi, to_wi) {
+        return;
+    }
+    let Some(kept) = mgr
+        .monitors
+        .get(to_mi)
+        .and_then(|m| m.workspaces.get(to_wi))
+        .map(|ws| ws.focused)
+    else {
+        return;
+    };
+    let from_shown = mgr.monitors[from_mi].active == from_wi;
+    let to_shown = mgr.monitors[to_mi].active == to_wi;
+    let floating = mgr.monitors[from_mi].workspaces[from_wi]
+        .floating
+        .contains(&h);
+    let held = GetForegroundWindow().0 as isize == h;
+    if !mgr.move_window(h, to_mi, to_wi, None) {
+        return;
+    }
+    // A shown destination keeps its focused window: the newcomer only arrives.
+    if to_shown && kept != 0 {
+        mgr.monitors[to_mi].workspaces[to_wi].focused = kept;
+    }
+    let hwnd = hwnd_from(h);
+    // Nothing places a floating window: carry it to the new screen by hand, at
+    // the same offset from the work area's corner.
+    if floating && from_mi != to_mi {
+        let (from, to) = (
+            mgr.monitors[from_mi].work_area,
+            mgr.monitors[to_mi].work_area,
+        );
+        let mut r = RECT::default();
+        if !IsIconic(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok() {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left - from.left + to.left,
+                r.top - from.top + to.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+    if from_shown && !to_shown {
+        mark_hidden_by_us(h);
+        SUPPRESS.store(true, Ordering::Relaxed);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        SUPPRESS.store(false, Ordering::Relaxed);
+    } else if to_shown && !from_shown {
+        unmark_hidden_by_us(h);
+        SUPPRESS.store(true, Ordering::Relaxed);
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        SUPPRESS.store(false, Ordering::Relaxed);
+    }
+    // Both workspaces' cached pictures show the old arrangement.
+    snap_remove(mgr.monitors[from_mi].hmon, from_wi);
+    snap_remove(mgr.monitors[to_mi].hmon, to_wi);
+    ensure_visible(mgr, to_mi, to_wi);
+    if from_shown && !(to_shown && from_mi == to_mi) {
+        retile_monitor_opts(mgr, from_mi, to_shown);
+    } else if !from_shown {
+        place_hidden_workspace(mgr, from_mi, from_wi);
+    }
+    if to_shown {
+        retile_monitor(mgr, to_mi);
+    } else {
+        place_hidden_workspace(mgr, to_mi, to_wi);
+    }
+    // The window that had the keyboard left the screen: its neighbour takes it.
+    if held && !to_shown {
+        let next = mgr.monitors[from_mi].workspaces[from_wi].focused;
+        if next != 0 {
+            focus_window(next);
+        }
+    }
+    bump_follow_settle();
+}
+
 unsafe fn move_to_adjacent_monitor(mgr: &mut Manager, mi: usize, h: isize, dir: Dir) {
     let Some(to_mi) = adjacent_monitor(mgr, mi, dir) else {
         return;
@@ -29987,6 +30077,29 @@ mod tests {
         assert!(mgr.monitors[0].workspaces[2].floating.contains(&0xA));
         assert!(mgr.monitors[0].workspaces[0].floating.is_empty());
         assert_model_sound(&mgr, &[0xA]);
+    }
+
+    #[test]
+    fn send_window_moves_without_leaving() {
+        let mut mgr = test_manager(1, 3);
+        add(&mut mgr, 0, 0, 0xA1, false);
+        add(&mut mgr, 0, 0, 0xA2, true);
+        add(&mut mgr, 0, 1, 0xB1, false);
+        mgr.monitors[0].workspaces[0].focused = 0xA1;
+        unsafe { send_window(&mut mgr, 0xA2, 0, 2) };
+        assert!(mgr.monitors[0].workspaces[2].floating.contains(&0xA2));
+        assert_eq!((mgr.focused_mon, mgr.monitors[0].active), (0, 0));
+        // Onto the shown workspace: its focused window stays focused.
+        unsafe { send_window(&mut mgr, 0xB1, 0, 0) };
+        assert_eq!(mgr.monitors[0].workspaces[0].focused, 0xA1);
+        assert_eq!(mgr.monitors[0].workspaces[0].windows, [0xA1, 0xB1]);
+        // Nowhere, unknown, or tiling off: nothing changes.
+        unsafe { send_window(&mut mgr, 0xA1, 0, 9) };
+        unsafe { send_window(&mut mgr, 0xEE, 0, 1) };
+        mgr.tiling = false;
+        unsafe { send_window(&mut mgr, 0xA1, 0, 1) };
+        assert_eq!(mgr.monitors[0].workspaces[0].windows, [0xA1, 0xB1]);
+        assert_model_sound(&mgr, &[0xA1, 0xA2, 0xB1]);
     }
 
     #[test]

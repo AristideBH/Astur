@@ -121,6 +121,13 @@ pub(super) enum Focus {
     Reserve(Reservation),
     /// Everything the clients hold now.
     Reserved(Vec<Reservation>),
+    /// Send one tracked window to a workspace (monitor handle, index) without
+    /// going there.
+    Move {
+        window: isize,
+        monitor: isize,
+        index: usize,
+    },
     /// Focus one tracked window, showing its workspace first.
     Window(isize),
 }
@@ -382,7 +389,7 @@ impl Snapshot {
         // `focus_flags` and `reserve_edges`: what this build takes, so that a
         // widget sends neither to GlazeWM or to an older Astur, which refuse.
         json!({"monitors": monitors, "layout_cycle": self.cycle(),
-            "focus_flags": [KEEP_CURSOR], "reserve_edges": EDGES, "reserve_maximized": true, "maximized_events": true, "window_focus": true})
+            "focus_flags": [KEEP_CURSOR], "reserve_edges": EDGES, "reserve_maximized": true, "maximized_events": true, "window_focus": true, "window_move": true})
     }
 }
 
@@ -533,6 +540,16 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
         Focus::KeepCursor(inner) => return keeping_cursor(mgr, |mgr| focus_workspace(mgr, *inner)),
         Focus::Reserve(_) | Focus::Reserved(_) => None,
         Focus::Layout { target, layout } => return change_layout(mgr, target, &layout),
+        Focus::Move {
+            window,
+            monitor,
+            index,
+        } => {
+            if let Some(mi) = mgr.mon_by_hmon(monitor) {
+                super::send_window(mgr, window, mi, index);
+            }
+            return;
+        }
         // Switches to its workspace, restores it if minimised, focuses it.
         Focus::Window(h) => return super::process(mgr, Cmd::ActivateWindow(h)),
         Focus::Workspace { monitor, index } => mgr
@@ -664,6 +681,24 @@ fn dispatch(
             }
             None => Err("unknown workspace"),
         },
+        ["command", "move", "--container-id", id, "--workspace", name] => {
+            match (snapshot.window(id), snapshot.workspace(name)) {
+                (None, _) => Err("unknown window"),
+                (Some(window), Some(Focus::Workspace { monitor, index })) => {
+                    if snapshot.tiling {
+                        enqueue(Focus::Move {
+                            window,
+                            monitor,
+                            index,
+                        });
+                        Ok(json!({}))
+                    } else {
+                        Err("tiling is off")
+                    }
+                }
+                _ => Err("unknown workspace"),
+            }
+        }
         // GlazeWM's form, with the window `id` from `query monitors`.
         ["command", "focus", "--container-id", id] => match snapshot.window(id) {
             Some(h) => {
@@ -1307,6 +1342,48 @@ mod tests {
         assert_eq!(events[0]["first"], true);
         assert_eq!(events[1]["action"], "release");
         assert_eq!(events[2]["action"], "cancel");
+    }
+
+    #[test]
+    fn a_move_command_names_a_window_and_a_workspace() {
+        let mut mgr = manager(false);
+        let send = |mgr: &Manager, command: &str| {
+            let state = Snapshot::from_manager(mgr);
+            let monitors = state.monitors_json();
+            assert_eq!(monitors["window_move"], true);
+            let mut commands = Vec::new();
+            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+                commands.push(f)
+            });
+            let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            (reply["error"].as_str().map(str::to_string), commands)
+        };
+        let ok = "command move --container-id window-123 --workspace 1";
+        assert_eq!(
+            send(&mgr, ok),
+            (
+                None,
+                vec![Focus::Move {
+                    window: 123,
+                    monitor: 0x1001,
+                    index: 0
+                }]
+            )
+        );
+        for (command, error) in [
+            (
+                "command move --container-id window-9 --workspace 1",
+                "unknown window",
+            ),
+            (
+                "command move --container-id window-123 --workspace 99",
+                "unknown workspace",
+            ),
+        ] {
+            assert_eq!(send(&mgr, command), (Some(error.into()), vec![]));
+        }
+        mgr.tiling = false;
+        assert_eq!(send(&mgr, ok), (Some("tiling is off".into()), vec![]));
     }
 
     #[test]
