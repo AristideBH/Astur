@@ -3022,6 +3022,13 @@ impl App {
             &mut c.persist_state,
             d.persist_state,
         );
+        toggle(
+            ui,
+            f,
+            ("Remember layout per workspace", "After a restart, each workspace comes back with the layout you last switched it to, not the configured one.", "remember_layouts"),
+            &mut c.remember_layouts,
+            d.remember_layouts,
+        );
         more(ui, f, "extras", |ui, f| {
             text(
                 ui,
@@ -6927,6 +6934,7 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("foreground_lock_disable", b(c.foreground_lock_disable)),
         ("async_window_pos", b(c.async_window_pos)),
         ("persist_state", b(c.persist_state)),
+        ("remember_layouts", b(c.remember_layouts)),
         ("config_folder", c.config_folder.clone()),
         ("log_level", c.log_level.clone()),
         ("main_key", c.main_key.name().to_string()),
