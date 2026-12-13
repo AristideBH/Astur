@@ -55,8 +55,8 @@ use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, EnumDisplayMonitors,
     ExtCreatePen, FillRect, GdiFlush, GetDC, GetMonitorInfoW, GetStockObject, InvalidateRect,
     LineTo, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, MoveToEx, PolyBezier, ReleaseDC,
-    RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, UpdateWindow, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, BS_SOLID, CAPTUREBLT, CLEARTYPE_QUALITY,
+    RoundRect, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, UpdateWindow,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, BS_SOLID, CAPTUREBLT, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
     DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
     HBITMAP, HDC, HGDIOBJ, HMONITOR, LOGBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -6641,6 +6641,34 @@ fn slide_area(m: &Monitor, maximized: bool, under_bar: bool) -> RECT {
     }
 }
 
+/// A slide's rect and the window its overlay goes just under. `wanted` is
+/// slide_area's; `bars` what glide_area's bar search gave, when a client bar
+/// holds a strip: the box and the bar's lowest window (0: not found or not on
+/// top). An overlay reaching a strip goes under the bar, which stays live;
+/// without a bar to go under it stops at the tiling area.
+fn slide_under(
+    wanted: RECT,
+    work: RECT,
+    bars: Option<(RECT, isize)>,
+    maximized: bool,
+) -> (RECT, isize) {
+    match bars {
+        None => (wanted, 0),
+        _ if wanted == work => (wanted, 0),
+        Some((_, 0)) if maximized => (wanted, 0),
+        Some((_, 0)) => (work, 0),
+        Some((boxed, below)) => (
+            RECT {
+                left: wanted.left.max(boxed.left),
+                top: wanted.top.max(boxed.top),
+                right: wanted.right.min(boxed.right),
+                bottom: wanted.bottom.min(boxed.bottom),
+            },
+            below,
+        ),
+    }
+}
+
 /// A maximized window's rect that puts its visible frame on `area`: its
 /// current `rect` moved by the difference between `area` and its `frame`
 /// (the invisible resize borders stay outside it). None when it is there.
@@ -10004,6 +10032,7 @@ struct SlideReq {
     in_hwnds: Vec<isize>,
     driven: bool,  // follows the fingers (`touchpad_swipe`)
     new_ws: usize, // workspace `in_bmp` shows: given back if a swipe is cancelled
+    below: isize,  // window the overlay sits just under (a bar), 0 for none
 }
 static SLIDE_REQ: Mutex<Option<SlideReq>> = Mutex::new(None);
 static SLIDE_CV: Condvar = Condvar::new();
@@ -10622,7 +10651,7 @@ fn wp_publish(monitors: &[Monitor], cfg: &Config, delay: std::time::Duration, re
         &cfg.window_anim,
     );
     let mut targets: Vec<(isize, RECT)> = monitors.iter().map(|m| (m.hmon, m.work_area)).collect();
-    if cfg.glide_under_bar {
+    if cfg.glide_under_bar || cfg.slide_under_bar {
         // A scrolling glide drawn under a bar needs the wider crop too.
         for m in monitors {
             if m.unreserved != m.work_area {
@@ -11697,6 +11726,12 @@ unsafe fn glide_area(mgr: &Manager, m: &Monitor) -> (RECT, isize) {
     if !mgr.cfg.glide_under_bar {
         return (m.work_area, 0);
     }
+    bar_box(mgr, m)
+}
+
+/// glide_area's search, whatever the glide option: the box over the strips and
+/// the bar's lowest window, or the tiling area and 0.
+unsafe fn bar_box(mgr: &Manager, m: &Monitor) -> (RECT, isize) {
     let strips: Vec<RECT> = mgr
         .reserved
         .iter()
@@ -13041,6 +13076,9 @@ impl Drop for Arriving {
     }
 }
 
+/// Corner radius of a Windows 11 window, logical px.
+const WINDOW_RADIUS_PX: i32 = 8;
+
 /// How long the switch overlay holds the outgoing frame on a FIRST visit (no
 /// cached incoming snapshot) before revealing — long enough for the destination's
 /// first paint to land underneath, short enough to read as instant. Without this
@@ -13208,7 +13246,20 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
         probe.note(format_args!("stale=never-shown"));
         return;
     }
-    let _ = ShowWindow(overlay, SW_SHOWNA);
+    if req.below != 0 {
+        // Shown and put under the bar in one call, as the glide's overlay.
+        let _ = SetWindowPos(
+            overlay,
+            hwnd_from(req.below),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    } else {
+        let _ = ShowWindow(overlay, SW_SHOWNA);
+    }
     let _ = BitBlt(odc, 0, 0, w, h, outdc, 0, 0, SRCCOPY);
     let _ = UpdateWindow(overlay);
     let _ = DwmFlush();
@@ -13256,7 +13307,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // Fade: the incoming image on a second, layered overlay above this one,
     // and DWM does the blend (ANIM-9). None = the GDI AlphaBlend loop below.
     let fade_top = if req.mode == WsAnim::Fade && have_incoming && !aborted {
-        fade_overlay_up(full, req.ex_style, hinst, indc)
+        fade_overlay_up(full, req.ex_style, hinst, indc, req.below)
     } else {
         None
     };
@@ -13281,6 +13332,61 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
         None
     };
 
+    // Windows moving over a wallpaper keep their shadow and round corners.
+    let dpi = GetDpiForWindow(overlay).max(96);
+    let shadow = if walls.is_some() || wp != 0 {
+        Shadow::new(odc, dpi_px(GLIDE_SHADOW_PX, dpi))
+    } else {
+        None
+    };
+    let radius = dpi_px(WINDOW_RADIUS_PX, dpi);
+    // Where the live arriving windows belong: DWM draws them without a shadow.
+    let live_rects: Vec<RECT> = arriving
+        .0
+        .iter()
+        .filter_map(|&(_, h)| frame_bounds(h))
+        .map(|r| rect_offset(r, -full.left, -full.top))
+        .collect();
+    let shade = |r: RECT| {
+        if let Some(s) = shadow.as_ref().filter(|_| r.right - r.left < w) {
+            s.draw(backdc, r, 255, w, h);
+        }
+    };
+    let windows = |rects: &[RECT], dc: HDC, at: i32| {
+        for r in rects {
+            let to = rect_offset(*r, at, 0);
+            shade(to);
+            // As wide as the slide: maximized, square corners.
+            let round = (to.right - to.left < w).then(|| {
+                let rgn = CreateRoundRectRgn(
+                    to.left,
+                    to.top,
+                    to.right + 1,
+                    to.bottom + 1,
+                    radius * 2,
+                    radius * 2,
+                );
+                SelectClipRgn(backdc, rgn);
+                rgn
+            });
+            let _ = BitBlt(
+                backdc,
+                to.left,
+                to.top,
+                to.right - to.left,
+                to.bottom - to.top,
+                dc,
+                r.left,
+                r.top,
+                SRCCOPY,
+            );
+            if let Some(rgn) = round {
+                SelectClipRgn(backdc, None);
+                let _ = DeleteObject(HGDIOBJ(rgn.0));
+            }
+        }
+    };
+
     // Compose one frame into the back buffer at horizontal offset `off`. With a
     // wallpaper backdrop, the still wallpaper is laid down first and only the
     // window rects are blitted on top (sliding), so the gaps stay put. Without
@@ -13300,55 +13406,19 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
             if !still {
                 wallslide::blit(backdc, bg + req.dir * w, 0, w, h, to, sx, sy);
             }
-            let windows = |rects: &[RECT], dc: HDC, at: i32| {
-                for r in rects {
-                    let (rw, rh) = (r.right - r.left, r.bottom - r.top);
-                    let _ = BitBlt(
-                        backdc,
-                        r.left + at,
-                        r.top,
-                        rw,
-                        rh,
-                        dc,
-                        r.left,
-                        r.top,
-                        SRCCOPY,
-                    );
-                }
-            };
             windows(out_rects, outdc, parallax(off));
             if have_incoming {
                 windows(&req.in_rects, indc, parallax(off) + parallax(req.dir * w));
             }
+            for r in &live_rects {
+                shade(rect_offset(*r, arriving_at(walls, off, req.dir * w), 0));
+            }
         } else if wp != 0 {
             let _ = BitBlt(backdc, 0, 0, w, h, wpdc, 0, 0, SRCCOPY);
-            for r in out_rects {
-                let (rw, rh) = (r.right - r.left, r.bottom - r.top);
-                let _ = BitBlt(
-                    backdc,
-                    r.left + off,
-                    r.top,
-                    rw,
-                    rh,
-                    outdc,
-                    r.left,
-                    r.top,
-                    SRCCOPY,
-                );
-            }
-            for r in &req.in_rects {
-                let (rw, rh) = (r.right - r.left, r.bottom - r.top);
-                let _ = BitBlt(
-                    backdc,
-                    r.left + off + req.dir * w,
-                    r.top,
-                    rw,
-                    rh,
-                    indc,
-                    r.left,
-                    r.top,
-                    SRCCOPY,
-                );
+            windows(out_rects, outdc, off);
+            windows(&req.in_rects, indc, off + req.dir * w);
+            for r in &live_rects {
+                shade(rect_offset(*r, off + req.dir * w, 0));
             }
         } else {
             // Whole frames have nothing to show past either end.
@@ -13590,6 +13660,9 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     if let Some(owp) = owp {
         SelectObject(wpdc, owp); // deselected: the crop goes back to `wpc` for reuse
     }
+    if let Some(s) = shadow {
+        s.free();
+    }
     let _ = DeleteObject(HGDIOBJ(back.0));
     let _ = DeleteDC(backdc);
     let _ = DeleteDC(outdc);
@@ -13667,6 +13740,7 @@ unsafe fn fade_overlay_up(
     ex_style: WINDOW_EX_STYLE,
     hinst: HINSTANCE,
     indc: HDC,
+    below: isize,
 ) -> Option<HWND> {
     let (w, h) = (full.right - full.left, full.bottom - full.top);
     // Layered whatever the click-through setting (the alpha is SLWA), and
@@ -13694,7 +13768,19 @@ unsafe fn fade_overlay_up(
         let _ = DestroyWindow(top);
         return None;
     }
-    let _ = ShowWindow(top, SW_SHOWNA);
+    if below != 0 {
+        let _ = SetWindowPos(
+            top,
+            hwnd_from(below),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    } else {
+        let _ = ShowWindow(top, SW_SHOWNA);
+    }
     // Paint only now that it is shown: a blit to a hidden window's DC is lost
     // (the frame-0 trap in run_transition). Alpha 0 is still shown.
     let dc = GetDC(top);
@@ -13985,7 +14071,14 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
             .iter()
             .any(|&h| IsZoomed(hwnd_from(h)).as_bool())
     });
-    let full = slide_area(&mgr.monitors[mi], maximized, mgr.cfg.slide_under_bar);
+    let m = &mgr.monitors[mi];
+    let wanted = slide_area(m, maximized, mgr.cfg.slide_under_bar);
+    let client_bar = mgr
+        .reserved
+        .iter()
+        .any(|r| r.monitor == m.hmon && r.size > 0);
+    let bars = (want_slide && client_bar).then(|| bar_box(mgr, m));
+    let (full, below) = slide_under(wanted, m.work_area, bars, maximized);
     let (w, h) = (full.right - full.left, full.bottom - full.top);
 
     // Empty to empty: nothing but wallpaper would move, so no capture, no
@@ -14130,6 +14223,7 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
             in_hwnds,
             driven,
             new_ws: n,
+            below,
         });
         probe.mark("dispatch");
         let up = wait_slide_overlay_up(k);
@@ -29113,6 +29207,29 @@ mod tests {
         assert_eq!(within_slide(1930, 1920), 1920);
         assert_eq!(within_slide(-10, 1920), 0);
         assert_eq!(within_slide(-700, -1920), -700);
+    }
+
+    #[test]
+    fn a_slide_over_a_bars_strip_goes_under_the_bar() {
+        let r = |t, b| RECT {
+            left: 0,
+            top: t,
+            right: 3120,
+            bottom: b,
+        };
+        let (work, whole, boxed) = (r(93, 2080), r(84, 2080), r(84, 2079));
+        assert_eq!(
+            slide_under(whole, work, Some((boxed, 7)), false),
+            (boxed, 7)
+        );
+        assert_eq!(slide_under(whole, work, Some((boxed, 7)), true), (boxed, 7));
+        // No bar to go under: stop at the tiling area, never paint over it.
+        assert_eq!(slide_under(whole, work, Some((work, 0)), false), (work, 0));
+        // A maximized window covers the bar anyway.
+        assert_eq!(slide_under(whole, work, Some((work, 0)), true), (whole, 0));
+        // Nothing of the strip taken, or no client bar: as before.
+        assert_eq!(slide_under(work, work, Some((boxed, 7)), false), (work, 0));
+        assert_eq!(slide_under(whole, work, None, false), (whole, 0));
     }
 
     #[test]
