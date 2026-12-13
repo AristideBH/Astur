@@ -1699,10 +1699,13 @@ unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
         // (TILE-11). Same coalesced request, nothing synchronous here (see
         // `request_bar_rebuild`), but only the work areas are re-read unless a
         // display change is folded into it. Falls through to DefWindowProc.
+        appbar::announced();
         request_bar_rebuild(false);
     } else if msg != 0 && msg == TASKBAR_CREATED_MSG.load(Ordering::Relaxed) {
-        // Explorer (re)started: the wallpaper window is a new one.
+        // Explorer (re)started: the wallpaper window is a new one, and so is
+        // the taskbar.
         wp_explorer_restarted();
+        push_cmd(Cmd::RefreshWorkAreas);
     } else if msg != 0 && msg == RESTART_MSG.load(Ordering::Relaxed) {
         // Settings' "Restart Astur now". Not once an exit restore began.
         if !EXITING.load(Ordering::SeqCst) {
@@ -6483,7 +6486,7 @@ unsafe extern "system" fn monitor_enum_proc(
         ..Default::default()
     };
     if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-        let work = appbar::foreign(hmon.0 as isize, mi.rcWork);
+        let work = appbar::foreign(hmon.0 as isize, mi.rcMonitor, mi.rcWork);
         v.push((hmon.0 as isize, mi.rcMonitor, work));
     }
     BOOL(1)
@@ -21895,6 +21898,8 @@ fn manager_loop(cfg: Config) {
             reserved: Vec::new(),
         };
         log_monitors(&m);
+        // A hidden taskbar's strip goes back before anything is placed.
+        appbar::sync(&m.monitors, &m.reserved);
         assign_existing_windows(&mut m);
         if m.cfg.remember_windows {
             restore_window_places(&mut m, &load_window_state(), |h| window_ident(h));
@@ -22639,6 +22644,10 @@ unsafe extern "system" fn win_event_proc(
         _ => {}
     }
     let h = hwnd.0 as isize;
+    // A taskbar hidden or shown (thide) moves no work area by itself.
+    if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE) && appbar::is_taskbar(h) {
+        push_cmd(Cmd::RefreshWorkAreas);
+    }
     if matches!(
         event,
         EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART
