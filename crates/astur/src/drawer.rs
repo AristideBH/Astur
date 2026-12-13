@@ -377,18 +377,30 @@ unsafe fn place(shown: &Shown, at: f64) {
     let _ = SetLayeredWindowAttributes(dim, COLORREF(0), alpha, LWA_ALPHA);
 }
 
+/// What the dim covers: the workspace, not the bar's strip, and never the
+/// whole monitor (a bar takes that for a fullscreen app and drops behind).
+fn backdrop(work: RECT, full: RECT) -> RECT {
+    let mut r = work;
+    if r == full {
+        r.bottom -= 1;
+    }
+    r
+}
+
 /// Members on top (under the bar when there is one), the dim just under them.
 unsafe fn raise(mgr: &Manager, mi: usize, shown: &Shown) {
     let m = &mgr.monitors[mi];
     let bar = bar_box(mgr, m).1;
-    let under_bar = if bar != 0 {
-        hwnd_from(bar)
-    } else {
-        HWND_TOPMOST
-    };
+    // A bar that is not topmost would take what goes under it down with it.
+    let under_bar =
+        if bar != 0 && GetWindowLongW(hwnd_from(bar), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+            hwnd_from(bar)
+        } else {
+            HWND_TOPMOST
+        };
     SUPPRESS.store(true, Ordering::Relaxed);
     let dim = hwnd_from(DIM.load(Ordering::Relaxed));
-    let a = m.unreserved;
+    let a = backdrop(m.work_area, m.full);
     // Topmost first, or it would stay under the ordinary windows. Windows
     // ignores that for this window unless it is told "not topmost" just before.
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
@@ -959,6 +971,13 @@ mod tests {
         assert_eq!(owner(true, 1, true, false, 1), IGNORED);
         assert_eq!(owner(true, 0, false, false, 1), NOT_OURS);
         assert_eq!(owner(false, 1, false, false, 1), NOT_OURS);
+    }
+
+    #[test]
+    fn the_backdrop_never_takes_the_whole_monitor() {
+        let full = r(0, 0, 1000, 900);
+        assert_eq!(backdrop(r(90, 0, 1000, 900), full), r(90, 0, 1000, 900));
+        assert_eq!(backdrop(full, full), r(0, 0, 1000, 899));
     }
 
     #[test]
