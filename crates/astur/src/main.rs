@@ -6733,6 +6733,25 @@ unsafe fn monitor_maximized(m: &Monitor) -> bool {
     })
 }
 
+/// Windows puts a maximized window back over its whole work area when it is
+/// moved to a size less than about this much smaller (measured: 28 px at 175 %
+/// is undone, 30 px holds).
+const MAX_SNAP_DIP: i32 = 17;
+
+/// `area`, narrowed on the right when a move to it would be undone: a strip
+/// hardly wider than what `system` (Windows' work area) already leaves out.
+fn snap_safe(area: RECT, system: RECT, slack: i32) -> RECT {
+    let short_w = (system.right - system.left) - (area.right - area.left);
+    let short_h = (system.bottom - system.top) - (area.bottom - area.top);
+    if area == system || short_w >= slack || short_h >= slack {
+        return area;
+    }
+    RECT {
+        right: area.right - (slack - short_w),
+        ..area
+    }
+}
+
 /// Put maximized window `h` on its monitor's `max_win`: Windows maximizes to
 /// the taskbar's work area and knows no client bar. Only a real maximized
 /// window (captioned: an app's own fullscreen keeps the whole screen) that is
@@ -6762,7 +6781,9 @@ unsafe fn fit_maximized(mgr: &Manager, h: isize) {
         ClientToScreen(hwnd, &mut client).as_bool()
             && paints_its_top_border(&window_class(hwnd), client.y - frame.top)
     };
-    if let Some(to) = maximized_fit(rect, frame, m.max_win, top_on_rect) {
+    let slack = dpi_px(MAX_SNAP_DIP, monitor_dpi(m.hmon));
+    let area = snap_safe(m.max_win, m.base_work, slack);
+    if let Some(to) = maximized_fit(rect, frame, area, top_on_rect) {
         set_pos_raw(h, to);
     }
 }
@@ -34521,5 +34542,38 @@ mod tests {
             "a released strip is no bar"
         );
         assert_eq!(gaps(true, &[]), [16; 4]);
+    }
+}
+
+#[cfg(test)]
+mod maximized_snap {
+    use super::*;
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn a_thin_strip_gives_up_enough_width_to_hold() {
+        let system = r(84, 0, 3120, 2080);
+        assert_eq!(
+            snap_safe(r(93, 0, 3120, 2080), system, 30),
+            r(93, 0, 3099, 2080)
+        );
+        // Nothing to move, or already far enough: left alone.
+        assert_eq!(snap_safe(system, system, 30), system);
+        assert_eq!(
+            snap_safe(r(200, 0, 3120, 2080), system, 30),
+            r(200, 0, 3120, 2080)
+        );
+        assert_eq!(
+            snap_safe(r(84, 53, 3120, 2080), system, 30),
+            r(84, 53, 3120, 2080)
+        );
     }
 }
