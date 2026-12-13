@@ -73,7 +73,7 @@ pub struct Config {
     pub inner_gap: i32,            // gap between adjacent windows
     pub gap_at_bar: bool,          // inner_gap, not outer_gap, on the edge a bar holds
     pub slide_under_bar: bool,     // workspace slide also covers the strip a bar reserves
-    pub glide_under_bar: bool,     // a scrolling glide also covers the strip a bar reserves
+    pub glide_under_bar: bool,     // glides go under the bar, scrolling ones over its strip
     pub master_ratio: f32,         // fraction of width given to the master window
     pub workspaces: usize,         // shared: total; per_monitor: each (1..=MAX_WORKSPACES)
     pub workspace_keys: Vec<u32>,  // VK code per workspace; Alt+key switches, +Shift moves
@@ -1922,9 +1922,9 @@ animation_ms = 140
 # translucent bar shows the windows moving behind it. The bar itself shows
 # frozen for the duration.  bool
 slide_under_bar = false
-# Let the scrolling layout's glide play under a bar that reserves a strip, so a
-# translucent bar shows the columns moving behind it. Needs the bar's window
-# to be found; without it the glide stays inside the tiling area.  bool
+# Play window glides under a bar that reserves a strip, so they also pass under
+# the popups it opens. In the scrolling layout the columns also move behind a
+# translucent bar. Needs the bar's window to be found.  bool
 glide_under_bar = false
 # Workspace-switch animation style:
 #   off    - instant switch, no overlay

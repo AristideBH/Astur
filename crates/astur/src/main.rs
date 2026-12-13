@@ -8887,11 +8887,14 @@ unsafe fn motion_start(
 ) {
     let mon = &mgr.monitors[mi];
     let wi = mon.active;
-    // A scrolling glide may also draw under a bar (glide_under_bar).
-    let (wa, below) = if mgr.cfg.glide_under_bar && map.own.is_some() {
-        glide_area(mgr, mon)
+    // Under a bar (glide_under_bar) every glide goes just below it, so below
+    // the popups it opens over the tiles too. Only a scrolling glide also
+    // draws over the bar's strip.
+    let (boxed, below) = glide_area(mgr, mon);
+    let wa = if map.own.is_some() {
+        boxed
     } else {
-        (mon.work_area, 0)
+        mon.work_area
     };
     let gf = global_focus(mgr);
     let (mut items, cold) = motion_tiles(mon.workspaces[wi].focused, rects, map, wa, gf, &mgr.cfg);
@@ -11748,8 +11751,8 @@ fn glide_box(unreserved: RECT, work: RECT) -> RECT {
     r
 }
 
-/// Where a scrolling glide draws (glide_under_bar): the tiling area, or
-/// that area widened to the strips bars reserve, with the window the overlay
+/// The box a scrolling glide draws in (glide_under_bar): the tiling area, or
+/// that area widened to the strips bars reserve, with the window every glide
 /// then goes just below, so the bars stay on top. Widened only when every
 /// strip on the monitor has its bar found; otherwise the tiling area, 0.
 unsafe fn glide_area(mgr: &Manager, m: &Monitor) -> (RECT, isize) {

@@ -2250,7 +2250,7 @@ impl App {
                 f,
                 (
                     "Glide under the bar",
-                    "In the scrolling layout, columns also glide behind the strip a bar reserves, so a translucent bar shows them moving. Needs the bar's window to be found.",
+                    "Window glides pass under the bar and its popups. In the scrolling layout, columns also show moving behind a translucent bar. Needs the bar's window to be found.",
                     "glide_under_bar",
                 ),
                 &mut c.glide_under_bar,
