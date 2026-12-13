@@ -4,7 +4,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -473,6 +473,37 @@ pub(super) enum Switcher {
     Release,
     /// Escape, or a release Astur never saw: close without acting.
     Cancel,
+    /// A four-finger swipe taken by `swipe_capture`: +1 next, -1 previous.
+    Swipe(i32),
+}
+
+/// A client's view takes the four-finger swipes (`command swipe_capture on`).
+static SWIPE_CAPTURED: AtomicBool = AtomicBool::new(false);
+/// Direction of the swipe in progress that was taken, 0 = Astur's own.
+static SWIPE_TAKEN: AtomicI32 = AtomicI32::new(0);
+
+/// Whether the touchpad's event belongs to the client, not to the
+/// workspaces. Decided when a swipe starts, so its end follows it; the step
+/// is sent when the fingers lift on a swipe that would have switched.
+pub(super) fn take_swipe(event: &super::touchpad::Event) -> bool {
+    match *event {
+        super::touchpad::Event::Start(dir) => {
+            let taken = if SWIPE_CAPTURED.load(Ordering::Relaxed) {
+                dir
+            } else {
+                0
+            };
+            SWIPE_TAKEN.store(taken, Ordering::Relaxed);
+            taken != 0
+        }
+        super::touchpad::Event::End(commit) => {
+            let dir = SWIPE_TAKEN.swap(0, Ordering::Relaxed);
+            if dir != 0 && commit {
+                switcher_key(Switcher::Swipe(dir));
+            }
+            dir != 0
+        }
+    }
 }
 
 /// The option is on and the server wanted.
@@ -503,6 +534,9 @@ fn switcher_message(key: Switcher) -> Message {
             "shift": shift, "first": first, "repeat": repeat}),
         Switcher::Release => json!({"eventType": "task_switcher", "action": "release"}),
         Switcher::Cancel => json!({"eventType": "task_switcher", "action": "cancel"}),
+        Switcher::Swipe(direction) => {
+            json!({"eventType": "task_switcher", "action": "swipe", "direction": direction})
+        }
     };
     Message::Text(
         json!({
@@ -692,6 +726,7 @@ fn dispatch(
         ))
         .map(|mut data| {
             data["task_switcher"] = SWITCHER_WANTED.load(Ordering::Relaxed).into();
+            data["swipe_capture"] = super::touchpad::enabled().into();
             data
         }),
         // Other names (YASB 3 adds window_managed, monitor_added and more) are
@@ -705,6 +740,8 @@ fn dispatch(
             *subscribed = true;
             Ok(json!({"subscriptionId": "astur-workspaces"}))
         }
+        // Kept on the peer by `Peer::tick`, so it ends with the connection.
+        ["command", "swipe_capture", "on" | "off"] => Ok(json!({})),
         ["unsub", "astur-workspaces"] => {
             *subscribed = false;
             Ok(json!({}))
@@ -845,6 +882,8 @@ struct Peer {
     reserved: Vec<Reservation>,
     /// Asked for `task_switcher` by name (`all` does not take Win+Tab).
     switcher: bool,
+    /// Sent `command swipe_capture on`.
+    capture: bool,
 }
 
 fn handshake_result(
@@ -939,6 +978,8 @@ impl Peer {
                                     max_seen = None;
                                     self.switcher = false;
                                 }
+                                ["command", "swipe_capture", "on"] => self.capture = true,
+                                ["command", "swipe_capture", "off"] => self.capture = false,
                                 _ => {}
                             }
                             if !pending_io(socket.send(reply)) {
@@ -1055,6 +1096,7 @@ impl Server {
                     connected: Instant::now(),
                     reserved: Vec::new(),
                     switcher: false,
+                    capture: false,
                 });
             }
         }
@@ -1092,12 +1134,19 @@ impl Server {
         });
         self.peers.iter().filter(|p| p.switcher).count()
     }
+
+    /// Swipes are taken only while a client asks and another, or the same,
+    /// listens: never swallowed with nobody to hand them to.
+    fn captures_swipes(&self) -> bool {
+        self.peers.iter().any(|p| p.capture) && self.peers.iter().any(|p| p.switcher)
+    }
 }
 
 /// Drop the server and its clients, and what they reserved, without grace:
 /// nobody can come back to it.
 fn close(server: &mut Option<Server>) {
     SWITCHER_LISTENERS.store(0, Ordering::Relaxed);
+    SWIPE_CAPTURED.store(false, Ordering::Relaxed);
     if server.take().is_some_and(|s| !s.held.applied.is_empty()) {
         super::push_cmd(Cmd::YasbFocus(Focus::Reserved(Vec::new())));
     }
@@ -1160,6 +1209,7 @@ pub(super) fn worker() {
             });
             let keys = std::mem::take(&mut *SWITCHER_KEYS.lock().unwrap());
             SWITCHER_LISTENERS.store(server.send_switcher(&keys), Ordering::Relaxed);
+            SWIPE_CAPTURED.store(server.captures_swipes(), Ordering::Relaxed);
         }
         let state = STATE.0.lock().unwrap();
         // Model changes wake immediately. The short timeout services sockets;
@@ -1395,6 +1445,75 @@ mod tests {
         assert_eq!(events[0]["first"], true);
         assert_eq!(events[1]["action"], "release");
         assert_eq!(events[2]["action"], "cancel");
+    }
+
+    #[test]
+    fn a_captured_swipe_goes_to_the_client_until_it_lets_go_or_leaves() {
+        use super::super::touchpad::Event;
+        let mut server = Server::bind(0).unwrap();
+        let port = server.listener.local_addr().unwrap().port();
+        let (step, steps) = mpsc::channel::<()>();
+        let (done, replies) = mpsc::channel::<Value>();
+        let client = std::thread::spawn(move || {
+            let (mut socket, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
+            for command in [
+                "sub -e task_switcher",
+                "command swipe_capture on",
+                "command swipe_capture off",
+                "command swipe_capture on",
+            ] {
+                socket.send(Message::text(command)).unwrap();
+                let reply = socket.read().unwrap();
+                done.send(serde_json::from_str(reply.to_text().unwrap()).unwrap())
+                    .unwrap();
+                steps.recv().unwrap();
+            }
+            let event = socket.read().unwrap();
+            done.send(serde_json::from_str(event.to_text().unwrap()).unwrap())
+                .unwrap();
+            // Gone without "off", as a crashed bar.
+        });
+        let snapshot = Snapshot::from_manager(&manager(false));
+        let monitors = snapshot.monitors_json();
+        let wait = |server: &mut Server| {
+            let start = Instant::now();
+            loop {
+                if let Ok(reply) = replies.try_recv() {
+                    return reply;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "no reply");
+                server.tick(1, &snapshot, &monitors, |_| {});
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        for captured in [false, true, false, true] {
+            assert_eq!(wait(&mut server)["success"], true);
+            assert_eq!(server.captures_swipes(), captured);
+            if step.send(()).is_err() {
+                panic!("client gone");
+            }
+        }
+        server.send_switcher(&[Switcher::Swipe(-1)]);
+        let event = wait(&mut server);
+        assert_eq!(event["data"]["eventType"], "task_switcher");
+        assert_eq!(event["data"]["action"], "swipe");
+        assert_eq!(event["data"]["direction"], -1);
+        client.join().unwrap();
+        let start = Instant::now();
+        while server.captures_swipes() {
+            assert!(start.elapsed() < Duration::from_secs(5), "still captured");
+            server.tick(1, &snapshot, &monitors, |_| {});
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // The swipe's end follows its start, whatever changes between.
+        SWIPE_CAPTURED.store(false, Ordering::Relaxed);
+        assert!(!take_swipe(&Event::Start(1)));
+        SWIPE_CAPTURED.store(true, Ordering::Relaxed);
+        assert!(!take_swipe(&Event::End(true)));
+        assert!(take_swipe(&Event::Start(1)));
+        SWIPE_CAPTURED.store(false, Ordering::Relaxed);
+        assert!(take_swipe(&Event::End(false)));
     }
 
     #[test]

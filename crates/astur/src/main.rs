@@ -13972,6 +13972,10 @@ fn workspace_wallpaper(mgr: &Manager, mi: usize, wi: usize) -> &str {
 }
 
 fn on_swipe(event: touchpad::Event) {
+    // A client's own view is open: no switch, slide or bounce here.
+    if yasb::take_swipe(&event) {
+        return;
+    }
     push_cmd(match event {
         touchpad::Event::Start(dir) => Cmd::Swipe(dir),
         touchpad::Event::End(commit) => Cmd::SwipeEnd(commit),

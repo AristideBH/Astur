@@ -206,6 +206,16 @@ no pointer move. Send it only when `query monitors` has `window_move: true`.
 `success` means queued; errors are `unknown window`, `unknown workspace` and
 `tiling is off`. `workspace_updated` follows.
 
+## Four-finger swipes for the bar's own view
+
+`query monitors` has `swipe_capture` (`true` while `touchpad_swipe` is on). A
+client sends `command swipe_capture on` when its view opens and `command
+swipe_capture off` when it closes; disconnecting ends it too. While captured,
+and while a client listens with `sub -e task_switcher`, a swipe switches no
+workspace: each one that would have switched is sent on release as
+`{"eventType": "task_switcher", "action": "swipe", "direction": 1}`
+(`1` next, `-1` previous).
+
 ## Win+Tab for the bar's own switcher
 
 Turn on **Win+Tab for the bar** (`yasb_win_tab = true`). A client sends

@@ -43,6 +43,10 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 /// 0.0 = the workspace left, 1.0 = the new one.
 pub fn progress() -> f32 {
     f32::from_bits(PROGRESS.load(Ordering::Relaxed))
