@@ -12112,6 +12112,23 @@ impl Shadow {
         }
     }
 
+    /// The shadow at an item's edge, in the four `side` px squares inside
+    /// `rc`: what a round corner leaves bare.
+    unsafe fn under_corners(&self, dst: HDC, rc: RECT, side: i32) {
+        let blend = BLENDFUNCTION {
+            BlendOp: 0,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: 1,
+        };
+        for x in [rc.left, rc.right - side] {
+            for y in [rc.top, rc.bottom - side] {
+                // The 9-slice's centre is the edge's own opacity.
+                let _ = AlphaBlend(dst, x, y, side, side, self.dc, self.r, self.r, 1, 1, blend);
+            }
+        }
+    }
+
     unsafe fn free(self) {
         SelectObject(self.dc, self.old);
         let _ = DeleteDC(self.dc);
@@ -13076,8 +13093,9 @@ impl Drop for Arriving {
     }
 }
 
-/// Corner radius of a Windows 11 window, logical px.
-const WINDOW_RADIUS_PX: i32 = 8;
+/// Corner radius of a window, logical px: measured at 28 physical px at 175%
+/// (Windows build 26300). Earlier Windows 11 builds round by 8.
+const WINDOW_RADIUS_PX: i32 = 16;
 
 /// How long the switch overlay holds the outgoing frame on a FIRST visit (no
 /// cached incoming snapshot) before revealing — long enough for the destination's
@@ -13350,6 +13368,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     let shade = |r: RECT| {
         if let Some(s) = shadow.as_ref().filter(|_| r.right - r.left < w) {
             s.draw(backdc, r, 255, w, h);
+            s.under_corners(backdc, r, radius);
         }
     };
     let windows = |rects: &[RECT], dc: HDC, at: i32| {
