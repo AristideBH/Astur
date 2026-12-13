@@ -132,6 +132,9 @@ take the whole screen. `--size 0` releases the strip at once.
 
 Add `--maximized on` to keep the strip from maximized windows too (an expanded
 bar, say): they then stop before it, and so does the slide of a switch with one.
+A strip only a few pixels wider than what Windows already keeps on that edge
+(a hidden taskbar) is reserved through Windows itself, which would otherwise
+undo so small a move; Windows gets the space back with the strip or the process.
 `--maximized off`, or leaving it out, keeps the default, so an auto-hiding bar
 still lets a maximized window cover the screen. A window that is fullscreen by
 itself (F11, a video, a game) always keeps the whole screen. The flag is part of

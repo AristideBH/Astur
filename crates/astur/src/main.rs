@@ -25,6 +25,7 @@ use std::sync::atomic::{
 use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
+mod appbar;
 mod drawer;
 mod layout;
 mod marker;
@@ -6482,7 +6483,8 @@ unsafe extern "system" fn monitor_enum_proc(
         ..Default::default()
     };
     if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-        v.push((hmon.0 as isize, mi.rcMonitor, mi.rcWork));
+        let work = appbar::foreign(hmon.0 as isize, mi.rcWork);
+        v.push((hmon.0 as isize, mi.rcMonitor, work));
     }
     BOOL(1)
 }
@@ -6733,25 +6735,6 @@ unsafe fn monitor_maximized(m: &Monitor) -> bool {
     })
 }
 
-/// Windows puts a maximized window back over its whole work area when it is
-/// moved to a size less than about this much smaller (measured: 28 px at 175 %
-/// is undone, 30 px holds).
-const MAX_SNAP_DIP: i32 = 17;
-
-/// `area`, narrowed on the right when a move to it would be undone: a strip
-/// hardly wider than what `system` (Windows' work area) already leaves out.
-fn snap_safe(area: RECT, system: RECT, slack: i32) -> RECT {
-    let short_w = (system.right - system.left) - (area.right - area.left);
-    let short_h = (system.bottom - system.top) - (area.bottom - area.top);
-    if area == system || short_w >= slack || short_h >= slack {
-        return area;
-    }
-    RECT {
-        right: area.right - (slack - short_w),
-        ..area
-    }
-}
-
 /// Put maximized window `h` on its monitor's `max_win`: Windows maximizes to
 /// the taskbar's work area and knows no client bar. Only a real maximized
 /// window (captioned: an app's own fullscreen keeps the whole screen) that is
@@ -6781,8 +6764,13 @@ unsafe fn fit_maximized(mgr: &Manager, h: isize) {
         ClientToScreen(hwnd, &mut client).as_bool()
             && paints_its_top_border(&window_class(hwnd), client.y - frame.top)
     };
-    let slack = dpi_px(MAX_SNAP_DIP, monitor_dpi(m.hmon));
-    let area = snap_safe(m.max_win, m.base_work, slack);
+    // Held by Windows itself (appbar): it maximizes there, and a nudge would
+    // only be undone.
+    let system = appbar::system(m.hmon, m.base_work);
+    if system != m.base_work && m.max_win == system {
+        return;
+    }
+    let area = m.max_win;
     if let Some(to) = maximized_fit(rect, frame, area, top_on_rect) {
         set_pos_raw(h, to);
     }
@@ -6805,6 +6793,7 @@ unsafe fn set_reserved(mgr: &mut Manager, reserved: Vec<yasb::Reservation>) {
     let before: Vec<RECT> = mgr.monitors.iter().map(|m| m.work_area).collect();
     let max_before: Vec<RECT> = mgr.monitors.iter().map(|m| m.max_win).collect();
     reserve_bar(&mut mgr.monitors, &mgr.cfg, &mgr.reserved);
+    appbar::sync(&mgr.monitors, &mgr.reserved);
     // Maximized windows follow their own area: moved when it changed, and
     // once more after the last `--maximized on` strip is gone, so none stays
     // short of the screen.
@@ -8323,6 +8312,9 @@ unsafe fn restore_all_windows() {
     // A command that outlived the wait above may still persist: it must
     // write the file again, not skip it as unchanged.
     LAST_RESCUE_HASH.store(0, Ordering::Relaxed);
+    // After the windows: it asks Explorer, and the process ending drops them
+    // anyway.
+    appbar::release_all();
     // Every graceful exit route funnels through here (tray Quit, Ctrl+C, End
     // task, logoff, the panic hook), so it is also where the system-wide
     // foreground-lock setting goes back to what the user had.
@@ -14460,6 +14452,7 @@ unsafe fn refresh_monitors(mgr: &mut Manager) {
     reserve_bar(&mut fresh, &mgr.cfg, &mgr.reserved);
     mgr.monitors = fresh;
     mgr.primary = primary;
+    appbar::sync(&mgr.monitors, &mgr.reserved);
     // New monitors / work areas: new crop targets, every old crop stale.
     wp_publish(&mgr.monitors, &mgr.cfg, WP_DEBOUNCE, false);
     // Re-resolve focus to the same physical monitor (its index may have moved);
@@ -14589,6 +14582,7 @@ unsafe fn refresh_work_areas(mgr: &mut Manager) {
             changed = true;
         }
     }
+    appbar::sync(&mgr.monitors, &mgr.reserved);
     if !changed {
         log_debug!("work-area change broadcast: no monitor's work area moved");
         return;
@@ -28698,6 +28692,7 @@ fn main() {
         spawn_named("wallslide-cover", wallslide::cover_thread);
         spawn_named("touchpad", || touchpad::run(on_swipe));
         spawn_named("drawer", drawer::dim_thread);
+        spawn_named("appbar", appbar::thread);
         spawn_named("state", state_worker);
         spawn_named("mru", mru_worker);
         spawn_named("rescue", rescue_worker);
@@ -34542,38 +34537,5 @@ mod tests {
             "a released strip is no bar"
         );
         assert_eq!(gaps(true, &[]), [16; 4]);
-    }
-}
-
-#[cfg(test)]
-mod maximized_snap {
-    use super::*;
-
-    fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-        RECT {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
-
-    #[test]
-    fn a_thin_strip_gives_up_enough_width_to_hold() {
-        let system = r(84, 0, 3120, 2080);
-        assert_eq!(
-            snap_safe(r(93, 0, 3120, 2080), system, 30),
-            r(93, 0, 3099, 2080)
-        );
-        // Nothing to move, or already far enough: left alone.
-        assert_eq!(snap_safe(system, system, 30), system);
-        assert_eq!(
-            snap_safe(r(200, 0, 3120, 2080), system, 30),
-            r(200, 0, 3120, 2080)
-        );
-        assert_eq!(
-            snap_safe(r(84, 53, 3120, 2080), system, 30),
-            r(84, 53, 3120, 2080)
-        );
     }
 }
