@@ -210,7 +210,8 @@ no pointer move. Send it only when `query monitors` has `window_move: true`.
 
 `query monitors` has `drawer: true` while `drawer_enabled` is on. `command
 drawer add --container-id <id>` puts a window away in the drawer, `command
-drawer remove --container-id <id>` takes it out onto the workspace.
+drawer remove --container-id <id>` takes it out onto the workspace. A listed window of the drawer (on screen while the
+drawer is open) has `drawer: true`; windows put away are not listed.
 
 ## Four-finger swipes for the bar's own view
 

@@ -165,6 +165,8 @@ struct WorkspaceState {
     tiles: Vec<(isize, [i32; 4])>,
     windows: Vec<isize>,
     floating: Vec<isize>,
+    /// Listed windows that belong to the drawer (on screen while it is open).
+    drawer: Vec<isize>,
     focused: isize,
     layout: String,
 }
@@ -182,6 +184,12 @@ fn tiles_of(mgr: &Manager, mi: usize, wi: usize) -> Vec<(isize, [i32; 4])> {
     unsafe { super::workspace_layout(mgr, mi, wi) }
         .into_iter()
         .map(|(h, r)| (h, rect_of(&r)))
+        .collect()
+}
+
+fn drawer_of(ws: &super::Workspace) -> Vec<isize> {
+    super::shown_windows(ws)
+        .filter(|&h| super::drawer::is_member(h))
         .collect()
 }
 
@@ -218,6 +226,7 @@ impl Snapshot {
                             .all(|(wi, (a, b))| {
                                 a.windows.iter().copied().eq(super::shown_windows(b))
                                     && a.floating == b.floating
+                                    && a.drawer == drawer_of(b)
                                     && a.focused == b.focused
                                     && a.layout == mgr.layout(mi, wi)
                                     && a.tiles == tiles_of(mgr, mi, wi)
@@ -253,6 +262,7 @@ impl Snapshot {
                             // The toggled-away scratchpad is not shown (#22).
                             windows: super::shown_windows(w).collect(),
                             floating: w.floating.clone(),
+                            drawer: drawer_of(w),
                             focused: w.focused,
                             layout: mgr.layout(mi, wi).to_string(),
                         })
@@ -401,6 +411,7 @@ impl Snapshot {
                     "rect": w.tiles.iter().find(|(t, _)| t == h).map(|&(_, r)| rect_json(r)),
                     "displayState": if wi == m.active { "shown" } else { "hidden" },
                     "state": {"type": if w.floating.contains(h) { "floating" } else { "tiling" }},
+                    "drawer": w.drawer.contains(h),
                 })).collect();
                         json!({
                             "type": "workspace", "id": name, "name": name, "displayName": label,
