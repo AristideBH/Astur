@@ -12932,6 +12932,53 @@ fn parallax(off: i32) -> i32 {
     (f64::from(off) * (1.0 + PARALLAX)).round() as i32
 }
 
+/// How far past its place a released swipe goes before settling, in pixels at
+/// 96 DPI: a tenth of the bar's thickness twice over, as its fly-outs do.
+const SWIPE_BOUNCE_PX: f64 = 10.0;
+/// Shortest rest of a released swipe: less and the bounce is not seen.
+const SWIPE_BOUNCE_MS: f64 = 260.0;
+
+/// Where a released swipe is at `t` (0..1), in workspaces: from `from` to 1.0
+/// (`commit`) or 0.0, going `over` past it on the way and settling there.
+fn swipe_settle(from: f64, commit: bool, over: f64, t: f64) -> f64 {
+    let (goal, forward) = if commit { (1.0, 1.0) } else { (0.0, -1.0) };
+    let t = t.clamp(0.0, 1.0);
+    let left = goal - from;
+    let rest = left.abs();
+    // A short way left bounces less far (a tenth of it, as a fly-out)...
+    let part = if rest > 0.0 {
+        (over / rest).min(0.1)
+    } else {
+        0.0
+    };
+    // ...and a back ease's `s` for that overshoot, 4s^3 / 27(s+1)^2 = part.
+    let (mut low, mut high) = (0.0f64, 3.0f64);
+    for _ in 0..40 {
+        let s = (low + high) / 2.0;
+        if 4.0 * s * s * s / (27.0 * (s + 1.0) * (s + 1.0)) < part {
+            low = s;
+        } else {
+            high = s;
+        }
+    }
+    let u = t - 1.0;
+    let eased = 1.0 + (low + 1.0) * u * u * u + low * u * u;
+    // Already (nearly) there when the fingers lift: the bounce alone.
+    let short = if over > 0.0 {
+        (1.0 - rest / (10.0 * over)).max(0.0)
+    } else {
+        0.0
+    };
+    let bump = (std::f64::consts::PI * t).sin().powi(2);
+    from + left * eased + forward * short * over * bump
+}
+
+/// The wallpaper's part of `off`: it stops at both ends, where going further
+/// would uncover a strip with no picture. The windows bounce over it.
+fn within_slide(off: i32, target: i32) -> i32 {
+    off.clamp(target.min(0), target.max(0))
+}
+
 /// The SLIDE_GEN whose switch the manager has carried out under its overlay.
 static SLIDE_PLACED: AtomicU64 = AtomicU64::new(0);
 /// The swipe in progress shows live windows: a cancel lets them leave first.
@@ -13243,7 +13290,11 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
             // Wallpapers side by side, the windows of each moving a bit
             // farther over them.
             let still = from == to;
-            let bg = if still { 0 } else { off };
+            let bg = if still {
+                0
+            } else {
+                within_slide(off, -req.dir * w)
+            };
             let (sx, sy) = (full.left - req.monitor.left, full.top - req.monitor.top);
             wallslide::blit(backdc, bg, 0, w, h, from, sx, sy);
             if !still {
@@ -13300,6 +13351,8 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
                 );
             }
         } else {
+            // Whole frames have nothing to show past either end.
+            let off = within_slide(off, -req.dir * w);
             if !have_incoming {
                 let _ = windows::Win32::Graphics::Gdi::PatBlt(
                     backdc,
@@ -13321,6 +13374,8 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // way; the incoming sits in the adjacent filmstrip slot (off + dir*w) and is
     // contiguous with it (no seam).
     let target = -req.dir * w;
+    // A released swipe's bounce, in workspaces.
+    let over = SWIPE_BOUNCE_PX * f64::from(GetDpiForWindow(overlay).max(96)) / 96.0 / f64::from(w);
     let dur = req.dur_ms.max(1) as f64;
     // Timer pacing for iterations that present nothing (see the loop's end).
     let frame_dur = std::time::Duration::from_micros(8_333);
@@ -13406,10 +13461,10 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
                     Some((at, from, commit)) => {
                         let goal = if commit { 1.0 } else { 0.0 };
                         // The rest of the way takes its share of the slide.
-                        let ms = (dur * f64::abs(goal - from)).max(70.0);
+                        let ms = (dur * f64::abs(goal - from)).max(SWIPE_BOUNCE_MS);
                         let t = (at.elapsed().as_secs_f64() * 1000.0 / ms).min(1.0);
                         stayed = commit;
-                        let p = from + (goal - from) * (1.0 - (1.0 - t).powi(3));
+                        let p = swipe_settle(from, commit, over, t);
                         let settled =
                             SWIPE_SETTLED.load(Ordering::SeqCst) || at.elapsed().as_millis() > 500;
                         (p, t >= 1.0 && settled)
@@ -29018,6 +29073,46 @@ mod tests {
         assert!(wallpaper_needed(true, WsAnim::Off, "spring")); // = glide
                                                                 // Moving slide frames read it with or without the glide.
         assert!(wallpaper_needed(true, WsAnim::Slide, "off"));
+    }
+
+    /// Farthest a settle goes past its goal, sampled.
+    fn past_goal(from: f64, commit: bool, over: f64) -> f64 {
+        (0..=1000)
+            .map(|i| swipe_settle(from, commit, over, f64::from(i) / 1000.0))
+            .map(|p| if commit { p - 1.0 } else { -p })
+            .fold(f64::MIN, f64::max)
+    }
+
+    #[test]
+    fn a_released_swipe_bounces_past_its_place_and_settles_on_it() {
+        let over = 0.005;
+        for (from, commit) in [(0.4, true), (0.2, false), (0.0, false), (1.0, true)] {
+            let goal = if commit { 1.0 } else { 0.0 };
+            // Starts where the fingers were, ends exactly in place.
+            assert!((swipe_settle(from, commit, over, 0.0) - from).abs() < 1e-9);
+            assert!((swipe_settle(from, commit, over, 1.0) - goal).abs() < 1e-9);
+            let past = past_goal(from, commit, over);
+            assert!((past - over).abs() < 0.0005, "{from} {commit}: {past}");
+        }
+    }
+
+    #[test]
+    fn a_swipe_released_near_its_place_still_bounces_gently() {
+        for i in 0..=100 {
+            let past = past_goal(f64::from(i) / 100.0, true, 0.005);
+            assert!(past > 0.002 && past < 0.008, "{i}: {past}");
+        }
+        // No bounce asked, none made.
+        assert!(past_goal(0.4, true, 0.0) <= 1e-9);
+    }
+
+    #[test]
+    fn the_wallpaper_stops_where_the_windows_bounce() {
+        assert_eq!(within_slide(-1930, -1920), -1920);
+        assert_eq!(within_slide(10, -1920), 0);
+        assert_eq!(within_slide(1930, 1920), 1920);
+        assert_eq!(within_slide(-10, 1920), 0);
+        assert_eq!(within_slide(-700, -1920), -700);
     }
 
     #[test]
