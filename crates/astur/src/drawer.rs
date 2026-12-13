@@ -128,21 +128,15 @@ pub(super) enum Mode {
 }
 
 pub(super) fn apps(text: &str) -> Vec<App> {
-    text.split(";;")
-        .filter_map(|entry| {
-            let mut parts = entry.split('|').map(str::trim);
-            let pattern = parts.next().filter(|p| !p.is_empty())?.to_string();
-            let command = parts.next().unwrap_or("").to_string();
-            let mode = match parts.next().unwrap_or("") {
+    config::drawer_entries(text)
+        .map(|(pattern, command, mode)| App {
+            pattern: pattern.to_string(),
+            command: command.to_string(),
+            mode: match mode {
                 "capture" => Mode::Capture,
                 "startup" => Mode::Startup,
                 _ => Mode::Demand,
-            };
-            Some(App {
-                pattern,
-                command,
-                mode,
-            })
+            },
         })
         .collect()
 }

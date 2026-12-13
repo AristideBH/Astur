@@ -1262,6 +1262,14 @@ pub const BAR_PRESETS: &[BarPreset] = &[
 ];
 
 impl Config {
+    /// Record what is copied only while something can show it: the launcher,
+    /// by Win+Space or a shortcut of the user's own.
+    pub fn watches_clipboard(&self) -> bool {
+        self.clipboard_history
+            && self.launcher_source_clipboard
+            && (self.launcher_enabled || self.extra_hotkeys.iter().any(|h| h.action == "launcher"))
+    }
+
     pub fn defaults() -> Self {
         Config {
             per_monitor: false,
@@ -4869,7 +4877,36 @@ pub fn chord_label(mods: u8, vk: u32) -> String {
             s.push_str(name);
         }
     }
-    s + &vk_to_key(vk)
+    s + &key_shown(vk)
+}
+
+static KEY_GLYPH: std::sync::OnceLock<fn(u32) -> Option<char>> = std::sync::OnceLock::new();
+
+/// How the keyboard in use prints a punctuation key, for labels only: French
+/// ² sits where the conf name says Quote.
+pub fn set_key_glyph(glyph: fn(u32) -> Option<char>) {
+    let _ = KEY_GLYPH.set(glyph);
+}
+
+/// A key as people see it on their keyboard; the conf name otherwise.
+pub fn key_shown(vk: u32) -> String {
+    // The VK_OEM codes only: every other key prints the same on any layout.
+    if matches!(vk, 0xBA..=0xC0 | 0xDB..=0xDF) {
+        if let Some(c) = KEY_GLYPH.get().and_then(|glyph| glyph(vk)) {
+            return c.to_uppercase().collect();
+        }
+    }
+    vk_to_key(vk)
+}
+
+/// `drawer_apps` (`match|command|mode ;; ...`) as (match, command, mode), each
+/// trimmed; an entry without a match is dropped.
+pub fn drawer_entries(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    text.split(";;").filter_map(|entry| {
+        let mut parts = entry.split('|').map(str::trim);
+        let app = parts.next().filter(|p| !p.is_empty())?;
+        Some((app, parts.next().unwrap_or(""), parts.next().unwrap_or("")))
+    })
 }
 
 /// Why a chord can never work, if it can't.
@@ -7196,5 +7233,29 @@ mod drawer_shortcut {
         let with = compile_keys(&c).binds.len();
         c.drawer_enabled = false;
         assert_eq!(compile_keys(&c).binds.len() + 1, with);
+    }
+}
+
+#[cfg(test)]
+mod clipboard_watch {
+    use super::*;
+
+    #[test]
+    fn only_while_the_launcher_can_show_it() {
+        let mut c = Config::defaults();
+        c.clipboard_history = true;
+        c.launcher_source_clipboard = true;
+        c.launcher_enabled = false;
+        c.extra_hotkeys.clear();
+        assert!(!c.watches_clipboard());
+        c.extra_hotkeys.push(HotkeyDef {
+            chord: "MOD+P".into(),
+            action: "launcher".into(),
+            argument: String::new(),
+        });
+        assert!(c.watches_clipboard());
+        c.extra_hotkeys.clear();
+        c.launcher_enabled = true;
+        assert!(c.watches_clipboard());
     }
 }

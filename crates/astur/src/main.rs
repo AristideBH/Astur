@@ -23369,7 +23369,7 @@ unsafe fn clipboard_is_sensitive(h: HWND) -> bool {
     false
 }
 
-/// Listen for clipboard changes only while `clipboard_history` is on (#30:
+/// Listen for clipboard changes only while the launcher can show them (#30:
 /// an always-on system-wide clipboard listener reads as a stealer to AV,
 /// and nothing else uses it). Launcher thread only (it owns `h`); runs at
 /// its start and on LA_CLIP_WATCH after every config apply. Turning it off
@@ -23380,7 +23380,7 @@ unsafe fn clip_watch_sync(h: HWND) {
         .lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|c| c.clipboard_history);
+        .is_some_and(|c| c.watches_clipboard());
     if want != LISTENING.load(Ordering::Relaxed) {
         let done = if want {
             AddClipboardFormatListener(h)
@@ -23400,7 +23400,7 @@ unsafe fn clipboard_capture(h: HWND) {
         .unwrap()
         .clone()
         .unwrap_or_else(Config::defaults);
-    if !cfg.clipboard_history {
+    if !cfg.watches_clipboard() {
         return;
     }
     if clipboard_is_sensitive(h) {

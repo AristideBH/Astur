@@ -15,15 +15,15 @@
 
 use astur_config::{
     apply_updates, chord_label, color_to_hex, compile_keys, config_path, default_config_text,
-    default_navbar_text, disk_root, format_chord, format_clock, format_date, format_hotkeys,
-    format_launcher_entries, format_system_actions, format_window_rules, gap_entry, gaps_text,
-    key_to_vk, layout_step, parse_chord, parse_gaps, parse_hotkeys, parse_into,
-    parse_launcher_entries, parse_pair, parse_system_actions, parse_window_rules, pin_theme_color,
-    set_conf_key, text_on, vk_to_key, workspace_label, Action, BarPreset, BarRoles, BindIssue,
-    Config, HotkeyDef, LauncherEntry, Level, MainKey, StatusBar, SystemAction, WindowRule,
-    BAR_ACTIONS, BAR_CLICK_DEFAULTS, BAR_CLICK_WIDGETS, BAR_DARK, BAR_LIGHT, BAR_PRESETS,
-    BAR_WIDGETS, DEFAULT_FOCUSED_BORDER, LAYOUTS, MAX_WORKSPACES, MOD_ALT, MOD_CTRL, MOD_HYPER,
-    MOD_SHIFT, MOD_WIN, PALETTES, SWATCH_NAMES,
+    default_navbar_text, disk_root, drawer_entries, format_chord, format_clock, format_date,
+    format_hotkeys, format_launcher_entries, format_system_actions, format_window_rules, gap_entry,
+    gaps_text, key_shown, key_to_vk, layout_step, parse_chord, parse_gaps, parse_hotkeys,
+    parse_into, parse_launcher_entries, parse_pair, parse_system_actions, parse_window_rules,
+    pin_theme_color, set_conf_key, set_key_glyph, text_on, vk_to_key, workspace_label, Action,
+    BarPreset, BarRoles, BindIssue, Config, HotkeyDef, LauncherEntry, Level, MainKey, StatusBar,
+    SystemAction, WindowRule, BAR_ACTIONS, BAR_CLICK_DEFAULTS, BAR_CLICK_WIDGETS, BAR_DARK,
+    BAR_LIGHT, BAR_PRESETS, BAR_WIDGETS, DEFAULT_FOCUSED_BORDER, LAYOUTS, MAX_WORKSPACES, MOD_ALT,
+    MOD_CTRL, MOD_HYPER, MOD_SHIFT, MOD_WIN, PALETTES, SWATCH_NAMES,
 };
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense,
@@ -68,8 +68,18 @@ fn main() -> eframe::Result {
         .as_ref()
         .is_some_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
     {
+        // Asked for again (a bar's button): show the one that is open.
+        sys::focus_settings();
         return Ok(());
     }
+    set_key_glyph(sys::key_glyph);
+    // `--page workspaces` opens there (for a bar's button).
+    let mut args = std::env::args().skip_while(|a| a != "--page").skip(1);
+    let page = args.next().and_then(|name| {
+        NAV.iter()
+            .find(|n| format!("{:?}", n.0).eq_ignore_ascii_case(&name))
+            .map(|n| n.0)
+    });
     // Installed fonts and apps for the pickers, found off the UI thread
     // (GDI, the registry and a few hundred file checks); a picker shows just
     // the current value until they are in.
@@ -97,7 +107,11 @@ fn main() -> eframe::Result {
             }
             setup_look(&cc.egui_ctx);
             sys::repaint_on_colour_change(cc.egui_ctx.clone());
-            Ok(Box::new(App::load(paths)))
+            let mut app = App::load(paths);
+            if let Some(page) = page {
+                app.page = page;
+            }
+            Ok(Box::new(app))
         }),
     );
     // The window is gone: RSB changes still queued go out now, and what the
@@ -114,6 +128,7 @@ fn main() -> eframe::Result {
 enum Page {
     Home,
     Shortcuts,
+    Gestures,
     Layout,
     Workspaces,
     Windows,
@@ -133,6 +148,7 @@ enum Page {
 const NAV: &[(Page, &str, char, &str)] = &[
     (Page::Home, "Home", '\u{E80F}', ""),
     (Page::Shortcuts, "Shortcuts", '\u{E765}', "Core"),
+    (Page::Gestures, "Gestures", '\u{EFA5}', ""),
     (Page::Layout, "Layout", '\u{ECA5}', ""),
     (Page::Workspaces, "Workspaces", '\u{E7C4}', ""),
     (Page::Windows, "Windows & rules", '\u{E71C}', ""),
@@ -199,6 +215,7 @@ struct Rows {
     power: Vec<(String, bool)>,
     setup: Vec<(String, bool)>,
     hotkeys: Vec<HotkeyDef>,
+    drawer: Vec<DrawerRow>,
 }
 
 #[derive(Clone, PartialEq, Default, Debug)]
@@ -207,6 +224,14 @@ struct WsRow {
     icon: String,
     key: String,
     wallpaper: String,
+}
+
+/// One `drawer_apps` entry as typed.
+#[derive(Clone, PartialEq, Debug)]
+struct DrawerRow {
+    app: String,
+    command: String,
+    mode: String,
 }
 
 /// A `window_rules` record, or (`list`) one class of `ignore_classes` /
@@ -326,6 +351,17 @@ impl Rows {
             power: checklist(&c.system_power_items, &SYSTEM_ITEMS[..6]),
             setup: checklist(&c.system_setup_items, &SYSTEM_ITEMS[6..]),
             hotkeys: c.extra_hotkeys.clone(),
+            drawer: drawer_entries(&c.drawer_apps)
+                .map(|(app, command, mode)| DrawerRow {
+                    app: app.to_string(),
+                    command: command.to_string(),
+                    mode: match mode {
+                        "startup" | "capture" => mode,
+                        _ => "demand",
+                    }
+                    .to_string(),
+                })
+                .collect(),
         }
     }
 
@@ -354,6 +390,11 @@ impl Rows {
                 .hotkeys
                 .iter()
                 .filter(|h| hotkey_check(h).is_err())
+                .count()
+            + self
+                .drawer
+                .iter()
+                .filter(|r| drawer_check(r).is_err())
                 .count()
     }
 }
@@ -1201,6 +1242,7 @@ impl App {
         match page {
             Page::Home => self.home(ui),
             Page::Shortcuts => self.shortcuts(ui),
+            Page::Gestures => self.gestures(ui),
             Page::Layout => self.layout(ui),
             Page::Workspaces => self.workspaces(ui),
             Page::Windows => self.windows(ui),
@@ -1270,7 +1312,7 @@ impl App {
                 .map_or("", |p| p.name),
             other => other.name(),
         };
-        let (mut preset, mut all_keys) = (None, false);
+        let (mut preset, mut all_keys, mut change_key) = (None, false, false);
         let launcher = format!("App launcher ({}Space)", mk(&self.cfg));
         let tile = tile_hint(&self.cfg);
         // The health card above stays clickable when read-only (page_ui
@@ -1295,7 +1337,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let key = c.main_key.label();
                     ui.label(format!("Hold {key}, the Astur key, for every shortcut below."));
-                    all_keys |= ui.link("Change").clicked();
+                    change_key |= ui.link("Change").clicked();
                 });
                 ui.add_space(4.0);
                 egui::Grid::new("tips")
@@ -1323,7 +1365,10 @@ impl App {
         if let Some(p) = preset {
             self.apply_preset(p);
         }
-        if all_keys {
+        if change_key {
+            ui.data_mut(|d| d.insert_temp(key_list_id(), true));
+        }
+        if all_keys || change_key {
             self.page = Page::Shortcuts;
         }
         ui.add_space(16.0);
@@ -1508,6 +1553,59 @@ impl App {
         }
         if let Some(k) = picked {
             self.switch_key(k);
+        }
+    }
+
+    fn gestures(&mut self, ui: &mut Ui) {
+        let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
+        section(ui, f, "Four fingers on the touchpad");
+        toggle(
+            ui,
+            f,
+            (
+                "Four-finger swipe",
+                "Swipe four fingers left or right on the touchpad to change workspace. Set the same Windows gesture to Nothing (Settings, Bluetooth and devices, Touchpad).",
+                "touchpad_swipe",
+            ),
+            &mut c.touchpad_swipe,
+            d.touchpad_swipe,
+        );
+        let drawer = c.touchpad_swipe && c.drawer_enabled;
+        when(ui, f, drawer, |ui, f| {
+            seg_row(
+                ui,
+                f,
+                (
+                    "Drawer: up or down",
+                    "The way that opens the drawer; the other way closes it.",
+                    "drawer_swipe",
+                ),
+                &mut c.drawer_swipe,
+                &d.drawer_swipe,
+                &[
+                    ("auto", "Opposite of the view"),
+                    ("down", "Down"),
+                    ("up", "Up"),
+                    ("off", "None"),
+                ],
+            );
+            toggle(
+                ui,
+                f,
+                (
+                    "No workspace swipe over the drawer",
+                    "Left and right do nothing while the drawer is open.",
+                    "drawer_block_swipe",
+                ),
+                &mut c.drawer_block_swipe,
+                d.drawer_block_swipe,
+            );
+        });
+        if !f.on() {
+            note(
+                ui,
+                "A bar with a workspace view sets the direction that opens it in its own settings.",
+            );
         }
     }
 
@@ -1765,6 +1863,28 @@ impl App {
         if ws_table(ui, f, &mut m.rows.ws, &mut c.workspaces, defs, keys) {
             fold_ws(&m.rows.ws, c);
         }
+        section(ui, f, "Memory");
+        toggle(
+            ui,
+            f,
+            ("Remember workspaces and launcher history", "After a restart, each monitor returns to its workspace and the launcher keeps its recent items.", "persist_state"),
+            &mut c.persist_state,
+            d.persist_state,
+        );
+        toggle(
+            ui,
+            f,
+            ("Remember layout per workspace", "After a restart, each workspace comes back with the layout you last switched it to, not the configured one.", "remember_layouts"),
+            &mut c.remember_layouts,
+            d.remember_layouts,
+        );
+        toggle(
+            ui,
+            f,
+            ("Remember window workspaces", "When Astur restarts, each window still open goes back to its workspace. Not after a reboot.", "remember_windows"),
+            &mut c.remember_windows,
+            d.remember_windows,
+        );
     }
 
     fn windows(&mut self, ui: &mut Ui) {
@@ -2129,17 +2249,6 @@ impl App {
                 ui,
                 f,
                 (
-                    "Four-finger swipe",
-                    "Swipe four fingers left or right on the touchpad to change workspace. Set the same Windows gesture to Nothing (Settings, Bluetooth and devices, Touchpad).",
-                    "touchpad_swipe",
-                ),
-                &mut c.touchpad_swipe,
-                d.touchpad_swipe,
-            );
-            toggle(
-                ui,
-                f,
-                (
                     "Glide under the bar",
                     "In the scrolling layout, columns also glide behind the strip a bar reserves, so a translucent bar shows them moving. Needs the bar's window to be found.",
                     "glide_under_bar",
@@ -2192,22 +2301,8 @@ impl App {
             c.status_bar = StatusBar::from_name(&which);
         }
         let choice = c.bar_choice();
-        let mut go_yasb = false;
-        if !f.on() {
-            if choice == StatusBar::Legacy {
-                card(ui, |ui| bar_preview(ui, c, 40.0));
-            } else if choice == StatusBar::Yasb {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("YASB shows Astur's workspaces once it is set up under")
-                            .color(sub(ui)),
-                    );
-                    go_yasb = ui.link("Integrations").clicked();
-                });
-            }
-        }
-        if go_yasb {
-            self.page = Page::Integrations;
+        if !f.on() && choice == StatusBar::Legacy {
+            card(ui, |ui| bar_preview(ui, c, 40.0));
         }
         if choice == StatusBar::Rsb {
             rsb_section(ui, &mut self.find);
@@ -2217,6 +2312,7 @@ impl App {
         if choice == StatusBar::Legacy || self.find.on() {
             self.bar_body(ui);
         }
+        self.yasb(ui);
     }
 
     fn bar_body(&mut self, ui: &mut Ui) {
@@ -2999,47 +3095,24 @@ impl App {
         let walls = config_path("ASTUR_WALLPAPERS", "wallpapers");
         let walls = format!("Empty: {}", walls.display());
         let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
-        section(ui, f, "Scratchpad");
-        toggle(
-            ui,
-            f,
-            ("Scratchpad", desc.as_str(), "scratchpad_enabled"),
-            &mut c.scratchpad_enabled,
-            d.scratchpad_enabled,
-        );
-        when(ui, f, c.scratchpad_enabled, |ui, f| {
-            let mut apps = APPS.get().map_or_else(Vec::new, |a| a.terminals.clone());
-            apps.push(Choice::new("Notepad", "notepad.exe"));
-            if choice_row(
-                ui,
-                f,
-                ("App", "The app that drops down.", "scratchpad_command"),
-                (&mut c.scratchpad_command, &d.scratchpad_command),
-                &apps,
-                Some(Pick::App),
-                "extras",
-            ) {
-                c.scratchpad_class = scratch_class(&c.scratchpad_command).to_string();
-            }
-            scratch_window_row(ui, f, c, d);
-        });
+        let (m, dm) = (&mut self.mir, &self.def_mir);
+        let mut go_gestures = false;
+        // The drawer takes the scratchpad's place; a search still finds it.
+        let scratch = !c.drawer_enabled || f.on();
+        if scratch {
+            scratchpad_rows(ui, f, c, d, &desc);
+        }
         section(ui, f, "Drawer");
         toggle(
             ui,
             f,
-            ("Drawer", "Windows kept aside, shown together over the workspace with the rest dimmed. It takes the scratchpad's shortcut; add an extra hotkey for \"Put the window in the drawer or take it out\".", "drawer_enabled"),
+            ("Drawer", "Windows kept aside, shown together over the workspace with the rest dimmed. It replaces the scratchpad and takes its shortcut; add an extra hotkey for \"Put the window in the drawer or take it out\".", "drawer_enabled"),
             &mut c.drawer_enabled,
             d.drawer_enabled,
         );
         when(ui, f, c.drawer_enabled, |ui, f| {
-            text(
-                ui,
-                f,
-                ("Apps", "match|command|mode, with ;; between apps. match: an .exe name or a window class. mode: demand, capture or startup.", "drawer_apps"),
-                &mut c.drawer_apps,
-                &d.drawer_apps,
-            );
-            seg_row(
+            drawer_table(ui, f, c, &mut m.rows.drawer, &dm.rows.drawer);
+            pick(
                 ui,
                 f,
                 (
@@ -3051,12 +3124,12 @@ impl App {
                 &d.drawer_layout,
                 &[
                     ("astur", "Like the workspace"),
+                    ("dwindle", "Spiral"),
+                    ("master_stack", "Main + side"),
                     ("columns", "Columns"),
                     ("rows", "Rows"),
                     ("grid", "Grid"),
-                    ("dwindle", "Dwindle"),
                     ("mosaic", "Mosaic"),
-                    ("master_stack", "Main and stack"),
                     ("monocle", "One at a time"),
                 ],
             );
@@ -3097,34 +3170,12 @@ impl App {
                 &mut c.drawer_close_outside,
                 d.drawer_close_outside,
             );
-            toggle(
-                ui,
-                f,
-                (
-                    "No workspace swipe while open",
-                    "A horizontal four-finger swipe does nothing while the drawer is open.",
-                    "drawer_block_swipe",
-                ),
-                &mut c.drawer_block_swipe,
-                d.drawer_block_swipe,
-            );
-            seg_row(
-                ui,
-                f,
-                (
-                    "Swipe that opens it",
-                    "A vertical four-finger swipe; the other way closes. Needs the touchpad swipe.",
-                    "drawer_swipe",
-                ),
-                &mut c.drawer_swipe,
-                &d.drawer_swipe,
-                &[
-                    ("auto", "Opposite of the view"),
-                    ("down", "Down"),
-                    ("up", "Up"),
-                    ("off", "None"),
-                ],
-            );
+            if !f.on() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Its four-finger swipe is under").color(sub(ui)));
+                    go_gestures = ui.link("Gestures").clicked();
+                });
+            }
         });
         section(ui, f, "Wallpapers");
         path_row(
@@ -3139,49 +3190,31 @@ impl App {
             Pick::Folder,
             &walls,
         );
-        section(ui, f, "Memory");
-        toggle(
-            ui,
-            f,
-            ("Remember workspaces and launcher history", "After a restart, each monitor returns to its workspace and the launcher keeps its recent items.", "persist_state"),
-            &mut c.persist_state,
-            d.persist_state,
-        );
-        toggle(
-            ui,
-            f,
-            ("Remember layout per workspace", "After a restart, each workspace comes back with the layout you last switched it to, not the configured one.", "remember_layouts"),
-            &mut c.remember_layouts,
-            d.remember_layouts,
-        );
-        toggle(
-            ui,
-            f,
-            ("Remember window workspaces", "When Astur restarts, each window still open goes back to its workspace. Not after a reboot.", "remember_windows"),
-            &mut c.remember_windows,
-            d.remember_windows,
-        );
-        more(ui, f, "extras", |ui, f| {
-            text(
-                ui,
-                f,
-                ("Scratchpad command", "What starts the scratchpad, typed out: for an app with options, e.g. wt -p Ubuntu.", "scratchpad_command"),
-                &mut c.scratchpad_command,
-                &d.scratchpad_command,
-            );
-            text(
-                ui,
-                f,
-                ("Scratchpad window class", "The window's class name, or a pattern with * and ?. Empty: the first window that opens after the command.", "scratchpad_class"),
-                &mut c.scratchpad_class,
-                &d.scratchpad_class,
-            );
-        });
+        if scratch {
+            more(ui, f, "extras", |ui, f| {
+                text(
+                    ui,
+                    f,
+                    ("Scratchpad command", "What starts the scratchpad, typed out: for an app with options, e.g. wt -p Ubuntu.", "scratchpad_command"),
+                    &mut c.scratchpad_command,
+                    &d.scratchpad_command,
+                );
+                text(
+                    ui,
+                    f,
+                    ("Scratchpad window class", "The window's class name, or a pattern with * and ?. Empty: the first window that opens after the command.", "scratchpad_class"),
+                    &mut c.scratchpad_class,
+                    &d.scratchpad_class,
+                );
+            });
+        }
+        if go_gestures {
+            self.page = Page::Gestures;
+        }
     }
 
-    fn integrations(&mut self, ui: &mut Ui) {
+    fn yasb(&mut self, ui: &mut Ui) {
         let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
-        let mut go_bar = false;
         section(ui, f, "YASB");
         toggle(
             ui,
@@ -3234,7 +3267,9 @@ impl App {
                     }
                 });
                 ui.add_space(8.0);
-                ui.label(RichText::new("Set up YASB").family(semibold()));
+                egui::CollapsingHeader::new(RichText::new("Set up YASB").family(semibold()))
+                    .id_salt("yasb-setup")
+                    .show(ui, |ui| {
                 ui.label("1. Turn on YASB workspaces above.");
                 ui.label("2. Merge the widget YAML into YASB's config.yaml. If a widgets section already exists, add astur_workspaces inside it.");
                 ui.horizontal_wrapped(|ui| {
@@ -3252,15 +3287,17 @@ impl App {
                         egui::ScrollArea::horizontal().show(ui, |ui| ui.code(&yaml));
                     });
                 ui.label("3. Add astur_workspaces to your bar's widgets.left list. In that bar's window_flags, set windows_app_bar: true to reserve space for YASB.");
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("4. Reload YASB, then pick YASB on the");
-                    go_bar = ui.link("Status bar").clicked();
-                    ui.label("page.");
-                });
+                ui.label("4. Reload YASB, then pick YASB as the status bar above.");
                 ui.add_space(4.0);
                 ui.label(RichText::new("Uses YASB's GlazeWM workspace widget. GlazeWM itself must be stopped. Binding-mode and tiling-direction widgets are not supported.").color(sub(ui)));
+                    });
             });
         }
+    }
+
+    fn integrations(&mut self, ui: &mut Ui) {
+        let (c, d, f) = (&mut self.cfg, &self.def, &mut self.find);
+        let mut go_bar = false;
         section(ui, f, "Scripts");
         toggle(
             ui,
@@ -3289,6 +3326,13 @@ impl App {
                 d.ipc_allow_launch,
             );
         });
+        if !f.on() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("YASB settings are on the page").color(sub(ui)));
+                go_bar = ui.link("Status bar").clicked();
+            });
+        }
         if go_bar {
             self.page = Page::Bar;
         }
@@ -4258,6 +4302,119 @@ fn window_picker(ui: &mut Ui) -> Option<OpenWindow> {
     .response
     .on_hover_text("Choose one of the windows open right now");
     picked
+}
+
+fn scratchpad_rows(ui: &mut Ui, f: &mut Find, c: &mut Config, d: &Config, desc: &str) {
+    section(ui, f, "Scratchpad");
+    toggle(
+        ui,
+        f,
+        ("Scratchpad", desc, "scratchpad_enabled"),
+        &mut c.scratchpad_enabled,
+        d.scratchpad_enabled,
+    );
+    when(ui, f, c.scratchpad_enabled, |ui, f| {
+        let mut apps = APPS.get().map_or_else(Vec::new, |a| a.terminals.clone());
+        apps.push(Choice::new("Notepad", "notepad.exe"));
+        if choice_row(
+            ui,
+            f,
+            ("App", "The app that drops down.", "scratchpad_command"),
+            (&mut c.scratchpad_command, &d.scratchpad_command),
+            &apps,
+            Some(Pick::App),
+            "extras",
+        ) {
+            c.scratchpad_class = scratch_class(&c.scratchpad_command).to_string();
+        }
+        scratch_window_row(ui, f, c, d);
+    });
+}
+
+/// The drawer's apps: which windows go in, what starts each and when.
+fn drawer_table(
+    ui: &mut Ui,
+    f: &mut Find,
+    c: &mut Config,
+    rows: &mut Vec<DrawerRow>,
+    def: &[DrawerRow],
+) {
+    if table(
+        ui,
+        f,
+        ("Apps", "Windows of these apps go to the drawer by themselves. The command starts an app the drawer lacks.", "drawer_apps"),
+        rows,
+        def,
+        (
+            "+ Add app",
+            DrawerRow {
+                app: String::new(),
+                command: String::new(),
+                mode: "demand".into(),
+            },
+        ),
+        |ui, _, r| drawer_ui(ui, r),
+    ) {
+        fold_drawer(rows, c);
+    }
+}
+
+fn drawer_ui(ui: &mut Ui, r: &mut DrawerRow) -> Option<String> {
+    cell(ui, &mut r.app, "App, e.g. notepad.exe", 170.0)
+        .on_hover_text("The app's file name, or its window class. * and ? are wildcards.");
+    if let Some(w) = window_picker(ui) {
+        (r.app, r.command) = drawer_fields(&w, &r.command);
+    }
+    ui.end_row();
+    cell(
+        ui,
+        &mut r.command,
+        "Command that starts it (optional)",
+        300.0,
+    );
+    combo(
+        ui,
+        "mode",
+        &mut r.mode,
+        &[
+            ("demand", "Start with the drawer"),
+            ("startup", "Start with Astur"),
+            ("capture", "Never start it"),
+        ],
+        170.0,
+    );
+    drawer_check(r).err()
+}
+
+/// A drawer row's (match, command) for a picked window. A program that shows
+/// other apps' windows is matched by the window's class instead.
+fn drawer_fields(w: &OpenWindow, command: &str) -> (String, String) {
+    let exe = file_name(&w.exe);
+    let host = HOSTS.iter().any(|h| exe.eq_ignore_ascii_case(h));
+    if exe.is_empty() || host {
+        return (w.class.clone(), command.to_string());
+    }
+    (exe.to_string(), scratch_fields(w, command).0)
+}
+
+fn drawer_check(r: &DrawerRow) -> Result<String, String> {
+    let (app, command) = (r.app.trim(), r.command.trim());
+    if app.is_empty() {
+        return Err("Pick a window or type an app".into());
+    }
+    if [app, command]
+        .iter()
+        .any(|v| v.contains('|') || v.contains(";;"))
+    {
+        return Err("This can't contain | or ;;".into());
+    }
+    Ok(format!("{app}|{command}|{}", r.mode))
+}
+
+fn fold_drawer(rows: &[DrawerRow], c: &mut Config) {
+    if let Ok(v) = all(rows, drawer_check) {
+        c.drawer_apps = v.join(" ;; ");
+    }
 }
 
 /// How Astur knows the scratchpad's window: the first window its app opens,
@@ -5408,9 +5565,13 @@ fn caveat(k: MainKey) -> &'static str {
     }
 }
 
-/// The Astur key as one card per choice: what it means, and which Windows
-/// shortcuts it takes over with the shortcuts in use (counted on the other
-/// cards, listed on the chosen one). Returns the key clicked, if new.
+/// Whether the list of Astur keys is open, kept in egui's memory.
+fn key_list_id() -> egui::Id {
+    egui::Id::new("astur-key-list")
+}
+
+/// The Astur key in one line, so the shortcuts show first; the choices and
+/// what each takes from Windows open on demand.
 fn key_picker(ui: &mut Ui, f: &mut Find, c: &Config) -> Option<MainKey> {
     let mut picked = None;
     let meta = (
@@ -5420,52 +5581,80 @@ fn key_picker(ui: &mut Ui, f: &mut Find, c: &Config) -> Option<MainKey> {
     );
     let modified = c.main_key != MainKey::LAlt;
     if row_core(ui, f, meta, modified, true, |ui| {
-        for k in MainKey::ALL {
-            let on = k == c.main_key;
-            let (n, lines) = takeovers(c, k);
-            let (grey, warn) = (sub(ui), ui.visuals().warn_fg_color);
-            let stroke = if on {
-                Stroke::new(2.0_f32, accent(ui))
-            } else {
-                ui.visuals().widgets.noninteractive.bg_stroke
-            };
-            let mut radio = false;
-            let card = egui::Frame::new()
-                .stroke(stroke)
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let title = RichText::new(k.label()).family(semibold());
-                    radio = ui.radio(on, title).clicked();
-                    let small = |t: &str| RichText::new(t).small().color(grey);
-                    ui.label(small(k.description()));
-                    if !caveat(k).is_empty() {
-                        ui.label(small(caveat(k)));
-                    }
-                    if on && n > 0 {
-                        ui.label(small("Windows shortcuts it takes over:"));
-                        note_labels(ui, &lines);
-                    } else if n > 0 {
-                        let s = if n == 1 { "" } else { "s" };
-                        let text = format!("Takes over {n} Windows shortcut{s}");
-                        let all: Vec<&str> = lines.iter().map(|l| l.1.as_str()).collect();
-                        ui.label(RichText::new(text).small().color(warn))
-                            .on_hover_text(all.join("\n"));
-                    }
-                })
-                .response
-                .interact(Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if radio || card.clicked() {
-                picked = Some(k);
+        let mut open = ui
+            .data(|d| d.get_temp::<bool>(key_list_id()))
+            .unwrap_or(false);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(c.main_key.label()).family(semibold()));
+            let (n, lines) = takeovers(c, c.main_key);
+            if n > 0 {
+                let s = if n == 1 { "" } else { "s" };
+                let text = format!("Takes over {n} Windows shortcut{s}");
+                let all: Vec<&str> = lines.iter().map(|l| l.1.as_str()).collect();
+                ui.label(RichText::new(text).small().color(sub(ui)))
+                    .on_hover_text(all.join("\n"));
             }
-            ui.add_space(2.0);
+            let text = if open { "Close" } else { "Change\u{2026}" };
+            if ui.button(text).clicked() {
+                open = !open;
+                ui.data_mut(|d| d.insert_temp(key_list_id(), open));
+            }
+        });
+        if open {
+            picked = key_cards(ui, c);
         }
     }) {
         picked = Some(MainKey::LAlt);
     }
     picked.filter(|&k| k != c.main_key)
+}
+
+/// One card per Astur key; returns the one clicked.
+fn key_cards(ui: &mut Ui, c: &Config) -> Option<MainKey> {
+    let mut picked = None;
+    for k in MainKey::ALL {
+        let on = k == c.main_key;
+        let (n, lines) = takeovers(c, k);
+        let (grey, warn) = (sub(ui), ui.visuals().warn_fg_color);
+        let stroke = if on {
+            Stroke::new(2.0_f32, accent(ui))
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        };
+        let mut radio = false;
+        let card = egui::Frame::new()
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let title = RichText::new(k.label()).family(semibold());
+                radio = ui.radio(on, title).clicked();
+                let small = |t: &str| RichText::new(t).small().color(grey);
+                ui.label(small(k.description()));
+                if !caveat(k).is_empty() {
+                    ui.label(small(caveat(k)));
+                }
+                if on && n > 0 {
+                    ui.label(small("Windows shortcuts it takes over:"));
+                    note_labels(ui, &lines);
+                } else if n > 0 {
+                    let s = if n == 1 { "" } else { "s" };
+                    let text = format!("Takes over {n} Windows shortcut{s}");
+                    let all: Vec<&str> = lines.iter().map(|l| l.1.as_str()).collect();
+                    ui.label(RichText::new(text).small().color(warn))
+                        .on_hover_text(all.join("\n"));
+                }
+            })
+            .response
+            .interact(Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if radio || card.clicked() {
+            picked = Some(k);
+        }
+        ui.add_space(2.0);
+    }
+    picked
 }
 
 /// The shortcuts with no key of their own to set, as (keys, what they do,
@@ -6241,7 +6430,7 @@ fn action_info(name: &str) -> Option<&'static (&'static str, &'static str, Arg)>
 
 /// How a key name is shown: "`" for GRAVE, "Space" for SPACE.
 fn key_label(name: &str) -> String {
-    key_to_vk(name).map_or_else(|| name.trim().to_ascii_uppercase(), vk_to_key)
+    key_to_vk(name).map_or_else(|| name.trim().to_ascii_uppercase(), key_shown)
 }
 
 /// The conf name of a pressed key, if this slot can use it: what key_to_vk
@@ -10826,15 +11015,17 @@ mod sys {
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_CHAR};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
         FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
         FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible, LoadImageW, PostMessageW, GWL_EXSTYLE, GW_OWNER,
-        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, WM_SETICON,
+        EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadImageW,
+        PostMessageW, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, ICON_BIG, ICON_SMALL,
+        IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SW_RESTORE, WM_SETICON,
         WS_EX_TOOLWINDOW,
     };
 
@@ -11259,6 +11450,27 @@ mod sys {
     /// The app windows open now, front to back: visible, unowned, titled,
     /// not tool windows, not cloaked (a Store app's hidden frame), not this
     /// one's or the desktop's.
+    /// The character a punctuation key prints on the layout in use.
+    pub fn key_glyph(vk: u32) -> Option<char> {
+        // SAFETY: a lookup in the current keyboard layout. A dead key has the
+        // top bit set; the character is in the low ones.
+        let c = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) } & 0x7FFF_FFFF;
+        char::from_u32(c).filter(|c| !c.is_control() && !c.is_whitespace())
+    }
+
+    /// Bring the Settings window that is already open to the front.
+    pub fn focus_settings() {
+        // SAFETY: window lookups; a window gone meanwhile makes them fail.
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(None, w!("Astur Settings")) {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
     pub fn open_windows() -> Vec<OpenWindow> {
         unsafe extern "system" fn each(hwnd: HWND, list: LPARAM) -> BOOL {
             // SAFETY: `list` is the Vec below, alive for the enumeration.
@@ -11844,6 +12056,29 @@ mod tests {
         toggle_cycle(&mut two, "grid");
         toggle_cycle(&mut two, "mosaic");
         assert_eq!(cycle_list(&two), ["mosaic"], "the last one stays");
+    }
+
+    #[test]
+    fn drawer_apps_are_edited_as_rows() {
+        let mut c =
+            parse_text("drawer_apps = WindowsTerminal.exe|wt.exe ;; Notepad|notepad|startup\n");
+        let mut rows = Rows::from(&c).drawer;
+        assert_eq!(rows[0].mode, "demand");
+        assert_eq!(rows[1].mode, "startup");
+        // A row still being typed keeps the last good list.
+        rows.push(DrawerRow {
+            app: String::new(),
+            command: String::new(),
+            mode: "demand".into(),
+        });
+        let before = c.drawer_apps.clone();
+        fold_drawer(&rows, &mut c);
+        assert_eq!(c.drawer_apps, before);
+        rows[2].app = "calc.exe".into();
+        fold_drawer(&rows, &mut c);
+        assert_eq!(Rows::from(&c).drawer, rows);
+        rows[2].command = "a|b".into();
+        assert!(drawer_check(&rows[2]).is_err());
     }
 
     #[test]

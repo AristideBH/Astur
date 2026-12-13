@@ -6,7 +6,7 @@ GlazeWM process, helper script, or custom plugin is required.
 
 ## Setup
 
-In **Astur Settings > Integrations**, turn on **YASB workspaces** and choose the
+In **Astur Settings > Status bar**, turn on **YASB workspaces** and choose the
 port (changes apply as you make them): Astur serves its workspaces while you set
 YASB up. The same page can copy the server address, widget YAML with your port,
 and example CSS. Follow its YASB setup steps, then on the **Status bar** page set
