@@ -478,6 +478,10 @@ pub(super) enum Switcher {
     /// A vertical four-finger swipe (+1 down, -1 up): the client opens or
     /// closes its view.
     SwipeVertical(i32),
+    /// Where the fingers are in that swipe, in percent: the view follows them.
+    SwipeProgress(i32, u8),
+    /// That swipe was let go short of committing: the view goes back.
+    SwipeCancel(i32),
 }
 
 /// A client's view takes the four-finger swipes (`command swipe_capture on`).
@@ -493,6 +497,14 @@ pub(super) fn take_swipe(event: &super::touchpad::Event) -> bool {
         // Captured or not: it is how the client's view opens.
         super::touchpad::Event::Vertical(dir) => {
             switcher_key(Switcher::SwipeVertical(dir));
+            true
+        }
+        super::touchpad::Event::VerticalMove(dir, percent) => {
+            switcher_key(Switcher::SwipeProgress(dir, percent));
+            true
+        }
+        super::touchpad::Event::VerticalCancel(dir) => {
+            switcher_key(Switcher::SwipeCancel(dir));
             true
         }
         super::touchpad::Event::Start(dir) => {
@@ -532,6 +544,14 @@ pub(super) fn switcher_key(key: Switcher) {
     STATE.1.notify_one();
 }
 
+fn vertical_name(dir: i32) -> &'static str {
+    if dir > 0 {
+        "down"
+    } else {
+        "up"
+    }
+}
+
 fn switcher_message(key: Switcher) -> Message {
     let data = match key {
         Switcher::Press {
@@ -548,6 +568,14 @@ fn switcher_message(key: Switcher) -> Message {
         Switcher::SwipeVertical(dir) => {
             let action = if dir > 0 { "swipe_down" } else { "swipe_up" };
             json!({"eventType": "task_switcher", "action": action})
+        }
+        Switcher::SwipeProgress(dir, percent) => {
+            json!({"eventType": "task_switcher", "action": "swipe_progress",
+                "direction": vertical_name(dir), "progress": f64::from(percent) / 100.0})
+        }
+        Switcher::SwipeCancel(dir) => {
+            json!({"eventType": "task_switcher", "action": "swipe_cancel",
+                "direction": vertical_name(dir)})
         }
     };
     Message::Text(
@@ -1480,7 +1508,7 @@ mod tests {
                     .unwrap();
                 steps.recv().unwrap();
             }
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let event = socket.read().unwrap();
                 done.send(serde_json::from_str(event.to_text().unwrap()).unwrap())
                     .unwrap();
@@ -1508,11 +1536,17 @@ mod tests {
             }
         }
         server.send_switcher(&[Switcher::Swipe(-1), Switcher::SwipeVertical(1)]);
+        server.send_switcher(&[Switcher::SwipeProgress(-1, 42), Switcher::SwipeCancel(-1)]);
         let event = wait(&mut server);
         assert_eq!(event["data"]["eventType"], "task_switcher");
         assert_eq!(event["data"]["action"], "swipe");
         assert_eq!(event["data"]["direction"], -1);
         assert_eq!(wait(&mut server)["data"]["action"], "swipe_down");
+        let moved = wait(&mut server);
+        assert_eq!(moved["data"]["action"], "swipe_progress");
+        assert_eq!(moved["data"]["direction"], "up");
+        assert_eq!(moved["data"]["progress"], 0.42);
+        assert_eq!(wait(&mut server)["data"]["action"], "swipe_cancel");
         client.join().unwrap();
         let start = Instant::now();
         while server.captures_swipes() {

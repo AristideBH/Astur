@@ -220,6 +220,11 @@ A **vertical** four-finger swipe is sent on release, captured or not, as
 `{"eventType": "task_switcher", "action": "swipe_down"}` (or `"swipe_up"`); it
 switches nothing. The client picks which one opens its view.
 
+While the fingers move, `"action": "swipe_progress"` gives `"direction"`
+(`"down"` or `"up"`) and `"progress"` (0 to 1, from 0 with no jump), for a view
+that follows them. The release is then `swipe_down` / `swipe_up`, or
+`swipe_cancel` (with `"direction"`) when the view should go back.
+
 ## Win+Tab for the bar's own switcher
 
 Turn on **Win+Tab for the bar** (`yasb_win_tab = true`). A client sends

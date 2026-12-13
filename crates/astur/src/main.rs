@@ -13999,7 +13999,9 @@ fn on_swipe(event: touchpad::Event) {
         touchpad::Event::Start(dir) => Cmd::Swipe(dir),
         touchpad::Event::End(commit) => Cmd::SwipeEnd(commit),
         // Always the client's (`take_swipe`).
-        touchpad::Event::Vertical(_) => return,
+        touchpad::Event::Vertical(_)
+        | touchpad::Event::VerticalMove(..)
+        | touchpad::Event::VerticalCancel(_) => return,
     });
 }
 
