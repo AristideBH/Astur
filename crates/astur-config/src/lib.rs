@@ -5109,7 +5109,7 @@ pub fn grow_master_key(c: &Config) -> u32 {
         c.key_cycle_layout,
     ];
     let extra_on_o = c.extra_hotkeys.iter().any(|h| {
-        (h.action != "scratchpad" || c.scratchpad_enabled)
+        (h.action != "scratchpad" || c.scratchpad_enabled || c.drawer_enabled)
             && matches!(parse_chord(&h.chord, MainKey::Win),
                 Some((m, O)) if m == MOD_WIN || m == MOD_WIN | MOD_SHIFT)
     });
@@ -5136,7 +5136,7 @@ pub fn compile_keys(c: &Config) -> Keymap {
         k.put_loose(c, m, 0x20, (Launcher, 0), false);
     }
     for (i, h) in c.extra_hotkeys.iter().enumerate() {
-        if h.action == "scratchpad" && !c.scratchpad_enabled {
+        if h.action == "scratchpad" && !(c.scratchpad_enabled || c.drawer_enabled) {
             continue;
         }
         let act = (Extra, i as u16);
@@ -7176,5 +7176,23 @@ mod azerty_square_key {
             parse_chord("MOD+SHIFT+²", MainKey::Win).map(|c| c.1),
             Some(0xDE)
         );
+    }
+}
+
+#[cfg(test)]
+mod drawer_shortcut {
+    use super::*;
+
+    #[test]
+    fn the_drawer_alone_binds_the_scratchpad_shortcut() {
+        let mut c = Config {
+            drawer_enabled: true,
+            scratchpad_enabled: false,
+            ..Config::defaults()
+        };
+        c.extra_hotkeys = parse_hotkeys("MOD+²|scratchpad|");
+        let with = compile_keys(&c).binds.len();
+        c.drawer_enabled = false;
+        assert_eq!(compile_keys(&c).binds.len() + 1, with);
     }
 }

@@ -33506,7 +33506,7 @@ mod tests {
         }
         // compile_extra_hotkeys, then resolve_hotkey's find.
         for (index, def) in c.extra_hotkeys.iter().enumerate() {
-            if def.action == "scratchpad" && !c.scratchpad_enabled {
+            if def.action == "scratchpad" && !(c.scratchpad_enabled || c.drawer_enabled) {
                 continue;
             }
             let parts: Vec<&str> = def.chord.split('+').collect();

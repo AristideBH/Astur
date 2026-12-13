@@ -1408,7 +1408,7 @@ impl App {
             "shortcuts",
         );
         section(ui, f, "Custom shortcuts");
-        let scratch_off = !c.scratchpad_enabled;
+        let scratch_off = !(c.scratchpad_enabled || c.drawer_enabled);
         // The notes are about the list Astur has, which is the table's only
         // while every row in it could be written (fold_hotkeys).
         let extra_issues = if c.extra_hotkeys == m.rows.hotkeys {
