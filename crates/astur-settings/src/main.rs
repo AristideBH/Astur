@@ -3023,6 +3023,102 @@ impl App {
             }
             scratch_window_row(ui, f, c, d);
         });
+        section(ui, f, "Drawer");
+        toggle(
+            ui,
+            f,
+            ("Drawer", "Windows kept aside, shown together over the workspace with the rest dimmed. It takes the scratchpad's shortcut; add an extra hotkey for \"Put the window in the drawer or take it out\".", "drawer_enabled"),
+            &mut c.drawer_enabled,
+            d.drawer_enabled,
+        );
+        when(ui, f, c.drawer_enabled, |ui, f| {
+            text(
+                ui,
+                f,
+                ("Apps", "match|command|mode, with ;; between apps. match: an .exe name or a window class. mode: demand, capture or startup.", "drawer_apps"),
+                &mut c.drawer_apps,
+                &d.drawer_apps,
+            );
+            seg_row(
+                ui,
+                f,
+                (
+                    "Layout",
+                    "How its windows share the panel.",
+                    "drawer_layout",
+                ),
+                &mut c.drawer_layout,
+                &d.drawer_layout,
+                &[
+                    ("columns", "Columns"),
+                    ("rows", "Rows"),
+                    ("grid", "Grid"),
+                    ("dwindle", "Dwindle"),
+                    ("master_stack", "Main and stack"),
+                    ("monocle", "One at a time"),
+                ],
+            );
+            num(
+                ui,
+                f,
+                (
+                    "Panel size",
+                    "How much of the screen the drawer takes.",
+                    "drawer_size",
+                ),
+                &mut c.drawer_size,
+                d.drawer_size,
+                30..=100,
+                " %",
+            );
+            num(
+                ui,
+                f,
+                (
+                    "Dimming",
+                    "How dark the workspace gets behind it.",
+                    "drawer_dim",
+                ),
+                &mut c.drawer_dim,
+                d.drawer_dim,
+                0..=90,
+                " %",
+            );
+            toggle(
+                ui,
+                f,
+                (
+                    "Click outside closes",
+                    "A click on the dimmed background puts the drawer away.",
+                    "drawer_close_outside",
+                ),
+                &mut c.drawer_close_outside,
+                d.drawer_close_outside,
+            );
+            toggle(
+                ui,
+                f,
+                (
+                    "No workspace swipe while open",
+                    "A horizontal four-finger swipe does nothing while the drawer is open.",
+                    "drawer_block_swipe",
+                ),
+                &mut c.drawer_block_swipe,
+                d.drawer_block_swipe,
+            );
+            seg_row(
+                ui,
+                f,
+                (
+                    "Swipe that opens it",
+                    "A vertical four-finger swipe; the other way closes. Needs the touchpad swipe.",
+                    "drawer_swipe",
+                ),
+                &mut c.drawer_swipe,
+                &d.drawer_swipe,
+                &[("down", "Down"), ("up", "Up"), ("off", "None")],
+            );
+        });
         section(ui, f, "Wallpapers");
         path_row(
             ui,
@@ -6062,7 +6158,16 @@ const ACTIONS: &[(&str, &str, Arg)] = &[
     ("close", "Close the window", Arg::None),
     ("terminal", "Open the terminal", Arg::None),
     ("browser", "Open the browser", Arg::None),
-    ("scratchpad", "Show or hide the scratchpad", Arg::None),
+    (
+        "scratchpad",
+        "Show or hide the scratchpad or drawer",
+        Arg::None,
+    ),
+    (
+        "drawer_send",
+        "Put the window in the drawer or take it out",
+        Arg::None,
+    ),
     ("launcher", "Open the launcher", Arg::None),
     ("system_menu", "Open the power menu", Arg::None),
     ("reload", "Reload the config", Arg::None),
@@ -6953,6 +7058,14 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("scratchpad_enabled", b(c.scratchpad_enabled)),
         ("scratchpad_command", c.scratchpad_command.clone()),
         ("scratchpad_class", c.scratchpad_class.clone()),
+        ("drawer_enabled", b(c.drawer_enabled)),
+        ("drawer_apps", c.drawer_apps.clone()),
+        ("drawer_layout", c.drawer_layout.clone()),
+        ("drawer_size", c.drawer_size.to_string()),
+        ("drawer_dim", c.drawer_dim.to_string()),
+        ("drawer_close_outside", b(c.drawer_close_outside)),
+        ("drawer_block_swipe", b(c.drawer_block_swipe)),
+        ("drawer_swipe", c.drawer_swipe.clone()),
         ("clipboard_history", b(c.clipboard_history)),
         ("clipboard_limit", c.clipboard_limit.to_string()),
         ("clipboard_prefix", c.clipboard_prefix.clone()),
@@ -12434,7 +12547,7 @@ key_close_window = F4
         let focus = "  Alt+J  Focus the next window\n  Alt+Shift+J  Swap with the next window\n";
         assert!(sheet.contains(focus), "{sheet}");
         assert!(sheet.contains("  Alt+1  Workspace 1 (Web)"));
-        assert!(sheet.contains("  Alt+`  Show or hide the scratchpad\n"));
+        assert!(sheet.contains("  Alt+`  Show or hide the scratchpad or drawer\n"));
         assert!(
             !sheet.contains("Ctrl"),
             "Left Alt's Ctrl copies are listed once"

@@ -25,6 +25,7 @@ use std::sync::atomic::{
 use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
+mod drawer;
 mod layout;
 mod marker;
 mod touchpad;
@@ -3183,6 +3184,12 @@ enum Cmd {
     /// Not SetLayout("next"): that String would allocate on the hook path.
     CycleLayout(i8),
     ToggleScratchpad,
+    /// The drawer: close (a click outside), the focused window in or out, and
+    /// a vertical swipe following the fingers (opening, percent / commit).
+    DrawerClose,
+    DrawerSend,
+    DrawerDrag(bool, u8),
+    DrawerRelease(bool, bool),
     /// Config changed; apply live. true = full (an explicit reload redoes
     /// everything), false = only the groups that differ from mgr.cfg.
     Reload(Box<Config>, bool),
@@ -3277,6 +3284,10 @@ impl Cmd {
             Cmd::SetLayout(_) => "SetLayout",
             Cmd::CycleLayout(_) => "CycleLayout",
             Cmd::ToggleScratchpad => "ToggleScratchpad",
+            Cmd::DrawerClose => "DrawerClose",
+            Cmd::DrawerSend => "DrawerSend",
+            Cmd::DrawerDrag(..) => "DrawerDrag",
+            Cmd::DrawerRelease(..) => "DrawerRelease",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
             Cmd::AccentChanged => "AccentChanged",
@@ -7802,6 +7813,7 @@ unsafe fn ipc_dispatch(line: &str) -> String {
             push_cmd(Cmd::SetLayout(argument));
         }
         "scratchpad" => push_cmd(Cmd::ToggleScratchpad),
+        "drawer_send" => push_cmd(Cmd::DrawerSend),
         "terminal" => push_cmd(Cmd::LaunchTerminal),
         "browser" => push_cmd(Cmd::LaunchBrowser),
         "launcher" => open_launcher_popup(),
@@ -8282,6 +8294,7 @@ unsafe fn restore_all_windows() {
     while MGR_BUSY.load(Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    drawer::untop_all();
     let list = MANAGED.lock().unwrap().clone();
     restore_windows(&list);
     // Everything is visible again — nothing left for the crash-rescue pass.
@@ -10660,6 +10673,7 @@ fn wp_publish(monitors: &[Monitor], cfg: &Config, delay: std::time::Duration, re
         }
     }
     touchpad::set_enabled(cfg.touchpad_swipe);
+    drawer::configure(cfg);
     WALLPAPER_PREPARED.store(cfg.wallpaper_slide, Ordering::Relaxed);
     if cfg.wallpaper_slide {
         let sizes: Vec<(i32, i32)> = monitors
@@ -13991,6 +14005,10 @@ fn workspace_wallpaper(mgr: &Manager, mi: usize, wi: usize) -> &str {
 }
 
 fn on_swipe(event: touchpad::Event) {
+    // The drawer first, then a client's view.
+    if drawer::take_swipe(&event) {
+        return;
+    }
     // A client's own view is open: no switch, slide or bounce here.
     if yasb::take_swipe(&event) {
         return;
@@ -14059,10 +14077,11 @@ unsafe fn switch_monitor_workspace(mgr: &mut Manager, mi: usize, n: usize) {
     if mi >= mgr.monitors.len() {
         return;
     }
-    let old = mgr.monitors[mi].active;
-    if n == old || n >= mgr.monitors[mi].workspaces.len() {
+    if n == mgr.monitors[mi].active || n >= mgr.monitors[mi].workspaces.len() {
         return;
     }
+    drawer::close(mgr, false);
+    let old = mgr.monitors[mi].active;
     let mut probe = Probe::start("switch");
     probe.note(format_args!("mon={mi} ws={old}->{n}"));
     // Settle focus-follows-mouse from the START too, not only at the end: with
@@ -14601,6 +14620,9 @@ fn focused_index(ws: &Workspace) -> Option<usize> {
 /// focus_window would show it with SCRATCHPAD_HIDDEN still set (#22). Not
 /// once visible: an app that showed itself is an ordinary window again.
 fn scratch_hidden(h: isize) -> bool {
+    if drawer::hidden(h) {
+        return true;
+    }
     h != 0
         && h == SCRATCHPAD_HWND.load(Ordering::Relaxed)
         && SCRATCHPAD_HIDDEN.load(Ordering::Relaxed)
@@ -14649,6 +14671,9 @@ fn focus_step(ws: &Workspace, d: i32) -> Option<isize> {
 }
 
 unsafe fn toggle_scratchpad(mgr: &mut Manager) {
+    if mgr.cfg.drawer_enabled {
+        return drawer::toggle(mgr);
+    }
     if !mgr.cfg.scratchpad_enabled {
         return;
     }
@@ -14841,6 +14866,7 @@ unsafe fn run_action(mgr: &mut Manager, action: &str, argument: &str) {
             launch(argument);
         }
         "scratchpad" => toggle_scratchpad(mgr),
+        "drawer_send" => process(mgr, Cmd::DrawerSend),
         "launcher" => open_launcher_popup(),
         "system_menu" => open_system_popup(),
         "reload" => reload_config_now(),
@@ -15083,6 +15109,7 @@ unsafe fn untrack_window(mgr: &mut Manager, h: isize) {
         SCRATCHPAD_HIDDEN.store(false, Ordering::Relaxed);
     }
     unmark_hidden_by_us(h); // untracked -> marker would only go stale
+    drawer::left(mgr, h);
     let was_focus = mgr.focused().2 == h;
     if let Some((mi, wi, _)) = mgr.detach_window(h) {
         // Nothing places it from here on, and exit and crash rescue know only
@@ -15193,10 +15220,16 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                         wi = mgr.monitors[mi].active;
                         SCRATCHPAD_HWND.store(h, Ordering::Relaxed);
                     }
+                    let drawer_app = drawer::wants(&mgr.cfg, h);
+                    // Anything else opened from the drawer lands on the
+                    // workspace underneath, the drawer out of its way.
+                    if !drawer_app && event != EVENT_OBJECT_UNCLOAKED {
+                        drawer::close(mgr, false);
+                    }
                     let visible = wi == mgr.monitors[mi].active;
                     // On a scrolling monitor: a new column right of the
                     // focused one, scrolled into view.
-                    let floating = scratch || should_float(hwnd, rule);
+                    let floating = scratch || drawer_app || should_float(hwnd, rule);
                     // An uncloak retry (#16a) can adopt a window long after
                     // the user moved on to another one, which keeps the OS
                     // foreground and gets no new FOREGROUND event: tile it,
@@ -15250,6 +15283,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     // push was filtered out: catch it here. Later ones queue.
                     if !IsWindowVisible(hwnd).as_bool() {
                         untrack_window(mgr, h);
+                        return;
+                    }
+                    if drawer_app {
+                        drawer::adopt(mgr, h);
                         return;
                     }
                     if visible {
@@ -15321,7 +15358,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             // good (bench: 7 of 8 managed, once). Visible now = keep its slot.
             // The other order, a re-show landing during this untrack's own
             // retile, is covered in untrack_window.
-            if !IsWindowVisible(hwnd_from(h)).as_bool() {
+            if !IsWindowVisible(hwnd_from(h)).as_bool() && !drawer::hidden_by_drawer(h) {
                 untrack_window(mgr, h);
             }
         }
@@ -15359,6 +15396,11 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 // The app foregrounded its toggled-away scratchpad before (or
                 // without) showing it: a summon, so it shows and `focused`
                 // never holds a hidden window (#22).
+                if drawer::hidden(h) {
+                    drawer::open(mgr);
+                    return;
+                }
+                drawer::focused_elsewhere(mgr, h);
                 if scratch_hidden(h) {
                     toggle_scratchpad(mgr);
                     return;
@@ -15402,6 +15444,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         }
         Cmd::ActivateWindow(h) => {
             // A launcher list opened before the scratchpad went away.
+            if drawer::hidden(h) {
+                drawer::open(mgr);
+                return;
+            }
             if scratch_hidden(h) {
                 toggle_scratchpad(mgr);
                 return;
@@ -15497,6 +15543,18 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             set_workspace_layout(mgr, mgr.focused_mon, step);
         }
         Cmd::ToggleScratchpad => toggle_scratchpad(mgr),
+        Cmd::DrawerClose => drawer::close(mgr, true),
+        Cmd::DrawerSend => {
+            let fg = GetForegroundWindow().0 as isize;
+            let h = if mgr.locate(fg).is_some() {
+                fg
+            } else {
+                mgr.focused().2
+            };
+            drawer::send(mgr, h);
+        }
+        Cmd::DrawerDrag(opening, percent) => drawer::drag(mgr, opening, percent),
+        Cmd::DrawerRelease(opening, commit) => drawer::release(mgr, opening, commit),
         Cmd::Swipe(dir) => swipe_start(mgr, dir),
         Cmd::SwipeEnd(commit) => swipe_end(mgr, commit),
         Cmd::BarCycle(hmon, dir) => {
@@ -15534,6 +15592,11 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             {
                 toggle_scratchpad(mgr);
             }
+            if mgr.cfg.drawer_enabled && !cfg.drawer_enabled {
+                drawer::disband(mgr);
+            } else {
+                drawer::close(mgr, false);
+            }
             // Another app: let the old window go, so the next toggle starts
             // the new one instead of toggling the old.
             if new_app {
@@ -15545,6 +15608,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             let (slid, glided) = (slide_enabled(&mgr.cfg), glide_enabled(&mgr.cfg));
             let keep_layouts = !full && keeps_layout_switches(&mgr.cfg, &cfg);
             mgr.cfg = *cfg;
+            drawer::collect(mgr);
             // The file wins over runtime layout switches on every reload, as
             // it did while the layout was global (the diff above saw the
             // switch in mgr.cfg). Now the switch lives on the workspace
@@ -15895,7 +15959,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 retile_monitor(mgr, mi);
             }
         }
-        Cmd::RefreshMonitors => refresh_monitors(mgr),
+        Cmd::RefreshMonitors => {
+            drawer::close(mgr, false);
+            refresh_monitors(mgr);
+        }
         Cmd::RefreshWorkAreas => refresh_work_areas(mgr),
         Cmd::DragUnmaximize(h, r) => {
             // The hook predicted this rect; do the parts that can block here.
@@ -21821,6 +21888,10 @@ fn manager_loop(cfg: Config) {
         // hiding one of these windows meanwhile queues RemoveHidden only once
         // the window is managed (see the EVENT_OBJECT_HIDE arm).
         sync_managed(&m);
+        // Auto apps go back into the drawer, then the startup ones start.
+        drawer::configure(&m.cfg);
+        drawer::collect(&mut m);
+        drawer::launch_missing(&m.cfg, true);
         // Those sent back to a hidden workspace leave the screen.
         if m.cfg.remember_windows {
             normalize_visibility(&m);
@@ -28605,6 +28676,7 @@ fn main() {
         });
         spawn_named("wallslide-cover", wallslide::cover_thread);
         spawn_named("touchpad", || touchpad::run(on_swipe));
+        spawn_named("drawer", drawer::dim_thread);
         spawn_named("state", state_worker);
         spawn_named("mru", mru_worker);
         spawn_named("rescue", rescue_worker);

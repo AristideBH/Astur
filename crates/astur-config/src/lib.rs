@@ -148,6 +148,20 @@ pub struct Config {
     pub scratchpad_enabled: bool,
     pub scratchpad_command: String,
     pub scratchpad_class: String,
+    /// The drawer: windows kept aside, shown together over the workspace. On,
+    /// it takes the scratchpad's shortcut.
+    pub drawer_enabled: bool,
+    /// `match|command|demand|capture|startup` entries, `;;` between them.
+    pub drawer_apps: String,
+    pub drawer_layout: String,
+    /// Panel size and background dimming, percent.
+    pub drawer_size: i32,
+    pub drawer_dim: i32,
+    pub drawer_close_outside: bool,
+    /// Horizontal workspace swipes do nothing while the drawer is open.
+    pub drawer_block_swipe: bool,
+    /// The vertical four-finger swipe that opens it: `down`, `up` or `off`.
+    pub drawer_swipe: String,
     pub clipboard_history: bool,
     pub clipboard_limit: usize,
     pub clipboard_prefix: String,
@@ -1352,6 +1366,14 @@ impl Config {
             scratchpad_enabled: false,
             scratchpad_command: "wt.exe".to_string(),
             scratchpad_class: "CASCADIA_HOSTING_WINDOW_CLASS".to_string(),
+            drawer_enabled: false,
+            drawer_apps: String::new(),
+            drawer_layout: "columns".to_string(),
+            drawer_size: 80,
+            drawer_dim: 45,
+            drawer_close_outside: false,
+            drawer_block_swipe: true,
+            drawer_swipe: "down".to_string(),
             clipboard_history: false,
             clipboard_limit: 50,
             clipboard_prefix: ">".to_string(),
@@ -2077,6 +2099,22 @@ alt_tab_replacement = false
 scratchpad_enabled = false
 scratchpad_command = wt.exe
 scratchpad_class = CASCADIA_HOSTING_WINDOW_CLASS
+# The drawer: a few windows kept aside, shown together over the workspace with
+# the rest dimmed. Takes the scratchpad's shortcut; `drawer_send` (extra_hotkeys)
+# puts the focused window in or takes it out.
+drawer_enabled = false
+# match|command|mode, ` ;; ` between entries. match: an .exe name or a window
+# class. mode: demand (caught, started with the drawer), capture (caught only),
+# startup (also started with Astur).
+drawer_apps =
+# columns, rows, grid, dwindle, master_stack or monocle.
+drawer_layout = columns
+drawer_size = 80
+drawer_dim = 45
+drawer_close_outside = false
+drawer_block_swipe = true
+# Four-finger vertical swipe that opens it: down, up or off. The other way closes.
+drawer_swipe = down
 clipboard_history = false
 clipboard_limit = 50
 clipboard_prefix = >
@@ -2834,6 +2872,8 @@ const KEY_NAMES: &[(&str, u32)] = &[
     ("Semicolon", 0xBA),
     (";", 0xBA),
     ("Quote", 0xDE),
+    // The key left of 1 on a French AZERTY keyboard.
+    ("²", 0xDE),
     ("'", 0xDE),
     ("Comma", 0xBC),
     (",", 0xBC),
@@ -3552,6 +3592,22 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "scratchpad_enabled" => c.scratchpad_enabled = parse_bool(v),
             "scratchpad_command" => c.scratchpad_command = v.to_string(),
             "scratchpad_class" => c.scratchpad_class = v.to_string(),
+            "drawer_enabled" => c.drawer_enabled = parse_bool(v),
+            "drawer_apps" => c.drawer_apps = v.to_string(),
+            "drawer_layout" => c.drawer_layout = v.to_ascii_lowercase(),
+            "drawer_size" => {
+                if let Ok(n) = v.parse::<i32>() {
+                    c.drawer_size = n.clamp(30, 100)
+                }
+            }
+            "drawer_dim" => {
+                if let Ok(n) = v.parse::<i32>() {
+                    c.drawer_dim = n.clamp(0, 90)
+                }
+            }
+            "drawer_close_outside" => c.drawer_close_outside = parse_bool(v),
+            "drawer_block_swipe" => c.drawer_block_swipe = parse_bool(v),
+            "drawer_swipe" => c.drawer_swipe = v.to_ascii_lowercase(),
             "clipboard_history" => c.clipboard_history = parse_bool(v),
             "clipboard_limit" => {
                 if let Ok(n) = v.parse::<usize>() {
@@ -4142,6 +4198,14 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         scratchpad_enabled,
         scratchpad_command,
         scratchpad_class,
+        drawer_enabled,
+        drawer_apps,
+        drawer_layout,
+        drawer_size,
+        drawer_dim,
+        drawer_close_outside,
+        drawer_block_swipe,
+        drawer_swipe,
         clipboard_history,
         clipboard_limit,
         clipboard_prefix,
@@ -4340,6 +4404,8 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: system_menu_enabled, system_menu_width, system_power_items);
     diff!(live: system_setup_items, system_actions, alt_tab_replacement);
     diff!(live: scratchpad_enabled, scratchpad_command, scratchpad_class);
+    diff!(live: drawer_enabled, drawer_apps, drawer_layout, drawer_size, drawer_dim);
+    diff!(live: drawer_close_outside, drawer_block_swipe, drawer_swipe);
     diff!(live: clipboard_history, clipboard_limit, clipboard_prefix, emoji_picker);
     diff!(live: emoji_prefix, wallpaper_dir, workspace_wallpapers, ipc_enabled, ipc_pipe);
     diff!(live: ipc_allow_launch, foreground_lock_disable, async_window_pos);
@@ -7095,6 +7161,20 @@ focused_border = #xyz",
         assert_eq!(
             parse_text("custom_interval = 99999").bar_custom_interval,
             3600
+        );
+    }
+}
+
+#[cfg(test)]
+mod azerty_square_key {
+    use super::*;
+
+    #[test]
+    fn the_square_key_parses_with_the_main_key() {
+        assert_eq!(parse_chord("MOD+²", MainKey::Win).map(|c| c.1), Some(0xDE));
+        assert_eq!(
+            parse_chord("MOD+SHIFT+²", MainKey::Win).map(|c| c.1),
+            Some(0xDE)
         );
     }
 }

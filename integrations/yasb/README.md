@@ -206,6 +206,12 @@ no pointer move. Send it only when `query monitors` has `window_move: true`.
 `success` means queued; errors are `unknown window`, `unknown workspace` and
 `tiling is off`. `workspace_updated` follows.
 
+## The drawer
+
+`query monitors` has `drawer: true` while `drawer_enabled` is on. `command
+drawer add --container-id <id>` puts a window away in the drawer, `command
+drawer remove --container-id <id>` takes it out onto the workspace.
+
 ## Four-finger swipes for the bar's own view
 
 `query monitors` has `swipe_capture` (`true` while `touchpad_swipe` is on). A

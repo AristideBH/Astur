@@ -116,6 +116,11 @@ pub(super) enum Focus {
     /// A focus action asked with `--keep-cursor`: cursor_follows_focus does
     /// not move the pointer for it. For clicks and wheels on an external bar.
     KeepCursor(Box<Focus>),
+    /// Put a window in the drawer (`add`) or take it out.
+    Drawer {
+        window: isize,
+        add: bool,
+    },
     /// One client's declaration. The server keeps it; the manager sees only
     /// `Reserved`.
     Reserve(Reservation),
@@ -489,6 +494,11 @@ static SWIPE_CAPTURED: AtomicBool = AtomicBool::new(false);
 /// Direction of the swipe in progress that was taken, 0 = Astur's own.
 static SWIPE_TAKEN: AtomicI32 = AtomicI32::new(0);
 
+/// A client's view is up and takes the swipes.
+pub(super) fn swipe_captured() -> bool {
+    SWIPE_CAPTURED.load(Ordering::Relaxed)
+}
+
 /// Whether the touchpad's event belongs to the client, not to the
 /// workspaces. Decided when a swipe starts, so its end follows it; the step
 /// is sent when the fingers lift on a swipe that would have switched.
@@ -640,6 +650,8 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
     // the server off.
     let focus = match focus {
         Focus::Reserved(all) => return super::set_reserved(mgr, all),
+        Focus::Drawer { window, add: true } => return super::drawer::put_in(mgr, window),
+        Focus::Drawer { window, add: false } => return super::drawer::take_out(mgr, window),
         other => other,
     };
     if !mgr.cfg.workspace_server() || mgr.monitors.is_empty() {
@@ -647,7 +659,7 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
     }
     let target = match focus {
         Focus::KeepCursor(inner) => return keeping_cursor(mgr, |mgr| focus_workspace(mgr, *inner)),
-        Focus::Reserve(_) | Focus::Reserved(_) => None,
+        Focus::Reserve(_) | Focus::Reserved(_) | Focus::Drawer { .. } => None,
         Focus::Layout { target, layout } => return change_layout(mgr, target, &layout),
         Focus::Move {
             window,
@@ -767,6 +779,7 @@ fn dispatch(
         .map(|mut data| {
             data["task_switcher"] = SWITCHER_WANTED.load(Ordering::Relaxed).into();
             data["swipe_capture"] = super::touchpad::enabled().into();
+            data["drawer"] = super::drawer::enabled().into();
             data
         }),
         // Other names (YASB 3 adds window_managed, monitor_added and more) are
@@ -809,6 +822,18 @@ fn dispatch(
                     }
                 }
                 _ => Err("unknown workspace"),
+            }
+        }
+        ["command", "drawer", verb @ ("add" | "remove"), "--container-id", id] => {
+            match snapshot.window(id) {
+                Some(window) => {
+                    enqueue(Focus::Drawer {
+                        window,
+                        add: *verb == "add",
+                    });
+                    Ok(json!({}))
+                }
+                None => Err("unknown window"),
             }
         }
         // GlazeWM's form, with the window `id` from `query monitors`.
