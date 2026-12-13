@@ -1368,12 +1368,12 @@ impl Config {
             scratchpad_class: "CASCADIA_HOSTING_WINDOW_CLASS".to_string(),
             drawer_enabled: false,
             drawer_apps: String::new(),
-            drawer_layout: "columns".to_string(),
+            drawer_layout: "astur".to_string(),
             drawer_size: 80,
             drawer_dim: 45,
             drawer_close_outside: false,
             drawer_block_swipe: true,
-            drawer_swipe: "down".to_string(),
+            drawer_swipe: "auto".to_string(),
             clipboard_history: false,
             clipboard_limit: 50,
             clipboard_prefix: ">".to_string(),
@@ -2107,14 +2107,16 @@ drawer_enabled = false
 # class. mode: demand (caught, started with the drawer), capture (caught only),
 # startup (also started with Astur).
 drawer_apps =
-# columns, rows, grid, dwindle, master_stack or monocle.
-drawer_layout = columns
+# astur (the workspace's own layout), columns, rows, grid, dwindle, mosaic,
+# master_stack or monocle.
+drawer_layout = astur
 drawer_size = 80
 drawer_dim = 45
 drawer_close_outside = false
 drawer_block_swipe = true
-# Four-finger vertical swipe that opens it: down, up or off. The other way closes.
-drawer_swipe = down
+# Four-finger vertical swipe that opens it: auto (the other way than the bar's
+# workspace view), down, up or off. The other way closes.
+drawer_swipe = auto
 clipboard_history = false
 clipboard_limit = 50
 clipboard_prefix = >

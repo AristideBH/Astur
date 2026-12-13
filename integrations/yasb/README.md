@@ -213,6 +213,11 @@ drawer add --container-id <id>` puts a window away in the drawer, `command
 drawer remove --container-id <id>` takes it out onto the workspace. A listed window of the drawer (on screen while the
 drawer is open) has `drawer: true`; windows put away are not listed.
 
+A client says which way its workspace view opens with `command overview_swipe
+up|down|off`; `drawer_swipe = auto` then opens the drawer the other way. The
+drawer does not open while the view is up (`swipe_capture on`), and closes when
+the view opens.
+
 ## Four-finger swipes for the bar's own view
 
 `query monitors` has `swipe_capture` (`true` while `touchpad_swipe` is on). A

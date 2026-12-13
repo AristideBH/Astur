@@ -3050,10 +3050,12 @@ impl App {
                 &mut c.drawer_layout,
                 &d.drawer_layout,
                 &[
+                    ("astur", "Like the workspace"),
                     ("columns", "Columns"),
                     ("rows", "Rows"),
                     ("grid", "Grid"),
                     ("dwindle", "Dwindle"),
+                    ("mosaic", "Mosaic"),
                     ("master_stack", "Main and stack"),
                     ("monocle", "One at a time"),
                 ],
@@ -3116,7 +3118,12 @@ impl App {
                 ),
                 &mut c.drawer_swipe,
                 &d.drawer_swipe,
-                &[("down", "Down"), ("up", "Up"), ("off", "None")],
+                &[
+                    ("auto", "Opposite of the view"),
+                    ("down", "Down"),
+                    ("up", "Up"),
+                    ("off", "None"),
+                ],
             );
         });
         section(ui, f, "Wallpapers");

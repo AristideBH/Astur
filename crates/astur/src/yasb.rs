@@ -804,6 +804,14 @@ fn dispatch(
             *subscribed = true;
             Ok(json!({"subscriptionId": "astur-workspaces"}))
         }
+        ["command", "overview_swipe", way @ ("up" | "down" | "off")] => {
+            super::drawer::set_view_swipe(match *way {
+                "down" => 1,
+                "up" => -1,
+                _ => 0,
+            });
+            Ok(json!({}))
+        }
         // Kept on the peer by `Peer::tick`, so it ends with the connection.
         ["command", "swipe_capture", "on" | "off"] => Ok(json!({})),
         ["unsub", "astur-workspaces"] => {
@@ -1285,7 +1293,11 @@ pub(super) fn worker() {
             });
             let keys = std::mem::take(&mut *SWITCHER_KEYS.lock().unwrap());
             SWITCHER_LISTENERS.store(server.send_switcher(&keys), Ordering::Relaxed);
-            SWIPE_CAPTURED.store(server.captures_swipes(), Ordering::Relaxed);
+            let captured = server.captures_swipes();
+            // The view and the drawer never show together.
+            if !SWIPE_CAPTURED.swap(captured, Ordering::Relaxed) && captured {
+                super::push_cmd(Cmd::DrawerClose);
+            }
         }
         let state = STATE.0.lock().unwrap();
         // Model changes wake immediately. The short timeout services sockets;

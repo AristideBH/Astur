@@ -8,14 +8,21 @@
 use super::*;
 use std::sync::atomic::{AtomicU8, Ordering};
 use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
-use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, MA_NOACTIVATE, WM_MOUSEACTIVATE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HWND_NOTOPMOST, MA_NOACTIVATE, SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE,
+};
 
 /// Gesture and click settings, read off the hook and window threads.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static BLOCK_SWIPE: AtomicBool = AtomicBool::new(true);
 static CLOSE_OUTSIDE: AtomicBool = AtomicBool::new(false);
-/// The vertical swipe that opens: +1 down, -1 up, 0 none.
+/// The vertical swipe that opens: +1 down, -1 up, 0 none, AUTO.
 static SWIPE_DIR: AtomicI32 = AtomicI32::new(0);
+/// The way a client's workspace view opens (`command overview_swipe`), 0 = not
+/// told.
+static VIEW_DIR: AtomicI32 = AtomicI32::new(0);
+/// The other way than the view; down until a client says.
+const AUTO: i32 = 2;
 pub(super) static OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Whose the vertical swipe in progress is.
@@ -54,9 +61,29 @@ pub(super) fn configure(cfg: &Config) {
     let dir = match cfg.drawer_swipe.as_str() {
         "down" => 1,
         "up" => -1,
+        "auto" => AUTO,
         _ => 0,
     };
     SWIPE_DIR.store(dir, Ordering::Relaxed);
+}
+
+pub(super) fn set_view_swipe(dir: i32) {
+    VIEW_DIR.store(dir, Ordering::Relaxed);
+}
+
+fn swipe_dir() -> i32 {
+    opening_dir(
+        SWIPE_DIR.load(Ordering::Relaxed),
+        VIEW_DIR.load(Ordering::Relaxed),
+    )
+}
+
+fn opening_dir(set: i32, view: i32) -> i32 {
+    match set {
+        AUTO if view == 1 => -1,
+        AUTO => 1,
+        other => other,
+    }
 }
 
 pub(super) fn enabled() -> bool {
@@ -169,16 +196,23 @@ pub(super) fn panel(area: RECT, percent: i32) -> RECT {
     }
 }
 
-/// `n` windows laid out inside the panel with one of Astur's layouts. Those
-/// that need window sizes or a scrolling strip (mosaic, scrolling) fall back
-/// to columns.
-pub(super) fn arrange(layout: &str, area: RECT, n: usize, inner: i32) -> Vec<RECT> {
+/// `n` windows laid out inside the panel with one of Astur's layouts, `sizes`
+/// being their natural ones (mosaic). Scrolling and floating fall back to
+/// columns.
+pub(super) fn arrange(
+    layout: &str,
+    area: RECT,
+    n: usize,
+    inner: i32,
+    sizes: &[(i32, i32)],
+) -> Vec<RECT> {
     let out = match layout {
+        "mosaic" => layout::mosaic_layout(area, sizes, 0, inner),
         "rows" => layout::rows_layout(area, n, 0, inner),
         "grid" => layout::grid_layout(area, n, 0, inner),
         "monocle" => layout::monocle_layout(area, n, 0),
         "dwindle" => layout::dwindle_layout(area, n, 0, inner, &[]),
-        "master_stack" => layout::master_stack(area, n, 0.5, 0, inner),
+        "master" | "master_stack" => layout::master_stack(area, n, 0.5, 0, inner),
         _ => layout::columns_layout(area, n, 0, inner),
     };
     if out.len() == n {
@@ -194,11 +228,22 @@ unsafe fn enrol(mgr: &mut Manager, h: isize) {
         return;
     }
     MEMBERS.lock().unwrap().push(h);
+    unmaximize(h);
     if let Some((mi, wi)) = mgr.locate(h) {
         let ws = &mut mgr.monitors[mi].workspaces[wi];
         if !ws.floating.contains(&h) {
             ws.floating.push(h);
         }
+    }
+}
+
+/// A maximized window ignores its cell and covers the others.
+unsafe fn unmaximize(h: isize) {
+    let hwnd = hwnd_from(h);
+    if IsWindowVisible(hwnd).as_bool() && IsZoomed(hwnd).as_bool() {
+        SUPPRESS.store(true, Ordering::Relaxed);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SUPPRESS.store(false, Ordering::Relaxed);
     }
 }
 
@@ -296,7 +341,17 @@ pub(super) unsafe fn launch_missing(cfg: &Config, startup_only: bool) {
 fn rects_for(mgr: &Manager, mi: usize, list: &[isize]) -> Vec<(isize, RECT)> {
     let m = &mgr.monitors[mi];
     let area = panel(m.work_area, mgr.cfg.drawer_size);
-    let cells = arrange(&mgr.cfg.drawer_layout, area, list.len(), mgr.cfg.inner_gap);
+    // `astur`: the layout of the workspace underneath.
+    let layout = match mgr.cfg.drawer_layout.as_str() {
+        "astur" => mgr.layout(mi, m.active),
+        own => own,
+    };
+    let sizes = if layout == "mosaic" {
+        unsafe { mosaic_sizes(mgr, mi, list) }
+    } else {
+        Vec::new()
+    };
+    let cells = arrange(layout, area, list.len(), mgr.cfg.inner_gap, &sizes);
     list.iter().copied().zip(cells).collect()
 }
 
@@ -326,44 +381,42 @@ unsafe fn place(shown: &Shown, at: f64) {
 unsafe fn raise(mgr: &Manager, mi: usize, shown: &Shown) {
     let m = &mgr.monitors[mi];
     let bar = bar_box(mgr, m).1;
-    let mut after = if bar != 0 {
+    let under_bar = if bar != 0 {
         hwnd_from(bar)
     } else {
         HWND_TOPMOST
     };
     SUPPRESS.store(true, Ordering::Relaxed);
-    // The first of the list ends on top.
-    for &(h, _) in &shown.rects {
-        let hwnd = hwnd_from(h);
-        let _ = SetWindowPos(
-            hwnd,
-            after,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-        after = hwnd;
-    }
     let dim = hwnd_from(DIM.load(Ordering::Relaxed));
     let a = m.unreserved;
+    // Topmost first, or it would stay under the ordinary windows.
     let _ = SetWindowPos(
         dim,
-        after,
+        HWND_TOPMOST,
         a.left,
         a.top,
         a.right - a.left,
         a.bottom - a.top,
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let _ = SetWindowPos(dim, under_bar, 0, 0, 0, 0, flags);
+    // Each goes right under the bar, so the first of the list ends on top.
+    for &(h, _) in shown.rects.iter().rev() {
+        let _ = SetWindowPos(hwnd_from(h), under_bar, 0, 0, 0, 0, flags);
+    }
     SUPPRESS.store(false, Ordering::Relaxed);
 }
 
 /// Bring the windows onto the focused monitor's workspace and show them, still
 /// off screen.
 unsafe fn prepare(mgr: &mut Manager) -> bool {
-    if !mgr.cfg.drawer_enabled || OPEN.load(Ordering::Relaxed) || mgr.monitors.is_empty() {
+    // Never over a client's workspace view.
+    if !mgr.cfg.drawer_enabled
+        || OPEN.load(Ordering::Relaxed)
+        || mgr.monitors.is_empty()
+        || yasb::swipe_captured()
+    {
         return false;
     }
     collect(mgr);
@@ -390,7 +443,7 @@ unsafe fn prepare(mgr: &mut Manager) -> bool {
     let m = &mgr.monitors[mi];
     let rects = rects_for(mgr, mi, &list);
     let area = panel(m.work_area, mgr.cfg.drawer_size);
-    let from_top = SWIPE_DIR.load(Ordering::Relaxed) > 0;
+    let from_top = swipe_dir() > 0;
     let shown = Shown {
         monitor: m.hmon,
         travel: if from_top {
@@ -411,6 +464,10 @@ unsafe fn prepare(mgr: &mut Manager) -> bool {
         let _ = ShowWindow(hwnd_from(h), SW_SHOWNA);
     }
     SUPPRESS.store(false, Ordering::Relaxed);
+    for &(h, _) in &shown.rects {
+        unmaximize(h);
+    }
+    place(&shown, 0.0);
     raise(mgr, mi, &shown);
     *SHOWN.lock().unwrap() = Some(shown);
     true
@@ -556,10 +613,46 @@ unsafe fn relayout(mgr: &mut Manager) {
         .into_iter()
         .filter(|&h| IsWindow(hwnd_from(h)).as_bool() && !IsIconic(hwnd_from(h)).as_bool())
         .collect();
-    shown.rects = rects_for(mgr, mi, &list);
+    for &h in &list {
+        unmaximize(h);
+    }
+    let to = rects_for(mgr, mi, &list);
+    // Each glides from where it was, like a retile.
+    let from: Vec<RECT> = to
+        .iter()
+        .map(|&(h, r)| {
+            let old = shown.rects.iter().find(|&&(w, _)| w == h).map(|&(_, r)| r);
+            old.or_else(|| frame_bounds(hwnd_from(h))).unwrap_or(r)
+        })
+        .collect();
     shown.at = 1.0;
-    place(&shown, 1.0);
+    shown.rects = to.clone();
     raise(mgr, mi, &shown);
+    let ms = f64::from(mgr.cfg.animation_ms);
+    let start = Instant::now();
+    let animate = mgr.cfg.animations && ms > 0.0;
+    loop {
+        let t = start.elapsed().as_secs_f64() * 1000.0 / ms;
+        if !animate || t >= 1.0 {
+            break;
+        }
+        let k = ease_in_out_cubic(t);
+        for ((now, &(_, end)), begin) in shown.rects.iter_mut().zip(&to).zip(&from) {
+            let mix = |a: i32, b: i32| a + (f64::from(b - a) * k).round() as i32;
+            now.1 = RECT {
+                left: mix(begin.left, end.left),
+                top: mix(begin.top, end.top),
+                right: mix(begin.right, end.right),
+                bottom: mix(begin.bottom, end.bottom),
+            };
+        }
+        place(&shown, 1.0);
+        if DwmFlush().is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    }
+    shown.rects = to;
+    place(&shown, 1.0);
     *SHOWN.lock().unwrap() = Some(shown);
 }
 
@@ -709,7 +802,7 @@ pub(super) fn take_swipe(event: &touchpad::Event) -> bool {
             if whose == UNDECIDED {
                 whose = owner(
                     ENABLED.load(Ordering::Relaxed),
-                    SWIPE_DIR.load(Ordering::Relaxed),
+                    swipe_dir(),
                     OPEN.load(Ordering::Relaxed),
                     yasb::swipe_captured(),
                     dir,
@@ -845,11 +938,12 @@ mod tests {
             "master_stack",
             "mosaic",
         ] {
-            for cell in arrange(layout, p, 3, 10) {
+            let sizes = [(600, 400); 3];
+            for cell in arrange(layout, p, 3, 10, &sizes) {
                 assert!(cell.left >= p.left && cell.right <= p.right, "{layout}");
                 assert!(cell.top >= p.top && cell.bottom <= p.bottom, "{layout}");
             }
-            assert_eq!(arrange(layout, p, 3, 10).len(), 3, "{layout}");
+            assert_eq!(arrange(layout, p, 3, 10, &sizes).len(), 3, "{layout}");
         }
     }
 
@@ -863,5 +957,13 @@ mod tests {
         assert_eq!(owner(true, 1, true, false, 1), IGNORED);
         assert_eq!(owner(true, 0, false, false, 1), NOT_OURS);
         assert_eq!(owner(false, 1, false, false, 1), NOT_OURS);
+    }
+
+    #[test]
+    fn auto_is_the_other_way_than_the_view() {
+        assert_eq!(opening_dir(AUTO, 1), -1, "view down, drawer up");
+        assert_eq!(opening_dir(AUTO, -1), 1);
+        assert_eq!(opening_dir(AUTO, 0), 1, "not told");
+        assert_eq!(opening_dir(-1, -1), -1, "a set way stays");
     }
 }
