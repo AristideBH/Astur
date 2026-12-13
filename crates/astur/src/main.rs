@@ -13998,6 +13998,8 @@ fn on_swipe(event: touchpad::Event) {
     push_cmd(match event {
         touchpad::Event::Start(dir) => Cmd::Swipe(dir),
         touchpad::Event::End(commit) => Cmd::SwipeEnd(commit),
+        // Always the client's (`take_swipe`).
+        touchpad::Event::Vertical(_) => return,
     });
 }
 

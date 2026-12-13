@@ -30,6 +30,9 @@ pub enum Event {
     Start(i32),
     /// Released: whether the switch stays.
     End(bool),
+    /// A vertical swipe, on release, under the same commit rule: +1 down,
+    /// -1 up.
+    Vertical(i32),
 }
 
 /// Where the fingers are, shared with the slide that follows them.
@@ -80,6 +83,11 @@ pub struct Gesture {
     pub progress: f32,
     speed: f32,
     at: u64,
+    /// The vertical swipe under way (+1 down, -1 up, 0 none), with its own
+    /// travel, so that it never moves `progress`, which a slide may still be
+    /// reading.
+    vertical: i32,
+    vertical_progress: f32,
 }
 
 impl Gesture {
@@ -89,6 +97,15 @@ impl Gesture {
         self.spent = true;
         self.tracking = false;
         Event::End(commit)
+    }
+
+    fn finish_vertical(&mut self) -> Option<Event> {
+        let commit = self.vertical_progress >= COMMIT
+            || (self.speed >= FLICK && self.vertical_progress > 0.05);
+        let dir = std::mem::take(&mut self.vertical);
+        self.spent = true;
+        self.tracking = false;
+        commit.then_some(Event::Vertical(dir))
     }
 
     /// One complete touch frame at `now` (ms).
@@ -126,6 +143,21 @@ impl Gesture {
             self.progress = progress;
             return None;
         }
+        if self.vertical != 0 {
+            if count < 3 {
+                let event = self.finish_vertical();
+                self.spent = count > 0;
+                return event;
+            }
+            self.dy += my;
+            let progress = (self.vertical as f32 * self.dy / FULL).clamp(0.0, 1.0);
+            if dt > 0 {
+                let speed = (progress - self.vertical_progress) * 1000.0 / dt as f32;
+                self.speed = 0.5 * self.speed + 0.5 * speed;
+            }
+            self.vertical_progress = progress;
+            return None;
+        }
         if count == 0 {
             self.spent = false;
             self.tracking = false;
@@ -155,6 +187,13 @@ impl Gesture {
             return Some(Event::Start(self.dir));
         }
         if self.dy.abs() >= 3.0 * START {
+            // Clearly vertical (a pad's y grows toward the user).
+            if self.dy.abs() > 1.5 * self.dx.abs() {
+                self.vertical = if self.dy > 0.0 { 1 } else { -1 };
+                self.vertical_progress = (self.dy.abs() / FULL).min(1.0);
+                self.speed = 0.0;
+                return None;
+            }
             self.spent = true;
             self.tracking = false;
         }
@@ -164,6 +203,11 @@ impl Gesture {
     /// The touchpad went quiet mid-swipe.
     pub fn stall(&mut self) -> Option<Event> {
         self.last.clear();
+        if self.vertical != 0 {
+            let event = self.finish_vertical();
+            self.spent = false;
+            return event;
+        }
         (self.dir != 0).then(|| {
             let event = self.finish();
             self.spent = false;
@@ -312,6 +356,7 @@ fn publish(state: &mut State, event: Option<Event>) {
     match event {
         Event::Start(_) => ENDED.store(0, Ordering::Release),
         Event::End(commit) => ENDED.store(if commit { 1 } else { 2 }, Ordering::Release),
+        Event::Vertical(_) => {}
     }
     (state.sink)(event);
 }
@@ -480,17 +525,54 @@ mod tests {
     }
 
     #[test]
-    fn a_vertical_or_three_finger_swipe_is_ignored() {
+    fn a_three_finger_swipe_is_ignored() {
         let mut g = Gesture::default();
-        for i in 0..20 {
-            let y = 0.8 - i as f32 * 0.03;
-            assert_eq!(g.feed(&fingers(4, 0.3, y), i * 10), None);
-        }
-        assert_eq!(g.feed(&[], 300), None);
         for i in 0..20 {
             let x = 0.6 - i as f32 * 0.02;
             assert_eq!(g.feed(&fingers(3, x, 0.5), 400 + i * 10), None);
         }
+    }
+
+    /// Four fingers from (0.3, 0.2) moved by (`dx`, `dy`), then lifted.
+    fn drag(g: &mut Gesture, dx: f32, dy: f32, ms: u64) -> Vec<Event> {
+        let mut out = Vec::new();
+        for i in 0..=20 {
+            let t = i as f32 / 20.0;
+            out.extend(g.feed(&fingers(4, 0.3 + dx * t, 0.2 + dy * t), i * ms));
+        }
+        assert!(out.is_empty() || dy == 0.0, "nothing before the lift");
+        out.extend(g.feed(&[], 21 * ms));
+        out
+    }
+
+    #[test]
+    fn a_vertical_swipe_is_told_once_on_release() {
+        let mut g = Gesture::default();
+        assert_eq!(drag(&mut g, 0.02, -0.15, 20), [Event::Vertical(-1)]);
+        assert_eq!(drag(&mut g, 0.02, 0.5, 20), [Event::Vertical(1)]);
+        assert_eq!(g.progress, 0.0, "a slide's progress is left alone");
+        assert_eq!(g.feed(&[], 500), None);
+        // Once more, after every finger was up.
+        assert_eq!(drag(&mut g, 0.0, 0.4, 20), [Event::Vertical(1)]);
+    }
+
+    #[test]
+    fn a_slight_vertical_swipe_or_a_diagonal_says_nothing() {
+        for (dx, dy, ms) in [(0.0, -0.1, 100), (0.0, 0.1, 100), (0.3, 0.3, 20)] {
+            let mut g = Gesture::default();
+            let out = drag(&mut g, dx, dy, ms);
+            let told = out.iter().any(|e| matches!(e, Event::Vertical(_)));
+            assert!(!told, "{dx} {dy}: {out:?}");
+        }
+        // Drawn back up before the lift.
+        let mut g = Gesture::default();
+        for (i, y) in [0.2, 0.2, 0.35, 0.45, 0.3, 0.2, 0.2]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(g.feed(&fingers(4, 0.3, y), i as u64 * 100), None);
+        }
+        assert_eq!(g.feed(&[], 800), None);
     }
 
     #[test]

@@ -475,6 +475,9 @@ pub(super) enum Switcher {
     Cancel,
     /// A four-finger swipe taken by `swipe_capture`: +1 next, -1 previous.
     Swipe(i32),
+    /// A vertical four-finger swipe (+1 down, -1 up): the client opens or
+    /// closes its view.
+    SwipeVertical(i32),
 }
 
 /// A client's view takes the four-finger swipes (`command swipe_capture on`).
@@ -487,6 +490,11 @@ static SWIPE_TAKEN: AtomicI32 = AtomicI32::new(0);
 /// is sent when the fingers lift on a swipe that would have switched.
 pub(super) fn take_swipe(event: &super::touchpad::Event) -> bool {
     match *event {
+        // Captured or not: it is how the client's view opens.
+        super::touchpad::Event::Vertical(dir) => {
+            switcher_key(Switcher::SwipeVertical(dir));
+            true
+        }
         super::touchpad::Event::Start(dir) => {
             let taken = if SWIPE_CAPTURED.load(Ordering::Relaxed) {
                 dir
@@ -536,6 +544,10 @@ fn switcher_message(key: Switcher) -> Message {
         Switcher::Cancel => json!({"eventType": "task_switcher", "action": "cancel"}),
         Switcher::Swipe(direction) => {
             json!({"eventType": "task_switcher", "action": "swipe", "direction": direction})
+        }
+        Switcher::SwipeVertical(dir) => {
+            let action = if dir > 0 { "swipe_down" } else { "swipe_up" };
+            json!({"eventType": "task_switcher", "action": action})
         }
     };
     Message::Text(
@@ -1468,9 +1480,11 @@ mod tests {
                     .unwrap();
                 steps.recv().unwrap();
             }
-            let event = socket.read().unwrap();
-            done.send(serde_json::from_str(event.to_text().unwrap()).unwrap())
-                .unwrap();
+            for _ in 0..2 {
+                let event = socket.read().unwrap();
+                done.send(serde_json::from_str(event.to_text().unwrap()).unwrap())
+                    .unwrap();
+            }
             // Gone without "off", as a crashed bar.
         });
         let snapshot = Snapshot::from_manager(&manager(false));
@@ -1493,11 +1507,12 @@ mod tests {
                 panic!("client gone");
             }
         }
-        server.send_switcher(&[Switcher::Swipe(-1)]);
+        server.send_switcher(&[Switcher::Swipe(-1), Switcher::SwipeVertical(1)]);
         let event = wait(&mut server);
         assert_eq!(event["data"]["eventType"], "task_switcher");
         assert_eq!(event["data"]["action"], "swipe");
         assert_eq!(event["data"]["direction"], -1);
+        assert_eq!(wait(&mut server)["data"]["action"], "swipe_down");
         client.join().unwrap();
         let start = Instant::now();
         while server.captures_swipes() {

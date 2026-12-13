@@ -216,6 +216,10 @@ workspace: each one that would have switched is sent on release as
 `{"eventType": "task_switcher", "action": "swipe", "direction": 1}`
 (`1` next, `-1` previous).
 
+A **vertical** four-finger swipe is sent on release, captured or not, as
+`{"eventType": "task_switcher", "action": "swipe_down"}` (or `"swipe_up"`); it
+switches nothing. The client picks which one opens its view.
+
 ## Win+Tab for the bar's own switcher
 
 Turn on **Win+Tab for the bar** (`yasb_win_tab = true`). A client sends
