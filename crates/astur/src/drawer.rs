@@ -377,8 +377,8 @@ unsafe fn place(shown: &Shown, at: f64) {
     let _ = SetLayeredWindowAttributes(dim, COLORREF(0), alpha, LWA_ALPHA);
 }
 
-/// What the dim covers: the workspace, not the bar's strip, and never the
-/// whole monitor (a bar takes that for a fullscreen app and drops behind).
+/// What the dim covers with no bar to go under: the workspace, never the whole
+/// monitor (a bar takes that for a fullscreen app and drops behind).
 fn backdrop(work: RECT, full: RECT) -> RECT {
     let mut r = work;
     if r == full {
@@ -390,31 +390,35 @@ fn backdrop(work: RECT, full: RECT) -> RECT {
 /// Members on top (under the bar when there is one), the dim just under them.
 unsafe fn raise(mgr: &Manager, mi: usize, shown: &Shown) {
     let m = &mgr.monitors[mi];
-    let bar = bar_box(mgr, m).1;
-    // A bar that is not topmost would take what goes under it down with it.
-    let under_bar =
-        if bar != 0 && GetWindowLongW(hwnd_from(bar), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
-            hwnd_from(bar)
-        } else {
-            HWND_TOPMOST
-        };
+    let topmost = |h: HWND| GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+    // Under a topmost bar the dim reaches the screen's edges behind it, one
+    // pixel short of the monitor (glide_box). A bar that is not topmost would
+    // take what goes under it down: then the dim stops at its strip.
+    let (boxed, bar) = bar_box(mgr, m);
+    let (under_bar, a) = if bar != 0 && topmost(hwnd_from(bar)) {
+        (hwnd_from(bar), boxed)
+    } else {
+        (HWND_TOPMOST, backdrop(m.work_area, m.full))
+    };
     SUPPRESS.store(true, Ordering::Relaxed);
     let dim = hwnd_from(DIM.load(Ordering::Relaxed));
-    let a = backdrop(m.work_area, m.full);
-    // Topmost first, or it would stay under the ordinary windows. Windows
-    // ignores that for this window unless it is told "not topmost" just before.
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-    let _ = SetWindowPos(dim, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+    // Windows ignores "topmost" for this window unless it is told "not
+    // topmost" just before.
+    if !topmost(dim) {
+        let _ = SetWindowPos(dim, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(dim, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    }
+    // Shown and placed in one call, so no frame of it lands over the bar.
     let _ = SetWindowPos(
         dim,
-        HWND_TOPMOST,
+        under_bar,
         a.left,
         a.top,
         a.right - a.left,
         a.bottom - a.top,
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
-    let _ = SetWindowPos(dim, under_bar, 0, 0, 0, 0, flags);
     // Each goes right under the bar, so the first of the list ends on top.
     for &(h, _) in shown.rects.iter().rev() {
         let _ = SetWindowPos(hwnd_from(h), under_bar, 0, 0, 0, 0, flags);
