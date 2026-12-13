@@ -389,7 +389,10 @@ unsafe fn raise(mgr: &Manager, mi: usize, shown: &Shown) {
     SUPPRESS.store(true, Ordering::Relaxed);
     let dim = hwnd_from(DIM.load(Ordering::Relaxed));
     let a = m.unreserved;
-    // Topmost first, or it would stay under the ordinary windows.
+    // Topmost first, or it would stay under the ordinary windows. Windows
+    // ignores that for this window unless it is told "not topmost" just before.
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let _ = SetWindowPos(dim, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
     let _ = SetWindowPos(
         dim,
         HWND_TOPMOST,
@@ -399,7 +402,6 @@ unsafe fn raise(mgr: &Manager, mi: usize, shown: &Shown) {
         a.bottom - a.top,
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
     let _ = SetWindowPos(dim, under_bar, 0, 0, 0, 0, flags);
     // Each goes right under the bar, so the first of the list ends on top.
     for &(h, _) in shown.rects.iter().rev() {
