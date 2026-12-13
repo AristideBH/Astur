@@ -394,9 +394,9 @@ unsafe fn raise(mgr: &Manager, mi: usize, shown: &Shown) {
     // Under a topmost bar the dim reaches the screen's edges behind it, one
     // pixel short of the monitor (glide_box). A bar that is not topmost would
     // take what goes under it down: then the dim stops at its strip.
-    let (boxed, bar) = bar_box(mgr, m);
+    let bar = bar_box(mgr, m).1;
     let (under_bar, a) = if bar != 0 && topmost(hwnd_from(bar)) {
-        (hwnd_from(bar), boxed)
+        (hwnd_from(bar), glide_box(m.full, m.work_area))
     } else {
         (HWND_TOPMOST, backdrop(m.work_area, m.full))
     };
