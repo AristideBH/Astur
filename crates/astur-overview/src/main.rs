@@ -17,6 +17,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod drag_card;
 mod fake;
 mod files;
 mod flyout;
@@ -744,6 +745,11 @@ impl App {
         self.on_cross = false;
         self.leading = false;
         self.reveal_step(true, 0.0);
+        files::look(drag_card::Look {
+            dark: self.dark,
+            tint: self.settings.look.tint,
+            scale: self.scale,
+        });
         self.bar = None;
         if self.panel.is_some() {
             self.shoot_behind();
@@ -1733,6 +1739,9 @@ impl App {
         self.close_menu();
         self.files = (x, y);
         unsafe { raise_drag_image() };
+        let (glyph, text) = self.files_hint(x, y);
+        let waiting = glyph != drag_card::Glyph::Refused;
+        unsafe { drag_card::say(glyph, &text, waiting) };
         let grown = self.zoom.as_ref().filter(|z| !z.back).map(|z| z.space);
         let card = self.card_at(x, y);
         if let Some(space) = grown {
@@ -1793,6 +1802,43 @@ impl App {
             SetTimer(self.hwnd, TIMER_DWELL, 15, None);
         }
         self.show_over();
+    }
+
+    /// What files resting here do, as `files_at` and `dwelt` have it: a
+    /// release is refused everywhere, nothing is ever moved.
+    fn files_hint(&self, x: f32, y: f32) -> (drag_card::Glyph, String) {
+        use drag_card::Glyph;
+        let nothing = (Glyph::Refused, "Pas de d\u{e9}p\u{f4}t ici".to_string());
+        let Some(v) = self.view.as_ref() else {
+            return nothing;
+        };
+        let grown = self.zoom.as_ref().filter(|z| !z.back).map(|z| z.space);
+        let card = self.card_at(x, y);
+        let on_grown = grown.is_some() && card == grown;
+        let window = (on_grown || (grown.is_none() && self.panel.is_some()))
+            .then(|| self.item_at(x, y))
+            .flatten()
+            .and_then(|i| {
+                let item = v.list[i];
+                item.window.map(|w| &v.spaces[item.space].1.windows[w])
+            });
+        if let Some(window) = window {
+            let name = self
+                .apps
+                .get(&window.handle)
+                .map_or("la fen\u{ea}tre", String::as_str);
+            let name: String = name.chars().take(24).collect();
+            return (Glyph::Open, format!("Rester pour ouvrir {name}"));
+        }
+        let Some(space) = card.filter(|_| !on_grown) else {
+            return nothing;
+        };
+        let name = &v.spaces[space].1.name;
+        if self.panel.is_none() && self.has_windows(space) {
+            (Glyph::Grow, format!("Rester pour agrandir l'espace {name}"))
+        } else {
+            (Glyph::Workspace, format!("Rester pour aller \u{e0} l'espace {name}"))
+        }
     }
 
     /// Files gone from the view, or let go.
@@ -3726,6 +3772,7 @@ impl App {
         if self.panel.is_some() {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        drag_card::end();
         let _ = UnregisterHotKey(self.hwnd, ESCAPE_KEY);
         if let Some(edge) = &self.edge {
             edge.hide();

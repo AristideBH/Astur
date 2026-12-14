@@ -20,6 +20,13 @@ features = [
     "Win32_System_Registry",
     "Win32_System_SystemServices",
     "Foundation_Numerics",
+    # The card of dragged files (drag_card.rs).
+    "System",
+    "UI",
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
