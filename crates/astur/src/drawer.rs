@@ -12,7 +12,7 @@ use super::*;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_NOTOPMOST, MA_NOACTIVATE, SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE,
+    HWND_NOTOPMOST, MA_NOACTIVATE, SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGED,
 };
 
 /// Gesture and click settings, read off the hook and window threads.
