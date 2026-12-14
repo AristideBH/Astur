@@ -2203,6 +2203,7 @@ pub(super) fn dim_thread() {
                 return;
             };
             slot.store(hwnd.0 as isize, Ordering::Relaxed);
+            crate::drop_image::keep_over(hwnd);
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
