@@ -29,6 +29,7 @@ use signals::Signal;
 use std::cell::RefCell;
 use std::io::Write;
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
 use tungstenite::{Message, WebSocket};
 use windows::core::{w, Interface, HSTRING};
@@ -107,6 +108,27 @@ enum Event {
     /// Files held over the view.
     Files(f32, f32),
     FilesGone,
+    /// A button down on the desktop while a panel is open, in screen pixels.
+    Outside(f32, f32),
+}
+
+const WM_OUTSIDE: u32 = WM_APP + 7;
+static OUTSIDE_HOOK: AtomicIsize = AtomicIsize::new(0);
+static OUTSIDE_FOR: AtomicIsize = AtomicIsize::new(0);
+
+/// Sees every press while a panel is open: a bar takes no focus, so the panel
+/// is not told of a click on it, its see-through sides included. Nothing is
+/// eaten.
+unsafe extern "system" fn outside_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let msg = w.0 as u32;
+    if code == HC_ACTION as i32 && matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        let at = (*(l.0 as *const MSLLHOOKSTRUCT)).pt;
+        // Two signed halves, as a mouse message has them.
+        let l = ((at.y as u16 as u32) << 16) | at.x as u16 as u32;
+        let window = HWND(OUTSIDE_FOR.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+        let _ = PostMessageW(window, WM_OUTSIDE, WPARAM(0), LPARAM(l as isize));
+    }
+    CallNextHookEx(None, code, w, l)
 }
 
 thread_local! {
@@ -136,6 +158,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             _ => Event::Hotkey,
         }),
         signals::WM_SIGNAL => push(Event::Signals),
+        WM_OUTSIDE => push(Event::Outside(x, y)),
         files::WM_FILES => push(if w.0 != 0 {
             Event::Files(x, y)
         } else {
@@ -637,6 +660,7 @@ impl App {
             self.note("Windows refused the focus: the keys go elsewhere");
         }
         raise_drag_image();
+        self.watch_outside(self.panel.is_some());
         signals::say(&self.writer, "command swipe_capture on");
         self.phase = Phase::Opening(Instant::now());
         self.last_frame = None;
@@ -647,6 +671,23 @@ impl App {
     /// The bar's overshoot in pixels, as a share of the way the cards glide.
     fn over_by(&self) -> f32 {
         self.settings.spring * self.scale / (self.screen.w * 0.6).max(1.0)
+    }
+
+    fn watch_outside(&self, on: bool) {
+        unsafe {
+            let hook = OUTSIDE_HOOK.swap(0, Ordering::Relaxed);
+            if hook != 0 {
+                let _ = UnhookWindowsHookEx(HHOOK(hook as *mut core::ffi::c_void));
+            }
+            if on && !self.away {
+                OUTSIDE_FOR.store(self.hwnd.0 as isize, Ordering::Relaxed);
+                let module = GetModuleHandleW(None).unwrap_or_default();
+                match SetWindowsHookExW(WH_MOUSE_LL, Some(outside_hook), module, 0) {
+                    Ok(h) => OUTSIDE_HOOK.store(h.0 as isize, Ordering::Relaxed),
+                    Err(e) => self.note(&format!("clicks on the bar are not seen: {e}")),
+                }
+            }
+        }
     }
 
     fn away_by(&self) -> f32 {
@@ -1498,7 +1539,9 @@ impl App {
         self.rest = None;
         self.end_dwell();
         self.stay();
-        self.zoom_back();
+        if self.shown() {
+            self.zoom_back();
+        }
     }
 
     /// No way back pending.
@@ -3062,8 +3105,9 @@ impl App {
         self.closing_menu = None;
         self.show_over();
         self.end_dwell();
+        // A grown card and the dimmed ones leave as they are.
         self.stay();
-        self.zoom = None;
+        self.watch_outside(false);
         // Our own glide was the animation: the switch after it has none.
         let command = command.map(|c| {
             // A panel does not zoom: Astur's animation is the only one.
@@ -3073,12 +3117,39 @@ impl App {
                 c
             }
         });
+        let command = match command {
+            Some(c) if self.panel.is_none() && c.ends_with(" --instant") => {
+                self.land(&c);
+                None
+            }
+            c => c,
+        };
         self.phase = Phase::Closing(Instant::now(), command);
         self.last_frame = None;
         self.held = false;
         unsafe {
             self.label(false);
             self.show_rings(false);
+        }
+    }
+
+    /// Ask for the switch while the view still covers it, and take the
+    /// windows' new places: the glide out ends where they now are, a scrolled
+    /// plan included, and nothing moves after it.
+    fn land(&mut self, command: &str) {
+        self.note(&format!("sent: {command}"));
+        let _ = self.ask(command);
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        let now = self.workspaces();
+        let Some(v) = self.view.as_mut() else { return };
+        let space = &mut v.spaces[v.anchor].1;
+        let Some((_, there)) = now.iter().find(|(_, s)| s.name == space.name) else {
+            return;
+        };
+        for window in &mut space.windows {
+            if let Some(n) = there.windows.iter().find(|n| n.handle == window.handle) {
+                window.rect = n.rect;
+            }
         }
     }
 
@@ -3540,6 +3611,19 @@ impl App {
                     let from = self.wanted.unwrap_or(v.scroll);
                     self.wanted = Some((from - steps * card).clamp(0.0, most));
                     self.last_frame = None;
+                }
+            }
+            Event::Outside(x, y) if self.panel.is_some() => {
+                let (x, y) = (x - self.screen.x, y - self.screen.y);
+                let in_menu = self
+                    .menu
+                    .as_ref()
+                    .and_then(|m| self.menu_rect(m))
+                    .is_some_and(|r| r.has(x, y));
+                if !self.seen().has(x, y) && !in_menu {
+                    // The bar's button must not open it again.
+                    self.left_at = Some(Instant::now());
+                    self.send_away(None, None);
                 }
             }
             Event::Inactive if !keep => {
