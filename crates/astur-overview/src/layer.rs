@@ -44,6 +44,7 @@ pub unsafe fn draw(
     scale: f32,
     alpha: f32,
     dark: bool,
+    cross: Option<(Rect, bool)>,
 ) -> windows::core::Result<()> {
     let color = |r: f32, g: f32, b: f32, a: f32| D2D1_COLOR_F {
         r,
@@ -121,6 +122,47 @@ pub unsafe fn draw(
             );
         }
     }
+    // The close button, red under the pointer.
+    if let Some((r, hot)) = cross {
+        let r = r.moved(-origin.0, -origin.1);
+        let tone = if dark { 0.2 } else { 0.94 };
+        brush.SetColor(&if hot {
+            color(0.77, 0.17, 0.11, 1.0)
+        } else {
+            color(tone, tone, tone, 0.92)
+        });
+        target.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: r.x,
+                    top: r.y,
+                    right: r.x + r.w,
+                    bottom: r.y + r.h,
+                },
+                radiusX: 6.0 * scale,
+                radiusY: 6.0 * scale,
+            },
+            &brush,
+        );
+        let ink = if dark || hot { 1.0 } else { 0.1 };
+        brush.SetColor(&color(ink, ink, ink, 1.0));
+        let (a, b) = (r.w * 0.34, r.w * 0.66);
+        for (from, to) in [((a, a), (b, b)), ((b, a), (a, b))] {
+            target.DrawLine(
+                D2D_POINT_2F {
+                    x: r.x + from.0,
+                    y: r.y + from.1,
+                },
+                D2D_POINT_2F {
+                    x: r.x + to.0,
+                    y: r.y + to.1,
+                },
+                &brush,
+                1.3 * scale,
+                None,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -191,23 +233,28 @@ impl Layer {
         scale: f32,
         alpha: f32,
         dark: bool,
+        cross: Option<(Rect, bool)>,
     ) -> windows::core::Result<()> {
-        let Some(first) = chips.first() else {
+        let Some(first) = chips.first().map(|c| c.rect).or(cross.map(|c| c.0)) else {
             self.hide();
             return Ok(());
         };
-        let (mut l, mut t, mut r, mut b) = (first.rect.x, first.rect.y, 0.0f32, 0.0f32);
-        for c in chips {
-            l = l.min(c.rect.x);
-            t = t.min(c.rect.y);
-            r = r.max(c.rect.x + c.rect.w);
-            b = b.max(c.rect.y + c.rect.h);
+        let (mut l, mut t, mut r, mut b) = (first.x, first.y, 0.0f32, 0.0f32);
+        for rect in chips.iter().map(|c| c.rect).chain(cross.map(|c| c.0)) {
+            l = l.min(rect.x);
+            t = t.min(rect.y);
+            r = r.max(rect.x + rect.w);
+            b = b.max(rect.y + rect.h);
         }
         self.paint(
             Rect::new(l, t, r - l, b - t),
             at,
             alpha,
-            |target, origin| draw(target, write, format, chips, origin, scale, 1.0, dark),
+            |target, origin| {
+                draw(
+                    target, write, format, chips, origin, scale, 1.0, dark, cross,
+                )
+            },
         )
     }
 

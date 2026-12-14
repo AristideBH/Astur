@@ -98,7 +98,7 @@ fn plan(many: bool) -> Vec<(usize, i32, i32, i32, i32)> {
     plan
 }
 
-pub fn run(port: u16, out: Option<String>, many: bool) {
+pub fn run(port: u16, out: Option<String>, many: bool, two: bool) {
     let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else {
         return;
     };
@@ -166,7 +166,11 @@ pub fn run(port: u16, out: Option<String>, many: bool) {
                 };
                 let text = text.as_str();
                 let answer = if text == "query monitors" {
-                    monitors(&plan(many), &handles).to_string()
+                    let mut reply = monitors(&plan(many), &handles);
+                    if two {
+                        second_screen(&mut reply);
+                    }
+                    reply.to_string()
                 } else {
                     if let Some(path) = &out {
                         if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -237,4 +241,27 @@ fn monitors(plan: &[(usize, i32, i32, i32, i32)], handles: &[isize]) -> Value {
     json!({"messageType": "client_response", "success": true, "data": {"drawer": true, "claim_swipes": true, "layout_cycle": ["dwindle", "scrolling", "columns"], "monitors": [
         {"x": 0, "y": 0, "width": 3120, "height": 2080, "children": spaces}
     ]}})
+}
+
+/// The workspaces from the third on moved to a smaller screen on the right.
+fn second_screen(reply: &mut Value) {
+    let monitors = &mut reply["data"]["monitors"];
+    let Some(spaces) = monitors[0]["children"].as_array_mut() else {
+        return;
+    };
+    let mut moved = spaces.split_off(2);
+    for window in moved
+        .iter_mut()
+        .flat_map(|s| s["children"].as_array_mut().into_iter().flatten())
+    {
+        for (key, offset) in [("x", 3120), ("y", 0), ("width", 0), ("height", 0)] {
+            if let Some(n) = window["rect"][key].as_i64() {
+                window["rect"][key] = json!(n * 6 / 10 + offset);
+            }
+        }
+    }
+    let second = json!({"x": 3120, "y": 0, "width": 1920, "height": 1200, "children": moved});
+    if let Some(list) = monitors.as_array_mut() {
+        list.push(second);
+    }
 }

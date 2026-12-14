@@ -52,6 +52,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// The bar's glide time.
 const GLIDE_MS: f32 = 340.0;
 const HOTKEY: i32 = 1;
+/// The bar's keys for the view, forwards and backwards.
+const CHORD: i32 = 2;
+const TIMER_CHORD: usize = 5;
 /// "switch" mode: a Win+Tab let go before this shows no view.
 const QUICK_TAP_MS: u32 = 250;
 /// A window asked to close that is still there comes back after this.
@@ -78,6 +81,8 @@ enum Event {
     Wheel(f32),
     Inactive,
     Hotkey,
+    /// The bar's keys, 1 or -1.
+    Chord(isize),
     Signals,
     Timer(usize),
     /// Files held over the view.
@@ -105,7 +110,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_CAPTURECHANGED => push(Event::Lost),
         WM_MOUSEWHEEL => push(Event::Wheel(((w.0 >> 16) as u16 as i16) as f32 / 120.0)),
         WM_ACTIVATE if w.0 & 0xffff == 0 => push(Event::Inactive),
-        WM_HOTKEY => push(Event::Hotkey),
+        WM_HOTKEY => push(match w.0 as i32 {
+            CHORD => Event::Chord(1),
+            n if n == CHORD + 1 => Event::Chord(-1),
+            _ => Event::Hotkey,
+        }),
         signals::WM_SIGNAL => push(Event::Signals),
         files::WM_FILES => push(if w.0 != 0 {
             Event::Files(x, y)
@@ -251,6 +260,8 @@ struct App {
     /// Off screen drawing goes into this picture instead of the window.
     offscreen: Option<IWICBitmap>,
     render: bool,
+    /// Take the bar's picture even off screen (`--bar`).
+    bar_wanted: bool,
     brush: Option<ID2D1SolidColorBrush>,
     text: IDWriteTextFormat,
     centred: IDWriteTextFormat,
@@ -290,6 +301,13 @@ struct App {
     bar: Option<(ID2D1Bitmap, f32)>,
     bar_height: f32,
     dark: bool,
+    /// Where the pointer is, while it leads: a scrolled plan follows it.
+    pointer: Option<(f32, f32)>,
+    /// The pointer is on the close button.
+    on_cross: bool,
+    glyphs: std::collections::HashMap<&'static str, ID2D1PathGeometry>,
+    /// The scale the text formats were made for.
+    text_scale: f32,
     /// Where the row was left by the wheel or the pointer; None: it follows the choice.
     wanted: Option<f32>,
     /// Windows asked to close, and when to show them again if still there.
@@ -456,10 +474,12 @@ impl App {
         self.dwell = None;
         self.wanted = None;
         self.rest_pointer = None;
+        self.pointer = None;
+        self.on_cross = false;
         self.leading = false;
         self.reveal_step(true, 0.0);
         self.bar = None;
-        if !self.render && !self.away && !self.settings.keep_bar {
+        if (self.bar_wanted || (!self.render && !self.away)) && !self.settings.keep_bar {
             self.shoot_bar();
         }
         // Its first frame is drawn before it is seen.
@@ -682,6 +702,7 @@ impl App {
                     self.presses += 1;
                     self.leading = false;
                     self.wanted = None;
+                    self.pointer = None;
                     if let Some(v) = self.view.as_mut() {
                         v.chosen = model::step(v.list.len(), v.chosen, direction);
                     }
@@ -812,13 +833,31 @@ impl App {
         self.last_frame = None;
     }
 
+    /// The close button, at the top right of the chosen window.
+    fn cross(&self) -> Option<Rect> {
+        let v = self.view.as_ref()?;
+        let item = v.list[v.chosen];
+        let w = item.window?;
+        let (block, inner) = self.block_of(v, item.space, w);
+        let seen = block.shared(&inner);
+        let s = self.scale;
+        (self.settings.close_buttons && seen.w > 48.0 * s && seen.h > 26.0 * s).then(|| {
+            Rect::new(
+                seen.x + seen.w - 24.0 * s,
+                seen.y + 2.0 * s,
+                22.0 * s,
+                22.0 * s,
+            )
+        })
+    }
+
     /// The layout badge at the right of a card's header.
     fn badge(&self, frame: Rect, layout: &str) -> Option<Rect> {
         let s = self.scale;
         if !self.settings.badge || layout.is_empty() {
             return None;
         }
-        let w = (model::layout_name(layout).len() as f32 * 6.5 + 20.0) * s;
+        let w = (model::layout_name(layout).len() as f32 * 6.5 + 34.0) * s;
         Some(Rect::new(
             frame.x + frame.w - w - 6.0 * s,
             frame.y + 6.0 * s,
@@ -919,6 +958,7 @@ impl App {
                 .map(|v| v.spaces[menu.space].1.layout.clone())
                 .unwrap_or_default();
             let text = &self.text;
+            let glyphs = &self.glyphs;
             let _ = unsafe {
                 over.paint(r, at, 1.0, |target, origin| {
                     let r = r.moved(-origin.0, -origin.1);
@@ -941,7 +981,10 @@ impl App {
                             tone(1.0, 0.11, 0.95)
                         });
                         let wide: Vec<u16> = model::layout_name(name).encode_utf16().collect();
-                        let room = Rect::new(row.x + 10.0 * s, row.y + 3.0 * s, row.w, 18.0 * s);
+                        if let Some(g) = glyphs.get(name.as_str()) {
+                            symbol(target, g, &brush, row.x + 6.0 * s, row.y + 6.0 * s, s);
+                        }
+                        let room = Rect::new(row.x + 22.0 * s, row.y + 3.0 * s, row.w, 18.0 * s);
                         target.DrawText(
                             &wide,
                             text,
@@ -1067,6 +1110,63 @@ impl App {
         }
     }
 
+    /// The bar's keys pressed: opens, then steps, as its own view does.
+    unsafe fn chord(&mut self, direction: isize) {
+        if self.shown() {
+            self.presses += 1;
+            self.pointer = None;
+            self.wanted = None;
+            if let Some(v) = self.view.as_mut() {
+                v.chosen = model::step(v.list.len(), v.chosen, direction);
+            }
+            self.last_frame = None;
+            self.note_choice("stepped");
+            return;
+        }
+        self.presses = 1;
+        self.held = self.open(direction, 0);
+        if self.held {
+            SetTimer(self.hwnd, TIMER_CHORD, 30, None);
+        }
+    }
+
+    /// Letting go of Ctrl and Win ends them.
+    unsafe fn chord_released(&mut self) {
+        let down = |key: VIRTUAL_KEY| GetAsyncKeyState(i32::from(key.0)) < 0;
+        if down(VK_CONTROL) || down(VK_LWIN) || down(VK_RWIN) || down(VK_MENU) {
+            return;
+        }
+        let _ = KillTimer(self.hwnd, TIMER_CHORD);
+        if std::mem::take(&mut self.held)
+            && self.shown()
+            && model::releases(&self.settings.release, self.presses)
+        {
+            self.go();
+        }
+    }
+
+    /// The bar's keys for ourselves, where nothing else holds them.
+    unsafe fn take_chord(&mut self) {
+        self.read_settings();
+        let Some((mods, key)) = model::chord(&self.settings.hotkey) else {
+            return;
+        };
+        let mods = HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT;
+        let taken = RegisterHotKey(self.hwnd, CHORD, mods, key).is_ok();
+        if taken && mods.0 & MOD_SHIFT.0 == 0 {
+            let _ = RegisterHotKey(self.hwnd, CHORD + 1, mods | MOD_SHIFT, key);
+        }
+        self.note(&format!(
+            "{}: {}",
+            self.settings.hotkey,
+            if taken {
+                "ours"
+            } else {
+                "held by another program"
+            }
+        ));
+    }
+
     /// The thumbnails' labels, in the view's pixels.
     fn chips<'a>(&self, v: &'a View) -> Vec<layer::Chip<'a>> {
         let screen = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
@@ -1112,6 +1212,11 @@ impl App {
             Some(v) if still => {
                 let stamp: Vec<u32> = std::iter::once(v.scroll)
                     .chain(v.slides.iter().copied())
+                    // The cross goes with the choice.
+                    .chain(
+                        self.cross()
+                            .map(|c| c.x + c.y * 7.0 + f32::from(self.on_cross)),
+                    )
                     .map(f32::to_bits)
                     .collect();
                 let since = match &self.labelled {
@@ -1137,6 +1242,7 @@ impl App {
                         self.scale,
                         if seen { 1.0 } else { 0.0 },
                         self.dark,
+                        self.cross().map(|c| (c, self.on_cross)),
                     );
                     let ms = drawing.elapsed().as_secs_f32() * 1000.0;
                     self.timing.labels_ms.push(ms);
@@ -1170,6 +1276,16 @@ impl App {
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         self.scale = dx as f32 / 96.0;
+        if self.scale != self.text_scale {
+            // A screen of another scale: the text follows.
+            if let (Ok(text), Ok(centred)) = (
+                text_format(&self.write, self.scale, false),
+                text_format(&self.write, self.scale, true),
+            ) {
+                (self.text, self.centred) = (text, centred);
+                self.text_scale = self.scale;
+            }
+        }
         // The bar: a wide, short window at the top that lies over everything.
         let mut bar = 0.0f32;
         at.y = monitor.y as i32 + 2;
@@ -1394,6 +1510,7 @@ impl App {
         let inner = card.inner.moved(v.origin.0 - v.scroll, v.origin.1);
         let w = &s.windows[window];
         let block = match model::block(w, *area, inner, self.scale) {
+            Some(b) if s.layout == "scrolling_vertical" => b.moved(0.0, -v.slides[space]),
             Some(b) => b.moved(-v.slides[space], 0.0),
             None => {
                 // Minimised: a small square in the row at the foot of the box.
@@ -1433,15 +1550,37 @@ impl App {
         } else if card.frame.x + card.frame.w + peek > scroll + view_w {
             scroll = (card.frame.x + card.frame.w + peek - view_w).min(most);
         }
-        let mut slides = vec![0.0; v.spaces.len()];
-        if let Some(w) = item.window {
-            let (area, s) = &v.spaces[item.space];
-            if s.layout == "scrolling" {
-                if let Some(b) = model::block(&s.windows[w], *area, card.inner, scale) {
-                    slides[item.space] = model::slide(b, card.inner);
+        // A scrolled plan goes where the pointer is across it, else shows the
+        // choice.
+        let slides: Vec<f32> = v
+            .spaces
+            .iter()
+            .zip(&v.cards)
+            .enumerate()
+            .map(|(space, ((area, s), card))| {
+                let upright = s.layout == "scrolling_vertical";
+                if !upright && s.layout != "scrolling" {
+                    return 0.0;
                 }
-            }
-        }
+                let turn = |r: Rect| if upright { model::flip(r) } else { r };
+                let inner = turn(card.inner);
+                let of = |w: &model::Window| model::block(w, *area, card.inner, scale).map(turn);
+                let shown = card.inner.moved(v.origin.0 - v.scroll, v.origin.1);
+                if let Some((x, y)) = self.pointer.filter(|p| shown.has(p.0, p.1)) {
+                    let blocks: Vec<Rect> = s.windows.iter().filter_map(of).collect();
+                    let shown = turn(shown);
+                    let along = if upright { y } else { x };
+                    return model::slide_at(
+                        (along - shown.x) / shown.w.max(1.0),
+                        &model::stops(&blocks, inner),
+                    );
+                }
+                item.window
+                    .filter(|_| item.space == space)
+                    .and_then(|w| of(&s.windows[w]))
+                    .map_or(0.0, |b| model::slide(b, inner))
+            })
+            .collect();
         let k = if at_once {
             1.0
         } else {
@@ -1553,7 +1692,24 @@ impl App {
                 }
                 continue;
             }
-            let radius = 17.0 * s;
+            // The cards follow the view's corner, the boxes the cards'.
+            let corner = (self.settings.radius - 6.0).max(4.0);
+            let radius = corner * s;
+            // A line where the next screen's workspaces begin.
+            if at > 0 && v.spaces[at - 1].0 != v.spaces[at].0 {
+                brush.SetColor(&white(0.16 * alpha));
+                let x = frame.x - 3.0 * s;
+                target.DrawLine(
+                    D2D_POINT_2F { x, y: frame.y },
+                    D2D_POINT_2F {
+                        x,
+                        y: frame.y + frame.h,
+                    },
+                    &brush,
+                    s,
+                    None,
+                );
+            }
             if at == chosen.space {
                 fill(frame, radius, white(0.07 * alpha));
                 line(frame, radius, s, white(0.09 * alpha));
@@ -1582,10 +1738,14 @@ impl App {
                 ink(0.95 * alpha),
             );
             if let Some(b) = badge {
-                fill(b, 11.0 * s, white(0.08 * alpha));
+                fill(b, (corner - 6.0).clamp(4.0, 11.0) * s, white(0.08 * alpha));
+                if let Some(g) = self.glyphs.get(space.layout.as_str()) {
+                    brush.SetColor(&D2D1_COLOR_F { a: alpha, ..accent });
+                    symbol(&target, g, &brush, b.x + 8.0 * s, b.y + 6.0 * s, s);
+                }
                 write(
                     &model::layout_name(&space.layout),
-                    Rect::new(b.x, b.y + 3.0 * s, b.w, 18.0 * s),
+                    Rect::new(b.x + 14.0 * s, b.y + 3.0 * s, b.w - 14.0 * s, 18.0 * s),
                     &self.centred,
                     ink(0.95 * alpha),
                 );
@@ -1611,8 +1771,8 @@ impl App {
                     ink(0.8 * alpha),
                 );
             }
-            fill(inner, 11.0 * s, white(0.03 * alpha));
-            line(inner, 11.0 * s, s, white(0.07 * alpha));
+            fill(inner, (corner - 6.0).max(4.0) * s, white(0.03 * alpha));
+            line(inner, (corner - 6.0).max(4.0) * s, s, white(0.07 * alpha));
             if space.focused {
                 fill(
                     Rect::new(
@@ -1690,7 +1850,7 @@ impl App {
                         if visible.w <= 1.0 || visible.h <= 1.0 {
                             continue;
                         }
-                        fill(visible, 9.0 * s, surface(0.88 * alpha));
+                        fill(visible, (corner - 8.0).max(4.0) * s, surface(0.88 * alpha));
                         let side = (32.0 * s)
                             .min(visible.w - 6.0)
                             .min(visible.h - 6.0)
@@ -1760,6 +1920,7 @@ impl App {
                 s,
                 1.0,
                 dark,
+                self.cross().map(|c| (c, false)),
             );
         }
         let drawn = drawing.elapsed().as_secs_f32() * 1000.0;
@@ -2064,6 +2225,14 @@ impl App {
                 self.end_dwell();
                 return;
             }
+            Event::Chord(direction) => {
+                unsafe { self.chord(direction) }
+                return;
+            }
+            Event::Timer(TIMER_CHORD) => {
+                unsafe { self.chord_released() }
+                return;
+            }
             _ => {}
         }
         if self.view.is_none() || matches!(self.phase, Phase::Closing(..)) {
@@ -2073,7 +2242,8 @@ impl App {
             Event::Key(key) => self.key(key),
             Event::Files(x, y) => self.files_at(x, y),
             Event::Down(x, y) => {
-                if self.menu.is_none() && self.badge_at(x, y).is_none() {
+                let on_cross = self.cross().is_some_and(|c| c.has(x, y));
+                if self.menu.is_none() && self.badge_at(x, y).is_none() && !on_cross {
                     self.press(x, y);
                 }
             }
@@ -2109,6 +2279,12 @@ impl App {
                 // A pointer lying still takes nothing from the keys.
                 let rest = *self.rest_pointer.get_or_insert((x, y));
                 if (x - rest.0).abs() + (y - rest.1).abs() > 3.0 {
+                    self.pointer = Some((x, y));
+                    self.on_cross = self.cross().is_some_and(|c| c.has(x, y));
+                    self.last_frame = None;
+                    if self.on_cross {
+                        return;
+                    }
                     if let (Some(i), Some(v)) = (self.item_at(x, y), self.view.as_mut()) {
                         v.chosen = i;
                         self.leading = true;
@@ -2130,6 +2306,11 @@ impl App {
                         self.open_menu(space);
                         return;
                     }
+                }
+                if self.grab.is_none() && self.cross().is_some_and(|c| c.has(x, y)) {
+                    self.wanted = self.view.as_ref().map(|v| v.scroll);
+                    unsafe { self.close_chosen() }
+                    return;
                 }
                 self.drag(x, y);
                 let grab = self.grab.take();
@@ -2203,6 +2384,7 @@ impl App {
             return;
         }
         self.wanted = None;
+        self.pointer = None;
         if key == VK_ESCAPE {
             self.send_away(None, None);
             return;
@@ -2397,6 +2579,90 @@ unsafe fn cloak(h: HWND, on: bool) {
     );
 }
 
+/// A layout's symbol, ten by ten at (x, y).
+unsafe fn symbol(
+    target: &ID2D1RenderTarget,
+    path: &ID2D1PathGeometry,
+    brush: &ID2D1SolidColorBrush,
+    x: f32,
+    y: f32,
+    scale: f32,
+) {
+    target.SetTransform(&Matrix3x2 {
+        M11: scale,
+        M12: 0.0,
+        M21: 0.0,
+        M22: scale,
+        M31: x,
+        M32: y,
+    });
+    target.FillGeometry(path, brush, None);
+    target.SetTransform(&Matrix3x2::identity());
+}
+
+fn symbols(factory: &ID2D1Factory) -> std::collections::HashMap<&'static str, ID2D1PathGeometry> {
+    let point = |x: f32, y: f32| D2D_POINT_2F { x, y };
+    let build = |text: &str| -> windows::core::Result<ID2D1PathGeometry> {
+        unsafe {
+            let path = factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+            for segment in model::path(text) {
+                match segment {
+                    model::Segment::Move(x, y) => {
+                        sink.BeginFigure(point(x, y), D2D1_FIGURE_BEGIN_FILLED)
+                    }
+                    model::Segment::Line(x, y) => sink.AddLine(point(x, y)),
+                    model::Segment::Cubic(n) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: point(n[0], n[1]),
+                        point2: point(n[2], n[3]),
+                        point3: point(n[4], n[5]),
+                    }),
+                    model::Segment::Close => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
+                }
+            }
+            sink.Close()?;
+            Ok(path)
+        }
+    };
+    [
+        "dwindle",
+        "master",
+        "columns",
+        "rows",
+        "grid",
+        "monocle",
+        "scrolling",
+        "scrolling_vertical",
+        "mosaic",
+        "floating",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, build(model::glyph(name)?).ok()?)))
+    .collect()
+}
+
+unsafe fn text_format(
+    write: &IDWriteFactory,
+    scale: f32,
+    centred: bool,
+) -> windows::core::Result<IDWriteTextFormat> {
+    let f = write.CreateTextFormat(
+        w!("Segoe UI"),
+        None,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        12.0 * scale,
+        w!(""),
+    )?;
+    f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+    if centred {
+        f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+    }
+    Ok(f)
+}
+
 fn connect(url: &str) -> Option<WebSocket<TcpStream>> {
     let address = url.strip_prefix("ws://")?.trim_end_matches('/');
     let stream = TcpStream::connect(address).ok()?;
@@ -2543,7 +2809,7 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     if let Some(port) = value("--fake-server").and_then(|p| p.parse().ok()) {
-        fake::run(port, value("--out"), flag("--many"));
+        fake::run(port, value("--out"), flag("--many"), flag("--two"));
         return;
     }
     if let Err(e) = unsafe { start(&value, &flag) } {
@@ -2589,22 +2855,6 @@ unsafe fn start(
     let wic: IWICImagingFactory =
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
     let dpi = GetDpiForSystem().max(96) as f32;
-    let format = |centred: bool| -> windows::core::Result<IDWriteTextFormat> {
-        let f = write.CreateTextFormat(
-            w!("Segoe UI"),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            12.0 * dpi / 96.0,
-            w!(""),
-        )?;
-        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        if centred {
-            f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        }
-        Ok(f)
-    };
     let away = flag("--away");
     let dock = value("--dock").unwrap_or_else(|| {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -2626,9 +2876,10 @@ unsafe fn start(
         target: None,
         offscreen: None,
         render: false,
+        bar_wanted: flag("--bar"),
         brush: None,
-        text: format(false)?,
-        centred: format(true)?,
+        text: text_format(&write, dpi / 96.0, false)?,
+        centred: text_format(&write, dpi / 96.0, true)?,
         wic,
         wallpaper: None,
         screen: Rect::default(),
@@ -2659,6 +2910,10 @@ unsafe fn start(
         bar: None,
         bar_height: 0.0,
         dark: true,
+        pointer: None,
+        on_cross: false,
+        glyphs: Default::default(),
+        text_scale: dpi / 96.0,
         wanted: None,
         gone: Vec::new(),
         labelled: None,
@@ -2667,12 +2922,18 @@ unsafe fn start(
     if let Err(e) = &dropping {
         app.note(&format!("files cannot be dragged over the view: {e}"));
     }
+    app.glyphs = symbols(&app.factory);
     let keep = flag("--keep");
     if let Some(path) = value("--render") {
         // Nothing on screen, and no focus taken.
         app.away = true;
         app.render = true;
         app.open(1, 0);
+        app.note(&format!(
+            "bar: {} px, picture {}",
+            app.bar_height,
+            app.bar.is_some()
+        ));
         let tabs = value("--tab").and_then(|n| n.parse::<isize>().ok());
         if let Some(v) = app.view.as_mut() {
             v.chosen = model::step(v.list.len(), v.chosen, tabs.unwrap_or(0));
@@ -2715,6 +2976,9 @@ unsafe fn start(
             .is_err()
         {
             app.note("Ctrl+Alt+O is taken by another program");
+        }
+        if !away {
+            app.take_chord();
         }
         signals::listen(app.url.clone(), hwnd.0 as isize, sender, writer);
         if flag("--open") {

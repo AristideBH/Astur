@@ -116,6 +116,12 @@ pub struct Settings {
     /// Four fingers up or down open and close the view.
     pub swipe: bool,
     pub swipe_down: bool,
+    /// `overviewRadius`, the view's corner; cards and boxes follow it.
+    pub radius: f32,
+    /// A cross on the chosen window.
+    pub close_buttons: bool,
+    /// The bar's keys for the view, "" for none.
+    pub hotkey: String,
 }
 
 /// The bar's defaults for what the file does not say.
@@ -143,6 +149,15 @@ pub fn settings(text: &str) -> Settings {
         keep_bar: v["overviewFullBar"] == true,
         swipe: v["overviewSwipe"] != false,
         swipe_down: v["overviewSwipeDirection"] != "up",
+        radius: match v["overviewRadius"].as_f64() {
+            Some(r) if r >= 0.0 => r as f32,
+            _ => 23.0,
+        },
+        close_buttons: v["workspaceCloseButtons"] == true,
+        hotkey: v["overviewHotkey"]
+            .as_str()
+            .unwrap_or("ctrl+win+tab")
+            .to_string(),
     }
 }
 
@@ -266,7 +281,12 @@ pub fn parse(text: &str, empty: bool, gone: &[isize]) -> Vec<Monitor> {
         })
         .filter(|m| !m.spaces.is_empty())
         .collect();
-    monitors.sort_by(|a, b| a.area.x.total_cmp(&b.area.x));
+    monitors.sort_by(|a, b| {
+        a.area
+            .x
+            .total_cmp(&b.area.x)
+            .then(a.area.y.total_cmp(&b.area.y))
+    });
     monitors
 }
 
@@ -453,6 +473,124 @@ pub fn slide(block: Rect, inner: Rect) -> f32 {
     }
 }
 
+/// Rows for columns, for a plan that slides up and down.
+pub fn flip(r: Rect) -> Rect {
+    Rect::new(r.y, r.x, r.h, r.w)
+}
+
+/// Where a plan sliding along x can rest: the screen as it is, and the place
+/// that shows each of `blocks` (unslid).
+pub fn stops(blocks: &[Rect], inner: Rect) -> Vec<f32> {
+    let least = blocks.iter().fold(0.0f32, |a, b| a.min(b.x - inner.x));
+    let most = blocks
+        .iter()
+        .fold(0.0f32, |a, b| a.max(b.x + b.w - inner.x - inner.w));
+    let mut found: Vec<f32> = blocks
+        .iter()
+        .map(|b| slide(*b, inner).clamp(least, most))
+        .chain([0.0, least, most])
+        .collect();
+    found.sort_by(f32::total_cmp);
+    found.dedup_by(|a, b| (*a - *b).abs() <= 0.02 * inner.w);
+    found
+}
+
+/// The stop the pointer asks for, `part` of the way across the box: equal
+/// shares, the tenth at each side with the ends.
+pub fn slide_at(part: f32, stops: &[f32]) -> f32 {
+    let share = ((part - 0.1) / 0.8).clamp(0.0, 1.0);
+    let at = (share * stops.len() as f32) as usize;
+    stops
+        .get(at.min(stops.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(0.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Segment {
+    Move(f32, f32),
+    Line(f32, f32),
+    Cubic([f32; 6]),
+    Close,
+}
+
+/// A layout's symbol in a box of ten, as the bar draws it.
+pub fn glyph(layout: &str) -> Option<&'static str> {
+    Some(match layout {
+        "dwindle" => "M5 1H8.5L4.5 9H1L5 1Z",
+        "master" => "M1 8H9L5 1L1 8Z",
+        "columns" => "M1 1H3V9H1V1ZM4 1H6V9H4V1ZM7 1H9V9H7V1Z",
+        "rows" => "M1 1H9V3H1V1ZM1 4H9V6H1V4ZM1 7H9V9H1V7Z",
+        "grid" => "M9 4.5H5.5V1H9V4.5Z M9 9H5.5V5.5H9V9Z M4.5 4.5H1V1H4.5V4.5Z M4.5 9H1V5.5H4.5V9Z",
+        "mosaic" => "M5 0.5L9.5 5L5 9.5L0.5 5L5 0.5Z",
+        "monocle" => "M2.5 7.5H7.5V2.5H2.5V7.5ZM9 7.85742L8.99512 7.99512C8.95355 8.6205 8.6205 8.95355 7.99512 8.99512L7.85742 9H2.14258C1.42833 8.99991 1.0494 8.66493 1.00488 7.99512L1 7.85742V2.14258C1.00009 1.38095 1.38095 1.00009 2.14258 1H7.85742L7.99512 1.00488C8.66493 1.0494 8.99991 1.42833 9 2.14258V7.85742Z",
+        "scrolling" => "M7.5 3C8.03043 3 8.53914 3.21071 8.91421 3.58579C9.28929 3.96086 9.5 4.46957 9.5 5C9.5 5.53043 9.28929 6.03914 8.91421 6.41421C8.53914 6.78929 8.03043 7 7.5 7H2.5C1.96957 7 1.46086 6.78929 1.08579 6.41421C0.710714 6.03914 0.5 5.53043 0.5 5C0.5 4.46957 0.710714 3.96086 1.08579 3.58579C1.46086 3.21071 1.96957 3 2.5 3H7.5Z",
+        "scrolling_vertical" => "M3 2.5C3 1.96957 3.21071 1.46086 3.58579 1.08579C3.96086 0.710714 4.46957 0.5 5 0.5C5.53043 0.5 6.03914 0.710714 6.41421 1.08579C6.78929 1.46086 7 1.96957 7 2.5V7.5C7 8.03043 6.78929 8.53914 6.41421 8.91421C6.03914 9.28929 5.53043 9.5 5 9.5C4.46957 9.5 3.96086 9.28929 3.58579 8.91421C3.21071 8.53914 3 8.03043 3 7.5V2.5Z",
+        "floating" => "M1 8.5H9L5 1.5L1 8.5Z",
+        _ => return None,
+    })
+}
+
+/// The absolute commands M, H, V, L, C and Z, which are all those symbols use.
+pub fn path(text: &str) -> Vec<Segment> {
+    let spaced: String = text
+        .chars()
+        .map(|c| match c {
+            'M' | 'H' | 'V' | 'L' | 'C' | 'Z' => format!(" {c} "),
+            c => c.to_string(),
+        })
+        .collect();
+    let mut words = spaced.split_whitespace().peekable();
+    let (mut out, mut x, mut y) = (Vec::new(), 0.0, 0.0);
+    while let Some(command) = words.next() {
+        let mut n = [0.0f32; 6];
+        let count = match command {
+            "M" | "L" => 2,
+            "H" | "V" => 1,
+            "C" => 6,
+            _ => 0,
+        };
+        for value in n.iter_mut().take(count) {
+            *value = words.next().and_then(|w| w.parse().ok()).unwrap_or(0.0);
+        }
+        match command {
+            "M" => (x, y) = (n[0], n[1]),
+            "L" => (x, y) = (n[0], n[1]),
+            "H" => x = n[0],
+            "V" => y = n[0],
+            "C" => (x, y) = (n[4], n[5]),
+            _ => {}
+        }
+        out.push(match command {
+            "M" => Segment::Move(x, y),
+            "C" => Segment::Cubic(n),
+            "Z" => Segment::Close,
+            _ => Segment::Line(x, y),
+        });
+    }
+    out
+}
+
+/// "ctrl+win+tab" as RegisterHotKey takes it: (MOD_ flags, virtual key).
+pub fn chord(keys: &str) -> Option<(u32, u32)> {
+    let (mut mods, mut key) = (0, None);
+    for part in keys.to_ascii_lowercase().split('+') {
+        match part.trim() {
+            "alt" => mods |= 1,
+            "ctrl" => mods |= 2,
+            "shift" => mods |= 4,
+            "win" => mods |= 8,
+            "tab" => key = Some(9),
+            "space" => key = Some(32),
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+                key = Some(u32::from(k.as_bytes()[0].to_ascii_uppercase()))
+            }
+            _ => return None,
+        }
+    }
+    key.filter(|_| mods != 0).map(|k| (mods, k))
+}
+
 /// What is left of the way `t` (0..1) along, on the bar's spring: past the end
 /// by a share of the way, then back.
 pub fn left(t: f32) -> f32 {
@@ -582,6 +720,36 @@ mod tests {
         assert_eq!(layouts(&cycle, true, "floating")[0], "floating");
         assert_eq!(layout_name("scrolling_vertical"), "Scrolling vertical");
         assert!(left(time_for(0.5)) <= 0.5 && time_for(1.0) == 0.0);
+    }
+
+    #[test]
+    fn a_scrolled_plan_stops_on_each_window_and_symbols_and_keys_are_read() {
+        let inner = Rect::new(100.0, 0.0, 200.0, 100.0);
+        let blocks = [
+            Rect::new(100.0, 0.0, 100.0, 100.0),
+            Rect::new(200.0, 0.0, 100.0, 100.0),
+            Rect::new(300.0, 0.0, 100.0, 100.0),
+        ];
+        let s = stops(&blocks, inner);
+        assert_eq!(s, [0.0, 100.0]);
+        assert_eq!((slide_at(0.0, &s), slide_at(1.0, &s)), (0.0, 100.0));
+        assert_eq!(flip(flip(blocks[1])), blocks[1]);
+        assert_eq!(
+            path("M5 1H8V9Z"),
+            [
+                Segment::Move(5.0, 1.0),
+                Segment::Line(8.0, 1.0),
+                Segment::Line(8.0, 9.0),
+                Segment::Close
+            ]
+        );
+        for layout in LAYOUTS {
+            assert_eq!(path(glyph(layout).unwrap()).last(), Some(&Segment::Close));
+        }
+        assert_eq!(chord("ctrl+win+tab"), Some((10, 9)));
+        assert_eq!(chord(""), None);
+        let s = settings(r#"{"overviewRadius":-1,"workspaceCloseButtons":true}"#);
+        assert!(s.radius == 23.0 && s.close_buttons);
     }
 
     #[test]
