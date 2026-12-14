@@ -5,6 +5,8 @@
 //! `astur-overview`            opens once, exits when closed
 //! `astur-overview --resident` stays: Win+Tab (claimed from Astur, given back
 //! on exit) or Ctrl+Alt+O opens; Delete or Win+Q closes the window chosen
+//! The pointer: click goes, middle click closes, a window dragged onto another
+//! card (or "Move to drawer") moves there, the wheel scrolls the row.
 //! `--dock <file>` the bar's settings  `--away` off screen, takes no focus, for tests
 //! `--url ws://…`  another server    `--fake-server <port>`  test windows
 //! `--bench <n>`   n openings, timings to `--out <file>`
@@ -55,13 +57,18 @@ const QUICK_TAP_MS: u32 = 250;
 const RETURN_MS: u64 = 1500;
 const TIMER_SHOW: usize = 1;
 const TIMER_RETURN: usize = 2;
+/// The view made again once the server has moved a window.
+const TIMER_MOVED: usize = 3;
 /// How far off the desktop `--away` puts the view.
 const AWAY: f32 = -30000.0;
 
 enum Event {
     Key(u16),
     Move(f32, f32),
+    Down(f32, f32),
     Click(f32, f32),
+    Middle(f32, f32),
+    Lost,
     Wheel(f32),
     Inactive,
     Hotkey,
@@ -83,7 +90,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN => push(Event::Key(w.0 as u16)),
         WM_MOUSEMOVE => push(Event::Move(x, y)),
+        WM_LBUTTONDOWN => push(Event::Down(x, y)),
         WM_LBUTTONUP => push(Event::Click(x, y)),
+        WM_MBUTTONUP => push(Event::Middle(x, y)),
+        WM_CAPTURECHANGED => push(Event::Lost),
         WM_MOUSEWHEEL => push(Event::Wheel(((w.0 >> 16) as u16 as i16) as f32 / 120.0)),
         WM_ACTIVATE if w.0 & 0xffff == 0 => push(Event::Inactive),
         WM_HOTKEY => push(Event::Hotkey),
@@ -144,6 +154,15 @@ impl Drop for Live {
             let _ = DwmUnregisterThumbnail(self.thumb);
         }
     }
+}
+
+/// The left button held on a window: a click until the pointer moves away.
+struct Grab {
+    space: usize,
+    window: usize,
+    from: (f32, f32),
+    at: (f32, f32),
+    dragging: bool,
 }
 
 struct View {
@@ -230,6 +249,11 @@ struct App {
     pending: Option<Pending>,
     /// The pointer made the choice.
     leading: bool,
+    grab: Option<Grab>,
+    /// The server has a drawer to drop a window into.
+    drawer: bool,
+    /// Where the row was left by the wheel or the pointer; None: it follows the choice.
+    wanted: Option<f32>,
     /// Windows asked to close, and when to show them again if still there.
     gone: Vec<(isize, Instant)>,
     layer: Option<layer::Layer>,
@@ -291,6 +315,7 @@ impl App {
             .query_ms
             .push(start.elapsed().as_secs_f32() * 1000.0);
         self.keep_cursor = reply.contains("\"--keep-cursor\"");
+        self.drawer = model::has_drawer(&reply);
         let gone: Vec<isize> = self.gone.iter().map(|g| g.0).collect();
         model::spaces(&model::parse(&reply, self.settings.empty, &gone))
     }
@@ -387,6 +412,8 @@ impl App {
         }
         view.chosen = model::step(len, view.chosen, steps);
         self.view = Some(view);
+        self.grab = None;
+        self.wanted = None;
         self.rest_pointer = None;
         self.leading = false;
         self.reveal_step(true, 0.0);
@@ -467,6 +494,7 @@ impl App {
             .map(|((_, s), slide)| (s.name.clone(), *slide))
             .collect();
         let (scroll, at) = (old.scroll, old.chosen);
+        self.drop_grab();
         let Some(mut v) = self.gather(false) else {
             return;
         };
@@ -606,6 +634,7 @@ impl App {
                 } else if self.shown() && !(self.leading && repeat) {
                     self.presses += 1;
                     self.leading = false;
+                    self.wanted = None;
                     if let Some(v) = self.view.as_mut() {
                         v.chosen = model::step(v.list.len(), v.chosen, direction);
                     }
@@ -625,6 +654,18 @@ impl App {
                 }
             }
             Signal::Close => self.close_chosen(),
+            Signal::Swipe(by) => {
+                if !self.shown() || self.grab.as_ref().is_some_and(|g| g.dragging) {
+                    return;
+                }
+                if let Some(v) = self.view.as_mut() {
+                    v.chosen = model::space_step(&v.spaces, &v.list, v.chosen, by);
+                    self.wanted = None;
+                    self.leading = false;
+                    self.last_frame = None;
+                    self.note_choice("swiped");
+                }
+            }
             Signal::Cancel => {
                 if std::mem::take(&mut self.held) {
                     self.drop_pending();
@@ -939,7 +980,9 @@ impl App {
         let most = (v.row_w - view_w).max(0.0);
         let mut scroll = v.scroll.min(most);
         let peek = 48.0 * scale;
-        if card.frame.x - peek < scroll {
+        if let Some(wanted) = self.wanted {
+            scroll = wanted.clamp(0.0, most);
+        } else if card.frame.x - peek < scroll {
             scroll = (card.frame.x - peek).max(0.0);
         } else if card.frame.x + card.frame.w + peek > scroll + view_w {
             scroll = (card.frame.x + card.frame.w + peek - view_w).min(most);
@@ -1033,6 +1076,8 @@ impl App {
         let chosen = v.list[v.chosen];
         let accent = accent();
         let span = screen_w * 0.6;
+        let drag = self.grab.as_ref().filter(|g| g.dragging);
+        let over = drag.and_then(|g| self.drop_at(g.at.0, g.at.1));
         for (at, (_, space)) in v.spaces.iter().enumerate() {
             let side = (at as isize - v.anchor as isize).signum() as f32;
             let alpha = if side == 0.0 { p } else { (p * 3.0).min(1.0) };
@@ -1051,6 +1096,10 @@ impl App {
             if at == chosen.space {
                 fill(frame, radius, white(0.07 * alpha));
                 line(frame, radius, s, white(0.09 * alpha));
+            }
+            if over == Some(model::Drop::Space(at)) && drag.is_some_and(|g| g.space != at) {
+                fill(frame, radius, white(0.06));
+                line(frame, radius, 2.0 * s, accent);
             }
             let title = match chosen.window {
                 Some(w) if at == chosen.space => {
@@ -1122,8 +1171,19 @@ impl App {
                     }
                 }
                 let on = chosen.space == at && chosen.window == Some(w);
-                let visible = block.shared(&cut);
                 let small = window.rect.is_none();
+                let carried = drag.filter(|g| g.space == at && g.window == w);
+                if let (Some(g), false, Some(live)) = (carried, small, &v.live[at][w]) {
+                    let width = block.w.min(220.0 * s);
+                    let height = block.h * width / block.w.max(1.0);
+                    let held =
+                        Rect::new(g.at.0 - width / 2.0, g.at.1 - height / 2.0, width, height);
+                    if !self.render {
+                        show(live, held, held, 0.9);
+                    }
+                    continue;
+                }
+                let visible = block.shared(&cut);
                 if on && p > 0.9 && visible.w > 1.0 {
                     line(
                         Rect::new(
@@ -1193,6 +1253,15 @@ impl App {
                 }
             }
         }
+        if drag.is_some() && self.drawer {
+            let tray = self.tray(v);
+            let on = over == Some(model::Drop::Drawer);
+            fill(tray, 9.0 * s, rgb(0.17, 0.17, 0.17, 0.94));
+            let edge = if on { accent } else { white(0.09) };
+            line(tray, 9.0 * s, if on { 2.0 * s } else { s }, edge);
+            let text = Rect::new(tray.x, tray.y + 13.0 * s, tray.w, 20.0 * s);
+            write("Move to drawer", text, &self.centred, white(0.95));
+        }
         if self.render && p >= 1.0 {
             let chips = self.chips(v);
             let _ = layer::draw(&target, &self.write, &self.text, &chips, (0.0, 0.0), s, 1.0);
@@ -1220,6 +1289,7 @@ impl App {
                 v.anchor = a;
             }
         }
+        self.drop_grab();
         self.phase = Phase::Closing(Instant::now(), command);
         self.last_frame = None;
         self.held = false;
@@ -1330,6 +1400,107 @@ impl App {
             .position(|c| c.frame.moved(v.origin.0 - v.scroll, v.origin.1).has(x, y))
     }
 
+    /// "Move to drawer", above the cards.
+    fn tray(&self, v: &View) -> Rect {
+        let (w, h) = (240.0 * self.scale, 44.0 * self.scale);
+        Rect::new(
+            (self.screen.w - w) / 2.0,
+            (v.origin.1 - h - 12.0 * self.scale).max(0.0),
+            w,
+            h,
+        )
+    }
+
+    fn drop_at(&self, x: f32, y: f32) -> Option<model::Drop> {
+        let v = self.view.as_ref()?;
+        if self.drawer && self.tray(v).has(x, y) {
+            return Some(model::Drop::Drawer);
+        }
+        self.card_at(x, y).map(model::Drop::Space)
+    }
+
+    fn drop_grab(&mut self) {
+        if self.grab.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.last_frame = None;
+        }
+    }
+
+    fn press(&mut self, x: f32, y: f32) {
+        let Some(i) = self.item_at(x, y) else { return };
+        let Some(v) = self.view.as_ref() else { return };
+        let item = v.list[i];
+        let Some(window) = item.window else { return };
+        self.grab = Some(Grab {
+            space: item.space,
+            window,
+            from: (x, y),
+            at: (x, y),
+            dragging: false,
+        });
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+    }
+
+    /// True once the pointer has a window in hand.
+    fn drag(&mut self, x: f32, y: f32) -> bool {
+        let far = 6.0 * self.scale;
+        let Some(g) = self.grab.as_mut() else {
+            return false;
+        };
+        g.at = (x, y);
+        let starts = !g.dragging && (x - g.from.0).abs() + (y - g.from.1).abs() > far;
+        g.dragging |= starts;
+        let (dragging, space, window) = (g.dragging, g.space, g.window);
+        if starts {
+            // Letting go of Win with a window in hand goes nowhere.
+            self.held = false;
+            // The row stays put under the pointer.
+            self.wanted = self.view.as_ref().map(|v| v.scroll);
+            // Registered again: the last one lies over the others.
+            let hwnd = self.hwnd;
+            if let Some(v) = self.view.as_mut() {
+                if v.live[space][window].is_some() {
+                    v.live[space][window] = None;
+                    let handle = v.spaces[space].1.windows[window].handle;
+                    let source = HWND(handle as *mut core::ffi::c_void);
+                    v.live[space][window] = unsafe {
+                        DwmRegisterThumbnail(hwnd, source).ok().map(|thumb| Live {
+                            thumb,
+                            size: DwmQueryThumbnailSourceSize(thumb).unwrap_or_default(),
+                        })
+                    };
+                }
+            }
+        }
+        if dragging {
+            self.last_frame = None;
+        }
+        dragging
+    }
+
+    /// The window in hand, let go.
+    fn drop_window(&mut self, grab: Grab) {
+        let to = self.drop_at(grab.at.0, grab.at.1);
+        let command = self.view.as_ref().zip(to).and_then(|(v, to)| {
+            let from_drawer = to == model::Drop::Drawer && !self.drawer;
+            (!from_drawer)
+                .then(|| model::drop_command(&v.spaces, grab.space, grab.window, to))
+                .flatten()
+        });
+        if let Some(command) = command {
+            self.note(&format!("sent: {command}"));
+            let _ = self.ask(&command);
+            unsafe {
+                SetTimer(self.hwnd, TIMER_MOVED, 300, None);
+            }
+        }
+        self.last_frame = None;
+    }
+
     fn event(&mut self, e: Event, keep: bool) {
         match e {
             Event::Hotkey => {
@@ -1371,6 +1542,13 @@ impl App {
                 }
                 return;
             }
+            Event::Timer(TIMER_MOVED) => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_MOVED);
+                    self.rebuild(None);
+                }
+                return;
+            }
             _ => {}
         }
         if self.view.is_none() || matches!(self.phase, Phase::Closing(..)) {
@@ -1378,18 +1556,48 @@ impl App {
         }
         match e {
             Event::Key(key) => self.key(key),
+            Event::Down(x, y) => self.press(x, y),
+            Event::Lost => {
+                if self.grab.take().is_some() {
+                    self.last_frame = None;
+                }
+            }
+            Event::Middle(x, y) => {
+                if let Some(i) = self.item_at(x, y) {
+                    if let Some(v) = self.view.as_mut() {
+                        v.chosen = i;
+                    }
+                    self.wanted = self.view.as_ref().map(|v| v.scroll);
+                    unsafe { self.close_chosen() }
+                }
+            }
             Event::Move(x, y) => {
+                if self.drag(x, y) {
+                    return;
+                }
                 // A pointer lying still takes nothing from the keys.
                 let rest = *self.rest_pointer.get_or_insert((x, y));
                 if (x - rest.0).abs() + (y - rest.1).abs() > 3.0 {
                     if let (Some(i), Some(v)) = (self.item_at(x, y), self.view.as_mut()) {
                         v.chosen = i;
                         self.leading = true;
+                        self.wanted = Some(v.scroll);
                         self.rest_pointer = Some((x, y));
                     }
                 }
             }
             Event::Click(x, y) => {
+                self.drag(x, y);
+                let grab = self.grab.take();
+                if grab.is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                if let Some(grab) = grab.filter(|g| g.dragging) {
+                    self.drop_window(grab);
+                    return;
+                }
                 if let Some(i) = self.item_at(x, y) {
                     if let Some(v) = self.view.as_mut() {
                         v.chosen = i;
@@ -1409,8 +1617,14 @@ impl App {
                 }
             }
             Event::Wheel(steps) => {
-                if let Some(v) = self.view.as_mut() {
-                    v.chosen = model::step(v.list.len(), v.chosen, -steps.signum() as isize);
+                // A notch moves the row by one card.
+                let view_w = self.screen.w - 48.0 * self.scale;
+                if let Some(v) = self.view.as_ref() {
+                    let most = (v.row_w - view_w).max(0.0);
+                    let card = v.cards.first().map_or(0.0, |c| c.frame.w);
+                    let from = self.wanted.unwrap_or(v.scroll);
+                    self.wanted = Some((from - steps * card).clamp(0.0, most));
+                    self.last_frame = None;
                 }
             }
             Event::Inactive if !keep => self.send_away(None, None),
@@ -1420,6 +1634,11 @@ impl App {
 
     fn key(&mut self, key: u16) {
         let key = VIRTUAL_KEY(key);
+        if key == VK_ESCAPE && self.grab.as_ref().is_some_and(|g| g.dragging) {
+            self.drop_grab();
+            return;
+        }
+        self.wanted = None;
         if key == VK_ESCAPE {
             self.send_away(None, None);
             return;
@@ -1848,6 +2067,9 @@ unsafe fn start(
         presses: 0,
         pending: None,
         leading: false,
+        grab: None,
+        drawer: false,
+        wanted: None,
         gone: Vec::new(),
         labelled: None,
         generation: 0,

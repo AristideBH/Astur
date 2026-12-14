@@ -217,6 +217,51 @@ pub fn step(len: usize, at: usize, by: isize) -> usize {
     (at as isize + by).rem_euclid(len as isize) as usize
 }
 
+/// The workspace beside the chosen one, on its window used last. No wrapping.
+pub fn space_step(spaces: &[(Rect, Workspace)], list: &[Item], at: usize, by: isize) -> usize {
+    let Some(item) = list.get(at) else { return at };
+    let next = item.space as isize + by.signum();
+    list.iter()
+        .enumerate()
+        .filter(|(_, it)| it.space as isize == next)
+        .min_by_key(|(_, it)| {
+            it.window
+                .and_then(|w| spaces[it.space].1.windows[w].recent)
+                .unwrap_or(i64::MAX)
+        })
+        .map_or(at, |(i, _)| i)
+}
+
+/// Whether the server has a drawer a window can be dropped into.
+pub fn has_drawer(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|v| v["data"]["drawer"] == true)
+}
+
+/// Where a dragged window lands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Drop {
+    Space(usize),
+    Drawer,
+}
+
+/// The command for it, None when there is nothing to do.
+pub fn drop_command(
+    spaces: &[(Rect, Workspace)],
+    from: usize,
+    window: usize,
+    to: Drop,
+) -> Option<String> {
+    let id = &spaces[from].1.windows[window].id;
+    match to {
+        Drop::Drawer => Some(format!("command drawer add --container-id {id}")),
+        Drop::Space(s) if s != from => Some(format!(
+            "command move --container-id {id} --workspace {}",
+            spaces[s].1.name
+        )),
+        Drop::Space(_) => None,
+    }
+}
+
 /// Up or down among a card's blocks: the nearest one lower or higher.
 pub fn vertical(list: &[Item], blocks: &[Rect], at: usize, down: bool) -> usize {
     let own = blocks[at];
@@ -393,6 +438,26 @@ mod tests {
         assert!(block(&s[0].1.windows[2], s[0].0, cards[0].inner, 1.0).is_none());
         assert_eq!(slide(b, cards[0].inner), 0.0);
         assert!(slide(b.moved(cards[0].inner.w, 0.0), cards[0].inner) > 0.0);
+    }
+
+    #[test]
+    fn a_swipe_goes_to_the_next_card_and_a_drop_moves_there() {
+        let s = spaces(&parse(REPLY, true, &[]));
+        let list = items(&s);
+        assert_eq!(list[space_step(&s, &list, 0, 1)].space, 1);
+        assert_eq!(space_step(&s, &list, 0, -1), 0);
+        let back = space_step(&s, &list, list.len() - 1, -1);
+        assert_eq!(list[back].space, 1);
+        assert_eq!(
+            drop_command(&s, 0, 0, Drop::Space(2)).as_deref(),
+            Some("command move --container-id window-1 --workspace 3")
+        );
+        assert_eq!(drop_command(&s, 0, 0, Drop::Space(0)), None);
+        assert_eq!(
+            drop_command(&s, 0, 1, Drop::Drawer).as_deref(),
+            Some("command drawer add --container-id window-2")
+        );
+        assert!(has_drawer(r#"{"data":{"drawer":true}}"#) && !has_drawer(REPLY));
     }
 
     #[test]

@@ -234,7 +234,7 @@ fn monitors(plan: &[(usize, i32, i32, i32, i32)], handles: &[isize]) -> Value {
             })
         })
         .collect();
-    json!({"messageType": "client_response", "success": true, "data": {"monitors": [
+    json!({"messageType": "client_response", "success": true, "data": {"drawer": true, "monitors": [
         {"x": 0, "y": 0, "width": 3120, "height": 2080, "children": spaces}
     ]}})
 }

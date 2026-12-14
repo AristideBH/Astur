@@ -23,6 +23,8 @@ pub enum Signal {
         repeat: bool,
     },
     Release,
+    /// Four fingers left or right: +1 next workspace, -1 previous.
+    Swipe(isize),
     Close,
     Cancel,
     /// The server went away: whatever it was holding is let go.
@@ -53,6 +55,7 @@ fn signal(text: &str) -> Option<Signal> {
             repeat: data["repeat"] == true,
         }),
         "release" => Some(Signal::Release),
+        "swipe" => Some(Signal::Swipe(data["direction"].as_i64()?.signum() as isize)),
         "close" => Some(Signal::Close),
         "cancel" => Some(Signal::Cancel),
         _ => None,
