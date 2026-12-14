@@ -897,6 +897,8 @@ fn dispatch(
             data["task_switcher"] = SWITCHER_WANTED.load(Ordering::Relaxed).into();
             data["swipe_capture"] = super::touchpad::enabled().into();
             data["drawer"] = super::drawer::enabled().into();
+            // Up and down swipes go to the claimant of Win+Tab alone.
+            data["claim_swipes"] = true.into();
             let apps = &snapshot.drawer.apps;
             for window in data["drawer_state"]["windows"]
                 .as_array_mut()
@@ -1336,7 +1338,8 @@ impl Server {
 impl Server {
     /// Hand the hook's Win+Tab keys to the clients that asked; how many did.
     /// While one of them has claimed them it gets them alone, so two views do
-    /// not open at once; swipes too while its view is up.
+    /// not open at once, the swipes up and down that open one included; the
+    /// swipes sideways only while its view is up.
     fn send_switcher(&mut self, keys: &[Switcher]) -> usize {
         let claims = |p: &Peer| p.switcher && p.claim;
         let claimed = self.peers.iter().any(claims);
@@ -1351,14 +1354,8 @@ impl Server {
             let claim = p.claim;
             keys.iter()
                 .filter(|key| {
-                    let swipe = matches!(
-                        key,
-                        Switcher::Swipe(_)
-                            | Switcher::SwipeVertical(_)
-                            | Switcher::SwipeProgress(..)
-                            | Switcher::SwipeCancel(_)
-                    );
-                    claim || !if swipe { shown } else { claimed }
+                    let sideways = matches!(key, Switcher::Swipe(_));
+                    claim || !if sideways { shown } else { claimed }
                 })
                 .all(|key| pending_io(socket.send(switcher_message(*key))))
         });
@@ -1771,8 +1768,8 @@ mod tests {
             pump(&mut server);
             subscribed += ran.try_iter().count();
         }
-        server.send_switcher(&[Switcher::Release]);
-        assert_eq!(view.join().unwrap(), "release");
+        server.send_switcher(&[Switcher::SwipeVertical(1)]);
+        assert_eq!(view.join().unwrap(), "swipe_down");
         // The claimant gone, the bar has Win+Tab again: its first event.
         while server.peers.len() > 1 {
             pump(&mut server);
