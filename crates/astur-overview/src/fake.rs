@@ -1,13 +1,16 @@
 //! A stand-in for Astur, for tests: its own windows, kept off screen, and a
-//! server that says they are on three workspaces. Commands are only written
-//! down. No window of anyone else is touched.
+//! server that says they are on three workspaces, with a fourth left empty.
+//! Commands are only written down. `emit <data>` sends that `task_switcher`
+//! event to whoever subscribed. Test window 4 refuses to close; the others
+//! close and leave the reply. No window of anyone else is touched.
 
 use serde_json::{json, Value};
 use std::io::Write;
-use std::net::TcpListener;
-use std::sync::mpsc;
+use std::net::{TcpListener, TcpStream};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
-use tungstenite::Message;
+use tungstenite::protocol::Role;
+use tungstenite::{Message, WebSocket};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -20,6 +23,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let _ = InvalidateRect(h, None, false);
             LRESULT(0)
         }
+        // As an app that asks first.
+        WM_CLOSE if GetWindowLongPtrW(h, GWLP_USERDATA) == 3 => LRESULT(0),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut ps);
@@ -143,19 +148,25 @@ pub fn run(port: u16, out: Option<String>, many: bool) {
         }
     });
     let Ok(handles) = windows.recv() else { return };
-    let reply = monitors(&plan(many), &handles).to_string();
+    let listeners: Arc<Mutex<Vec<WebSocket<TcpStream>>>> = Arc::default();
     for stream in listener.incoming().flatten() {
-        let (reply, out) = (reply.clone(), out.clone());
+        let (handles, out, listeners) = (handles.clone(), out.clone(), listeners.clone());
         std::thread::spawn(move || {
+            let Ok(other) = stream.try_clone() else {
+                return;
+            };
             let Ok(mut socket) = tungstenite::accept(stream) else {
                 return;
             };
+            let mut other = Some(other);
+            let done = json!({"messageType": "client_response", "success": true}).to_string();
             while let Ok(message) = socket.read() {
                 let Message::Text(text) = message else {
                     continue;
                 };
-                let answer = if text.as_str() == "query monitors" {
-                    reply.clone()
+                let text = text.as_str();
+                let answer = if text == "query monitors" {
+                    monitors(&plan(many), &handles).to_string()
                 } else {
                     if let Some(path) = &out {
                         if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -163,13 +174,30 @@ pub fn run(port: u16, out: Option<String>, many: bool) {
                             .append(true)
                             .open(path)
                         {
-                            let _ = writeln!(f, "received: {}", text.as_str());
+                            let _ = writeln!(f, "received: {text}");
                         }
                     }
-                    json!({"messageType": "client_response", "success": true}).to_string()
+                    if let Some(data) = text.strip_prefix("emit ") {
+                        let event =
+                            format!(r#"{{"messageType":"event_subscription","data":{data}}}"#);
+                        listeners
+                            .lock()
+                            .unwrap()
+                            .retain_mut(|l| l.send(Message::text(event.as_str())).is_ok());
+                    }
+                    done.clone()
                 };
                 if socket.send(Message::Text(answer.into())).is_err() {
                     break;
+                }
+                if text == "sub -e task_switcher" {
+                    if let Some(stream) = other.take() {
+                        listeners.lock().unwrap().push(WebSocket::from_raw_socket(
+                            stream,
+                            Role::Server,
+                            None,
+                        ));
+                    }
                 }
             }
         });
@@ -177,14 +205,18 @@ pub fn run(port: u16, out: Option<String>, many: bool) {
 }
 
 fn monitors(plan: &[(usize, i32, i32, i32, i32)], handles: &[isize]) -> Value {
-    let count = plan.iter().map(|p| p.0).max().unwrap_or(0) + 1;
+    // One more than are used: an empty workspace.
+    let count = plan.iter().map(|p| p.0).max().unwrap_or(0) + 2;
     let spaces: Vec<Value> = (0..count)
         .map(|space| {
             let windows: Vec<Value> = plan
                 .iter()
                 .zip(handles)
                 .enumerate()
-                .filter(|(_, (p, _))| p.0 == space)
+                .filter(|(_, (p, &handle))| {
+                    let hwnd = HWND(handle as *mut core::ffi::c_void);
+                    p.0 == space && unsafe { IsWindow(hwnd) }.as_bool()
+                })
                 .map(|(n, (&(_, x, y, w, h), &handle))| {
                     json!({
                         "type": "window", "id": format!("window-{handle}"), "handle": handle,

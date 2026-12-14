@@ -90,9 +90,35 @@ fn windows_of(node: &Value, out: &mut Vec<Window>) {
     }
 }
 
-/// The reply to `query monitors`. Empty workspaces are left out, as the view
-/// does by default, but for the one with the focus.
-pub fn parse(text: &str) -> Vec<Monitor> {
+/// The bar's settings the view follows, from its `dock.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// What letting go of Win does: "hybrid", "open" or "switch".
+    pub release: String,
+    /// `overviewScope` "all": workspaces with no window too.
+    pub empty: bool,
+}
+
+/// The bar's defaults for what the file does not say.
+pub fn settings(text: &str) -> Settings {
+    let v = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    Settings {
+        release: match v["overviewRelease"].as_str() {
+            Some(mode @ ("open" | "switch")) => mode.into(),
+            _ => "hybrid".into(),
+        },
+        empty: v["overviewScope"] == "all",
+    }
+}
+
+/// Whether letting go goes to the choice, after `presses` of Tab.
+pub fn releases(mode: &str, presses: usize) -> bool {
+    mode == "switch" || (mode == "hybrid" && presses > 1)
+}
+
+/// The reply to `query monitors`. Empty workspaces are left out, but for the
+/// one with the focus, unless `empty`. `gone`: windows being closed, left out.
+pub fn parse(text: &str, empty: bool, gone: &[isize]) -> Vec<Monitor> {
     let Ok(v) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
@@ -102,33 +128,42 @@ pub fn parse(text: &str) -> Vec<Monitor> {
         .flatten()
         .map(|m| Monitor {
             area: rect_of(m),
-            spaces: m["children"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|n| {
-                    let mut windows = Vec::new();
-                    windows_of(n, &mut windows);
-                    // Reading order, the minimised last.
-                    windows.sort_by(|a, b| match (a.rect, b.rect) {
-                        (Some(a), Some(b)) => a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)),
-                        (a, b) => b.is_some().cmp(&a.is_some()),
-                    });
-                    Workspace {
-                        name: n["name"].as_str().unwrap_or("").to_string(),
-                        layout: n["layout"].as_str().unwrap_or("").to_string(),
-                        displayed: n["isDisplayed"] == true,
-                        focused: n["hasFocus"] == true,
-                        windows,
-                    }
-                })
-                .filter(|s| s.focused || !s.windows.is_empty())
-                .collect(),
+            spaces: in_order(
+                m["children"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|n| {
+                        let mut windows = Vec::new();
+                        windows_of(n, &mut windows);
+                        windows.retain(|w| !gone.contains(&w.handle));
+                        // Reading order, the minimised last.
+                        windows.sort_by(|a, b| match (a.rect, b.rect) {
+                            (Some(a), Some(b)) => a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)),
+                            (a, b) => b.is_some().cmp(&a.is_some()),
+                        });
+                        Workspace {
+                            name: n["name"].as_str().unwrap_or("").to_string(),
+                            layout: n["layout"].as_str().unwrap_or("").to_string(),
+                            displayed: n["isDisplayed"] == true,
+                            focused: n["hasFocus"] == true,
+                            windows,
+                        }
+                    })
+                    .filter(|s| empty || s.focused || !s.windows.is_empty())
+                    .collect(),
+            ),
         })
         .filter(|m| !m.spaces.is_empty())
         .collect();
     monitors.sort_by(|a, b| a.area.x.total_cmp(&b.area.x));
     monitors
+}
+
+/// Shared workspaces are named by their number and go in its order.
+fn in_order(mut spaces: Vec<Workspace>) -> Vec<Workspace> {
+    spaces.sort_by_key(|s| s.name.parse::<u32>().unwrap_or(u32::MAX));
+    spaces
 }
 
 /// One thing that can be chosen: a window, or a workspace with none.
@@ -307,18 +342,38 @@ mod tests {
 
     #[test]
     fn the_reply_is_read_in_reading_order_without_empty_spaces() {
-        let m = parse(REPLY);
+        let m = parse(REPLY, false, &[]);
         let s = spaces(&m);
         assert_eq!(s.len(), 2);
         let ids: Vec<_> = s[0].1.windows.iter().map(|w| w.id.as_str()).collect();
         assert_eq!(ids, ["window-1", "window-2", "window-3"]);
         assert_eq!(s[0].1.windows[2].title, "min");
-        assert!(parse("nonsense").is_empty());
+        assert!(parse("nonsense", false, &[]).is_empty());
+    }
+
+    #[test]
+    fn empty_spaces_show_when_asked_and_closing_windows_do_not() {
+        let s = spaces(&parse(REPLY, true, &[4]));
+        let names: Vec<_> = s.iter().map(|(_, s)| s.name.as_str()).collect();
+        assert_eq!(names, ["1", "2", "3"]);
+        assert!(s[2].1.windows.is_empty());
+        assert_eq!(items(&s).len(), 5);
+        assert_eq!(spaces(&parse(REPLY, false, &[4])).len(), 1);
+    }
+
+    #[test]
+    fn the_bars_settings_say_what_letting_go_does() {
+        let s = settings("{\"overviewRelease\":\"switch\",\"overviewScope\":\"all\"}");
+        assert_eq!((s.release.as_str(), s.empty), ("switch", true));
+        let s = settings("not there");
+        assert_eq!((s.release.as_str(), s.empty), ("hybrid", false));
+        assert!(releases("switch", 1) && !releases("open", 3));
+        assert!(!releases("hybrid", 1) && releases("hybrid", 2));
     }
 
     #[test]
     fn it_opens_on_the_window_used_before() {
-        let s = spaces(&parse(REPLY));
+        let s = spaces(&parse(REPLY, false, &[]));
         let list = items(&s);
         assert_eq!(list.len(), 4);
         assert_eq!(initial(&s, &list), 1);
@@ -328,7 +383,7 @@ mod tests {
 
     #[test]
     fn cards_fit_the_screen_and_blocks_follow_their_windows() {
-        let s = spaces(&parse(REPLY));
+        let s = spaces(&parse(REPLY, false, &[]));
         let screen = Rect::new(0.0, 0.0, 3000.0, 2000.0);
         let (cards, width, height) = row(&s, screen, 1.75);
         assert_eq!(cards.len(), 2);

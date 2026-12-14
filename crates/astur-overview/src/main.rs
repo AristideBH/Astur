@@ -3,7 +3,9 @@
 //! on which workspace, and told where to go.
 //!
 //! `astur-overview`            opens once, exits when closed
-//! `astur-overview --resident` stays, Ctrl+Alt+O opens
+//! `astur-overview --resident` stays: Win+Tab (claimed from Astur, given back
+//! on exit) or Ctrl+Alt+O opens; Delete or Win+Q closes the window chosen
+//! `--dock <file>` the bar's settings  `--away` off screen, takes no focus, for tests
 //! `--url ws://…`  another server    `--fake-server <port>`  test windows
 //! `--bench <n>`   n openings, timings to `--out <file>`
 //! `--shot <file>` a picture of the view `--at <ms>` after opening, then exits
@@ -13,9 +15,12 @@
 #![windows_subsystem = "windows"]
 
 mod fake;
+mod layer;
 mod model;
+mod signals;
 
-use model::{Item, Rect, Workspace};
+use model::{Item, Rect, Settings, Workspace};
+use signals::Signal;
 use std::cell::RefCell;
 use std::io::Write;
 use std::net::TcpStream;
@@ -34,7 +39,7 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::*;
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -44,6 +49,14 @@ const GLIDE_MS: f32 = 340.0;
 /// The glass tint over the wallpaper (the bar's `overviewBackdrop`).
 const BACKDROP: f32 = 0.7;
 const HOTKEY: i32 = 1;
+/// "switch" mode: a Win+Tab let go before this shows no view.
+const QUICK_TAP_MS: u32 = 250;
+/// A window asked to close that is still there comes back after this.
+const RETURN_MS: u64 = 1500;
+const TIMER_SHOW: usize = 1;
+const TIMER_RETURN: usize = 2;
+/// How far off the desktop `--away` puts the view.
+const AWAY: f32 = -30000.0;
 
 enum Event {
     Key(u16),
@@ -52,6 +65,8 @@ enum Event {
     Wheel(f32),
     Inactive,
     Hotkey,
+    Signals,
+    Timer(usize),
 }
 
 thread_local! {
@@ -72,6 +87,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_MOUSEWHEEL => push(Event::Wheel(((w.0 >> 16) as u16 as i16) as f32 / 120.0)),
         WM_ACTIVATE if w.0 & 0xffff == 0 => push(Event::Inactive),
         WM_HOTKEY => push(Event::Hotkey),
+        signals::WM_SIGNAL => push(Event::Signals),
+        WM_TIMER => push(Event::Timer(w.0)),
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let _ = ValidateRect(h, None);
@@ -139,6 +156,8 @@ struct View {
     /// Per window of each space.
     live: Vec<Vec<Option<Live>>>,
     icons: Vec<Vec<Option<ID2D1Bitmap>>>,
+    /// The same pictures, for the labels' window, which draws with its own.
+    sources: Vec<Vec<Option<IWICBitmapSource>>>,
     chosen: usize,
     scroll: f32,
     slides: Vec<f32>,
@@ -163,6 +182,14 @@ struct Timing {
     draw_ms: Vec<f32>,
     present_ms: Vec<f32>,
     thumbs: (usize, usize),
+    labels_ms: Vec<f32>,
+}
+
+/// A "switch" mode Win+Tab not shown yet.
+struct Pending {
+    direction: isize,
+    /// Further presses, to apply when it shows.
+    steps: isize,
 }
 
 struct App {
@@ -188,6 +215,28 @@ struct App {
     rest_pointer: Option<(f32, f32)>,
     timing: Timing,
     log: Option<String>,
+    write: IDWriteFactory,
+    away: bool,
+    dock: String,
+    settings: Settings,
+    /// The server takes `--keep-cursor` on a focus.
+    keep_cursor: bool,
+    /// The claiming connection's events, and what is said to it.
+    events: std::sync::mpsc::Receiver<Signal>,
+    writer: signals::Writer,
+    /// Win is held since a Win+Tab, and its release still counts.
+    held: bool,
+    presses: usize,
+    pending: Option<Pending>,
+    /// The pointer made the choice.
+    leading: bool,
+    /// Windows asked to close, and when to show them again if still there.
+    gone: Vec<(isize, Instant)>,
+    layer: Option<layer::Layer>,
+    /// What the labels on screen were drawn for, and since when.
+    labelled: Option<(u64, Vec<u32>, Instant)>,
+    /// Counts the views built.
+    generation: u64,
 }
 
 impl App {
@@ -229,27 +278,39 @@ impl App {
         None
     }
 
-    unsafe fn open(&mut self) {
-        if self.view.is_some() {
-            return;
-        }
+    /// What the bar's settings say now.
+    fn read_settings(&mut self) {
+        self.settings = model::settings(&std::fs::read_to_string(&self.dock).unwrap_or_default());
+    }
+
+    /// The workspaces as the server has them now.
+    fn workspaces(&mut self) -> Vec<(Rect, Workspace)> {
         let start = Instant::now();
         let reply = self.ask("query monitors").unwrap_or_default();
         self.timing
             .query_ms
             .push(start.elapsed().as_secs_f32() * 1000.0);
-        let monitors = model::parse(&reply);
-        let spaces = model::spaces(&monitors);
+        self.keep_cursor = reply.contains("\"--keep-cursor\"");
+        let gone: Vec<isize> = self.gone.iter().map(|g| g.0).collect();
+        model::spaces(&model::parse(&reply, self.settings.empty, &gone))
+    }
+
+    /// A view of the workspaces, its thumbnails registered. `placing`: the
+    /// window's place is worked out for it too.
+    unsafe fn gather(&mut self, placing: bool) -> Option<View> {
+        let spaces = self.workspaces();
         if spaces.is_empty() {
             self.note("nothing to show: no server, or no window");
-            return;
+            return None;
         }
         let anchor = spaces
             .iter()
             .position(|(_, s)| s.focused)
             .or_else(|| spaces.iter().position(|(_, s)| s.displayed))
             .unwrap_or(0);
-        self.place(spaces[anchor].0);
+        if placing {
+            self.place(spaces[anchor].0);
+        }
         let local = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
         let (cards, row_w, row_h) = model::row(&spaces, local, self.scale);
         let origin = (
@@ -259,12 +320,10 @@ impl App {
             ((self.screen.h - row_h) / 2.0).round(),
         );
         let target = self.render_target();
-        let mut live = Vec::new();
-        let mut icons = Vec::new();
+        let (mut live, mut icons, mut sources) = (Vec::new(), Vec::new(), Vec::new());
         let (mut shown, mut total) = (0, 0);
         for (_, space) in &spaces {
-            let mut l = Vec::new();
-            let mut i = Vec::new();
+            let (mut l, mut i, mut s) = (Vec::new(), Vec::new(), Vec::new());
             for window in &space.windows {
                 let source = HWND(window.handle as *mut core::ffi::c_void);
                 let thumb = DwmRegisterThumbnail(self.hwnd, source)
@@ -277,16 +336,25 @@ impl App {
                 total += 1;
                 shown += usize::from(thumb.is_some());
                 l.push(thumb);
-                i.push(target.as_ref().and_then(|t| self.icon(t, source)));
+                let icon = self.icon(source);
+                i.push(
+                    target
+                        .as_ref()
+                        .zip(icon.as_ref())
+                        .and_then(|(t, icon)| t.CreateBitmapFromWicBitmap(icon, None).ok()),
+                );
+                s.push(icon);
             }
             live.push(l);
             icons.push(i);
+            sources.push(s);
         }
         self.timing.thumbs = (shown, total);
         let list = model::items(&spaces);
         let chosen = model::initial(&spaces, &list);
         let slides = vec![0.0; spaces.len()];
-        self.view = Some(View {
+        self.generation += 1;
+        Some(View {
             spaces,
             list,
             cards,
@@ -294,23 +362,49 @@ impl App {
             origin,
             live,
             icons,
+            sources,
             chosen,
             scroll: 0.0,
             slides,
             anchor,
-        });
+        })
+    }
+
+    /// Show the view, on the window used before; `direction` -1: on the last
+    /// one; then `steps` further. False when there is nothing to show.
+    unsafe fn open(&mut self, direction: isize, steps: isize) -> bool {
+        if self.view.is_some() {
+            return true;
+        }
+        let start = Instant::now();
+        self.read_settings();
+        let Some(mut view) = self.gather(true) else {
+            return false;
+        };
+        let len = view.list.len();
+        if direction < 0 {
+            view.chosen = len - 1;
+        }
+        view.chosen = model::step(len, view.chosen, steps);
+        self.view = Some(view);
         self.rest_pointer = None;
+        self.leading = false;
         self.reveal_step(true, 0.0);
         // Its first frame is drawn before it is seen.
         cloak(self.hwnd, true);
+        let quiet = if self.away {
+            SWP_NOACTIVATE
+        } else {
+            SET_WINDOW_POS_FLAGS(0)
+        };
         let _ = SetWindowPos(
             self.hwnd,
             HWND_TOPMOST,
-            self.screen.x as i32,
+            (self.screen.x + self.away_by()) as i32,
             self.screen.y as i32,
             self.screen.w as i32,
             self.screen.h as i32,
-            SWP_SHOWWINDOW,
+            SWP_SHOWWINDOW | quiet,
         );
         self.phase = Phase::Opening(Instant::now());
         self.draw(0.0);
@@ -319,10 +413,320 @@ impl App {
         self.timing
             .open_ms
             .push(start.elapsed().as_secs_f32() * 1000.0);
-        let _ = SetForegroundWindow(self.hwnd);
-        let _ = SetFocus(self.hwnd);
+        if !self.away && !take_focus(self.hwnd) {
+            self.note("Windows refused the focus: the keys go elsewhere");
+        }
+        signals::say(&self.writer, "command swipe_capture on");
         self.phase = Phase::Opening(Instant::now());
         self.last_frame = None;
+        self.note_choice("shown");
+        true
+    }
+
+    fn away_by(&self) -> f32 {
+        if self.away {
+            AWAY
+        } else {
+            0.0
+        }
+    }
+
+    fn shown(&self) -> bool {
+        self.view.is_some() && !matches!(self.phase, Phase::Closing(..))
+    }
+
+    fn note_choice(&self, what: &str) {
+        if let Some(v) = self.view.as_ref() {
+            let item = v.list[v.chosen];
+            let space = &v.spaces[item.space].1;
+            let title = item.window.map_or("", |w| space.windows[w].title.as_str());
+            self.note(&format!(
+                "{what}: {} spaces, {} items, chosen {} on {} {title}",
+                v.spaces.len(),
+                v.list.len(),
+                v.chosen,
+                space.name
+            ));
+        }
+    }
+
+    /// The view made again from what the server says, the choice kept.
+    unsafe fn rebuild(&mut self, chosen: Option<String>) {
+        if !self.shown() {
+            return;
+        }
+        let Some(old) = self.view.as_ref() else {
+            return;
+        };
+        let chosen = chosen.unwrap_or_else(|| key_of(old, old.chosen));
+        let anchor = old.spaces[old.anchor].1.name.clone();
+        let slides: Vec<(String, f32)> = old
+            .spaces
+            .iter()
+            .zip(&old.slides)
+            .map(|((_, s), slide)| (s.name.clone(), *slide))
+            .collect();
+        let (scroll, at) = (old.scroll, old.chosen);
+        let Some(mut v) = self.gather(false) else {
+            return;
+        };
+        v.anchor = v
+            .spaces
+            .iter()
+            .position(|(_, s)| s.name == anchor)
+            .unwrap_or(0);
+        v.chosen = (0..v.list.len())
+            .find(|i| key_of(&v, *i) == chosen)
+            .unwrap_or(at.min(v.list.len() - 1));
+        v.scroll = scroll;
+        for (space, (_, s)) in v.spaces.iter().enumerate() {
+            if let Some((_, slide)) = slides.iter().find(|(name, _)| *name == s.name) {
+                v.slides[space] = *slide;
+            }
+        }
+        self.view = Some(v);
+        self.last_frame = None;
+        self.note_choice("rebuilt");
+    }
+
+    /// Ask the chosen window to close; the view stays, without it.
+    unsafe fn close_chosen(&mut self) {
+        if !self.shown() {
+            return;
+        }
+        let Some(v) = self.view.as_ref() else { return };
+        let item = v.list[v.chosen];
+        let Some(w) = item.window else { return };
+        let space = &v.spaces[item.space].1;
+        let handle = space.windows[w].handle;
+        let title = space.windows[w].title.clone();
+        let next = if v.chosen + 1 < v.list.len() {
+            v.chosen + 1
+        } else {
+            v.chosen.saturating_sub(1)
+        };
+        let key = if next == v.chosen {
+            format!("space:{}", space.name)
+        } else {
+            key_of(v, next)
+        };
+        self.note(&format!("close: {title}"));
+        // Letting go of Win after a close does nothing.
+        self.held = false;
+        let _ = PostMessageW(
+            HWND(handle as *mut core::ffi::c_void),
+            WM_CLOSE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        self.gone.push((
+            handle,
+            Instant::now() + std::time::Duration::from_millis(RETURN_MS),
+        ));
+        SetTimer(self.hwnd, TIMER_RETURN, 250, None);
+        self.rebuild(Some(key));
+    }
+
+    /// "switch" mode, let go before the view showed: to the window at once.
+    fn quick_switch(&mut self, direction: isize) {
+        let spaces = self.workspaces();
+        let list = model::items(&spaces);
+        if list.is_empty() {
+            return;
+        }
+        let at = if direction < 0 {
+            list.len() - 1
+        } else {
+            model::initial(&spaces, &list)
+        };
+        let command = command_for(&spaces[list[at].space].1, list[at].window);
+        self.note(&format!("sent without the view: {command}"));
+        let _ = self.ask(&command);
+    }
+
+    /// The pending "switch" mode view, shown.
+    unsafe fn show_pending(&mut self) {
+        let _ = KillTimer(self.hwnd, TIMER_SHOW);
+        if let Some(p) = self.pending.take() {
+            if !self.open(p.direction, p.steps) {
+                self.held = false;
+            }
+        }
+    }
+
+    fn drop_pending(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_SHOW);
+        }
+        self.pending = None;
+    }
+
+    /// Astur's Win+Tab, as the bar's view takes it.
+    unsafe fn heard(&mut self, signal: Signal) {
+        match signal {
+            Signal::Note(text) => self.note(&text),
+            Signal::Press {
+                shift, first: true, ..
+            } => {
+                let direction = if shift { -1 } else { 1 };
+                if matches!(self.phase, Phase::Closing(..)) {
+                    if let Phase::Closing(_, command) =
+                        std::mem::replace(&mut self.phase, Phase::Open)
+                    {
+                        self.finish(command);
+                    }
+                }
+                if self.view.is_some() {
+                    // A first press on a view left open closes it.
+                    self.send_away(None, None);
+                    return;
+                }
+                self.presses = 1;
+                self.held = true;
+                self.read_settings();
+                if self.settings.release == "switch" {
+                    self.pending = Some(Pending {
+                        direction,
+                        steps: 0,
+                    });
+                    SetTimer(self.hwnd, TIMER_SHOW, QUICK_TAP_MS, None);
+                } else if !self.open(direction, 0) {
+                    self.held = false;
+                }
+            }
+            Signal::Press { shift, repeat, .. } => {
+                if !self.held {
+                    return;
+                }
+                let direction = if shift { -1 } else { 1 };
+                if let Some(p) = self.pending.as_mut() {
+                    p.steps += direction;
+                    self.presses += 1;
+                    self.show_pending();
+                } else if self.shown() && !(self.leading && repeat) {
+                    self.presses += 1;
+                    self.leading = false;
+                    if let Some(v) = self.view.as_mut() {
+                        v.chosen = model::step(v.list.len(), v.chosen, direction);
+                    }
+                    self.last_frame = None;
+                    self.note_choice("stepped");
+                }
+            }
+            Signal::Release => {
+                if !std::mem::take(&mut self.held) {
+                    return;
+                }
+                if let Some(p) = self.pending.take() {
+                    self.drop_pending();
+                    self.quick_switch(p.direction);
+                } else if self.shown() && model::releases(&self.settings.release, self.presses) {
+                    self.go();
+                }
+            }
+            Signal::Close => self.close_chosen(),
+            Signal::Cancel => {
+                if std::mem::take(&mut self.held) {
+                    self.drop_pending();
+                    self.send_away(None, None);
+                }
+            }
+            Signal::Lost => {
+                self.held = false;
+                self.drop_pending();
+            }
+        }
+    }
+
+    /// The thumbnails' labels, in the view's pixels.
+    fn chips<'a>(&self, v: &'a View) -> Vec<layer::Chip<'a>> {
+        let screen = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
+        let mut chips = Vec::new();
+        for (at, (_, space)) in v.spaces.iter().enumerate() {
+            // The minimised windows' squares, at the foot of the box on the left.
+            let small = space.windows.iter().filter(|w| w.rect.is_none()).count();
+            for (w, window) in space.windows.iter().enumerate() {
+                if window.rect.is_none() || v.live[at][w].is_none() {
+                    continue;
+                }
+                let (block, inner) = self.block_of(v, at, w);
+                let visible = block.shared(&inner).shared(&screen);
+                if let Some(mut rect) = layer::place(visible, self.scale) {
+                    // Beside those squares, not over them.
+                    let taken = inner.x + (4.0 + 24.0 * small as f32) * self.scale;
+                    let foot = inner.y + inner.h - 28.0 * self.scale;
+                    if small > 0 && rect.x < taken && rect.y + rect.h > foot {
+                        rect.w -= taken - rect.x;
+                        rect.x = taken;
+                        if rect.w < rect.h {
+                            continue;
+                        }
+                    }
+                    chips.push(layer::Chip {
+                        rect,
+                        title: &window.title,
+                        icon: v.sources[at][w].as_ref(),
+                    });
+                }
+            }
+        }
+        chips
+    }
+
+    /// The labels, while the view stands still. True while they fade in.
+    unsafe fn label(&mut self, still: bool) -> bool {
+        let Some(mut layer) = self.layer.take() else {
+            return false;
+        };
+        let mut fading = false;
+        match self.view.as_ref() {
+            Some(v) if still => {
+                let stamp: Vec<u32> = std::iter::once(v.scroll)
+                    .chain(v.slides.iter().copied())
+                    .map(f32::to_bits)
+                    .collect();
+                let since = match &self.labelled {
+                    Some((g, s, since)) if *g == self.generation && *s == stamp => Some(*since),
+                    _ => None,
+                };
+                if let Some(since) = since {
+                    let age = since.elapsed().as_secs_f32();
+                    fading = age < 0.16;
+                    if fading {
+                        layer.fade(age / 0.12);
+                    }
+                } else {
+                    let seen = self.labelled.is_some();
+                    let drawing = Instant::now();
+                    let chips = self.chips(v);
+                    let count = chips.len();
+                    let shown = layer.show(
+                        &self.write,
+                        &self.text,
+                        &chips,
+                        (self.screen.x + self.away_by(), self.screen.y),
+                        self.scale,
+                        if seen { 1.0 } else { 0.0 },
+                    );
+                    let ms = drawing.elapsed().as_secs_f32() * 1000.0;
+                    self.timing.labels_ms.push(ms);
+                    match shown {
+                        Ok(()) => self.note(&format!("labels: {count} in {ms:.1} ms")),
+                        Err(e) => self.note(&format!("labels failed: {e}")),
+                    }
+                    let faded = std::time::Duration::from_millis(if seen { 200 } else { 0 });
+                    self.labelled = Some((self.generation, stamp, Instant::now() - faded));
+                    fading = true;
+                }
+            }
+            _ => {
+                if self.labelled.take().is_some() {
+                    layer.hide();
+                }
+            }
+        }
+        self.layer = Some(layer);
+        fading
     }
 
     /// The monitor less the bar's strip, and less one row (a window over the
@@ -461,7 +865,7 @@ impl App {
         target.CreateBitmapFromWicBitmap(&converter, None).ok()
     }
 
-    unsafe fn icon(&self, target: &ID2D1RenderTarget, window: HWND) -> Option<ID2D1Bitmap> {
+    unsafe fn icon(&self, window: HWND) -> Option<IWICBitmapSource> {
         let mut found = 0usize;
         let _ = SendMessageTimeoutW(
             window,
@@ -493,7 +897,7 @@ impl App {
                 WICBitmapPaletteTypeCustom,
             )
             .ok()?;
-        target.CreateBitmapFromWicBitmap(&converter, None).ok()
+        converter.cast().ok()
     }
 
     /// Where a window's block is in the window now, and its card's box.
@@ -789,6 +1193,10 @@ impl App {
                 }
             }
         }
+        if self.render && p >= 1.0 {
+            let chips = self.chips(v);
+            let _ = layer::draw(&target, &self.write, &self.text, &chips, (0.0, 0.0), s, 1.0);
+        }
         let drawn = drawing.elapsed().as_secs_f32() * 1000.0;
         let present = Instant::now();
         let lost = target.EndDraw(None, None).is_err();
@@ -814,16 +1222,23 @@ impl App {
         }
         self.phase = Phase::Closing(Instant::now(), command);
         self.last_frame = None;
+        self.held = false;
+        unsafe {
+            self.label(false);
+        }
     }
 
     fn go(&mut self) {
+        if !self.shown() {
+            return;
+        }
         let Some(v) = self.view.as_ref() else { return };
         let item = v.list[v.chosen];
-        let space = &v.spaces[item.space].1;
-        let command = match item.window {
-            Some(w) => format!("command focus --container-id {}", space.windows[w].id),
-            None => format!("command focus --workspace {}", space.name),
-        };
+        let mut command = command_for(&v.spaces[item.space].1, item.window);
+        // The pointer chose: it stays where the hand put it.
+        if self.leading && self.keep_cursor {
+            command.push_str(" --keep-cursor");
+        }
         self.send_away(Some(command), Some(item.space));
     }
 
@@ -835,8 +1250,12 @@ impl App {
             std::thread::sleep(std::time::Duration::from_millis(90));
         }
         let _ = ShowWindow(self.hwnd, SW_HIDE);
+        signals::say(&self.writer, "command swipe_capture off");
+        let _ = KillTimer(self.hwnd, TIMER_RETURN);
+        self.gone.clear();
         self.view = None;
         self.phase = Phase::Open;
+        self.note("hidden");
     }
 
     /// One frame of whatever moves. False once all is still.
@@ -873,7 +1292,8 @@ impl App {
         if !gliding && matches!(self.phase, Phase::Opening(_)) {
             self.phase = Phase::Open;
         }
-        let moving = gliding || sliding;
+        let still = !gliding && !sliding && matches!(self.phase, Phase::Open);
+        let moving = self.label(still) || gliding || sliding;
         if !moving {
             self.last_frame = None;
         }
@@ -911,13 +1331,47 @@ impl App {
     }
 
     fn event(&mut self, e: Event, keep: bool) {
-        if matches!(e, Event::Hotkey) {
-            if self.view.is_none() {
-                unsafe { self.open() }
-            } else {
-                self.send_away(None, None);
+        match e {
+            Event::Hotkey => {
+                if self.view.is_none() {
+                    self.held = false;
+                    unsafe {
+                        self.open(1, 0);
+                    }
+                } else {
+                    self.send_away(None, None);
+                }
+                return;
             }
-            return;
+            Event::Signals => {
+                while let Ok(signal) = self.events.try_recv() {
+                    unsafe { self.heard(signal) }
+                }
+                return;
+            }
+            Event::Timer(TIMER_SHOW) => {
+                unsafe { self.show_pending() }
+                return;
+            }
+            Event::Timer(TIMER_RETURN) => {
+                let now = Instant::now();
+                // Only one still there is worth making the view again for.
+                let back = self.gone.iter().any(|(handle, until)| unsafe {
+                    let window = HWND(*handle as *mut core::ffi::c_void);
+                    *until <= now && IsWindowVisible(window).as_bool()
+                });
+                self.gone.retain(|g| g.1 > now);
+                if self.gone.is_empty() {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_RETURN);
+                    }
+                }
+                if back {
+                    unsafe { self.rebuild(None) }
+                }
+                return;
+            }
+            _ => {}
         }
         if self.view.is_none() || matches!(self.phase, Phase::Closing(..)) {
             return;
@@ -930,6 +1384,7 @@ impl App {
                 if (x - rest.0).abs() + (y - rest.1).abs() > 3.0 {
                     if let (Some(i), Some(v)) = (self.item_at(x, y), self.view.as_mut()) {
                         v.chosen = i;
+                        self.leading = true;
                         self.rest_pointer = Some((x, y));
                     }
                 }
@@ -939,6 +1394,7 @@ impl App {
                     if let Some(v) = self.view.as_mut() {
                         v.chosen = i;
                     }
+                    self.leading = true;
                     self.go();
                 } else if let Some(card) = self.card_at(x, y) {
                     let name = self.view.as_ref().map(|v| v.spaces[card].1.name.clone());
@@ -972,6 +1428,10 @@ impl App {
             self.go();
             return;
         }
+        if key == VK_DELETE {
+            unsafe { self.close_chosen() }
+            return;
+        }
         let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         let blocks: Vec<Rect> = match self.view.as_ref() {
             Some(v) => v
@@ -994,7 +1454,9 @@ impl App {
             VK_UP => model::vertical(&v.list, &blocks, v.chosen, false),
             _ => v.chosen,
         };
+        self.leading = false;
         self.last_frame = None;
+        self.note_choice("key");
     }
 
     /// Messages, then frames while something moves. Waits when nothing does.
@@ -1046,6 +1508,52 @@ unsafe fn dispatch(msg: &MSG) {
     }
     let _ = TranslateMessage(msg);
     DispatchMessageW(msg);
+}
+
+/// What stands for an item while the view is made again.
+fn key_of(v: &View, at: usize) -> String {
+    let item = v.list[at];
+    let space = &v.spaces[item.space].1;
+    match item.window {
+        Some(w) => space.windows[w].id.clone(),
+        None => format!("space:{}", space.name),
+    }
+}
+
+fn command_for(space: &Workspace, window: Option<usize>) -> String {
+    match window {
+        Some(w) => format!("command focus --container-id {}", space.windows[w].id),
+        None => format!("command focus --workspace {}", space.name),
+    }
+}
+
+/// The keyboard for a view opened by another program's keys: the foreground
+/// thread's input joined for the time of asking, as Astur does.
+unsafe fn take_focus(h: HWND) -> bool {
+    let front = GetForegroundWindow();
+    let own = GetCurrentThreadId();
+    let other = GetWindowThreadProcessId(front, None);
+    let attach = other != 0 && other != own && !IsHungAppWindow(front).as_bool();
+    if attach {
+        let _ = AttachThreadInput(own, other, TRUE);
+    }
+    let mut took = SetForegroundWindow(h).as_bool();
+    let _ = BringWindowToTop(h);
+    let _ = SetFocus(h);
+    if attach {
+        let _ = AttachThreadInput(own, other, FALSE);
+    }
+    if !took {
+        // An empty input event: the last one to send input may take the front.
+        let nudge = INPUT {
+            r#type: INPUT_MOUSE,
+            ..Default::default()
+        };
+        SendInput(&[nudge], std::mem::size_of::<INPUT>() as i32);
+        took = SetForegroundWindow(h).as_bool();
+        let _ = SetFocus(h);
+    }
+    took
 }
 
 /// The thumbnail drawn at `block`, cut to `visible` by taking less of it.
@@ -1296,6 +1804,17 @@ unsafe fn start(
         }
         Ok(f)
     };
+    let away = flag("--away");
+    let dock = value("--dock").unwrap_or_else(|| {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        format!("{local}\\YASB\\dock.json")
+    });
+    let (sender, events) = std::sync::mpsc::channel();
+    let writer = signals::Writer::default();
+    if away {
+        let _ = SetWindowTextW(hwnd, w!("astur-overview-away"));
+    }
+    let labels = layer::Layer::new(hwnd, instance.into(), &factory, "Workspace overview labels");
     let mut app = App {
         hwnd,
         url: value("--url").unwrap_or_else(|| "ws://127.0.0.1:6123".into()),
@@ -1317,11 +1836,28 @@ unsafe fn start(
         rest_pointer: None,
         timing: Timing::default(),
         log: value("--log"),
+        layer: labels.ok(),
+        write,
+        away,
+        dock,
+        settings: model::settings(""),
+        keep_cursor: false,
+        events,
+        writer: writer.clone(),
+        held: false,
+        presses: 0,
+        pending: None,
+        leading: false,
+        gone: Vec::new(),
+        labelled: None,
+        generation: 0,
     };
     let keep = flag("--keep");
     if let Some(path) = value("--render") {
+        // Nothing on screen, and no focus taken.
+        app.away = true;
         app.render = true;
-        app.open();
+        app.open(1, 0);
         let tabs = value("--tab").and_then(|n| n.parse::<isize>().ok());
         if let Some(v) = app.view.as_mut() {
             v.chosen = model::step(v.list.len(), v.chosen, tabs.unwrap_or(0));
@@ -1343,7 +1879,7 @@ unsafe fn start(
         return Ok(());
     }
     if let Some(path) = value("--shot") {
-        app.open();
+        app.open(1, 0);
         let at = value("--at").and_then(|a| a.parse::<u64>().ok());
         app.wait(at.unwrap_or(900));
         if app.view.is_some() {
@@ -1354,14 +1890,20 @@ unsafe fn start(
         return Ok(());
     }
     if flag("--resident") {
-        RegisterHotKey(
-            hwnd,
-            HOTKEY,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            u32::from(b'O'),
-        )?;
+        if !away
+            && RegisterHotKey(
+                hwnd,
+                HOTKEY,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(b'O'),
+            )
+            .is_err()
+        {
+            app.note("Ctrl+Alt+O is taken by another program");
+        }
+        signals::listen(app.url.clone(), hwnd.0 as isize, sender, writer);
         if flag("--open") {
-            app.open();
+            app.open(1, 0);
         } else {
             // The graphics and the wallpaper ready, so the first press is as
             // quick as the next ones.
@@ -1375,7 +1917,7 @@ unsafe fn start(
         }
         app.run(keep, false);
     } else {
-        app.open();
+        app.open(1, 0);
         app.run(keep, true);
     }
     Ok(())
@@ -1385,7 +1927,7 @@ unsafe fn bench(app: &mut App, n: usize, out: Option<String>) {
     let before = memory();
     let mut open_memory = (0.0, 0.0);
     for _ in 0..n {
-        app.open();
+        app.open(1, 0);
         app.wait(700);
         open_memory = memory();
         app.send_away(None, None);
@@ -1418,7 +1960,8 @@ unsafe fn bench(app: &mut App, n: usize, out: Option<String>) {
         summary("request to first picture", t.open_ms),
         summary("time between frames while gliding", t.frames_ms)
             + &summary("  of which drawing", t.draw_ms)
-            + &summary("  of which present", t.present_ms),
+            + &summary("  of which present", t.present_ms)
+            + &summary("labels, drawn once still", t.labels_ms),
         before.0,
         before.1,
         open_memory.0,
