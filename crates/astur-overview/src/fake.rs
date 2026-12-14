@@ -233,6 +233,11 @@ fn monitors(plan: &[(usize, i32, i32, i32, i32)], handles: &[isize]) -> Value {
                 .collect();
             json!({
                 "name": (space + 1).to_string(),
+                "wallpaper": if space == 1 {
+                    json!(r"C:\Windows\Web\Wallpaper\Windows\img0.jpg")
+                } else {
+                    Value::Null
+                },
                 "layout": if space == 0 { "scrolling" } else { "dwindle" },
                 "isDisplayed": space == 0, "hasFocus": space == 0, "children": windows,
             })

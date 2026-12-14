@@ -97,3 +97,46 @@ pub unsafe fn register(window: HWND) -> windows::core::Result<()> {
     .into();
     RegisterDragDrop(window, &target)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
+    use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE};
+
+    /// A real file's data object, as Explorer hands it over: heard, and
+    /// refused. With no window the message stays on this thread.
+    #[test]
+    fn a_real_file_is_heard_and_never_taken() {
+        unsafe {
+            OleInitialize(None).unwrap();
+            let file = std::env::current_exe().unwrap();
+            let item: IShellItem =
+                SHCreateItemFromParsingName(&HSTRING::from(file.as_os_str()), None).unwrap();
+            let data: IDataObject = item.BindToHandler(None, &BHID_DataObject).unwrap();
+            let target: IDropTarget = Target {
+                window: HWND::default(),
+                files: Default::default(),
+            }
+            .into();
+            let next = || {
+                let mut msg = MSG::default();
+                PeekMessageW(&mut msg, None, WM_FILES, WM_FILES, PM_REMOVE)
+                    .as_bool()
+                    .then_some(msg.wParam.0)
+            };
+            let mut effect = DROPEFFECT_COPY;
+            let at = POINTL { x: 5, y: 6 };
+            target
+                .DragEnter(&data, MODIFIERKEYS_FLAGS(0), at, &mut effect)
+                .unwrap();
+            assert_eq!((next(), effect), (Some(1), DROPEFFECT_NONE));
+            effect = DROPEFFECT_MOVE;
+            target
+                .Drop(&data, MODIFIERKEYS_FLAGS(0), at, &mut effect)
+                .unwrap();
+            assert_eq!((next(), effect), (Some(0), DROPEFFECT_NONE));
+        }
+    }
+}

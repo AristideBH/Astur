@@ -52,6 +52,8 @@ pub struct Window {
 pub struct Workspace {
     pub name: String,
     pub layout: String,
+    /// Its own picture, "" for the desktop's.
+    pub wallpaper: String,
     pub displayed: bool,
     pub focused: bool,
     pub windows: Vec<Window>,
@@ -270,6 +272,7 @@ pub fn parse(text: &str, empty: bool, gone: &[isize]) -> Vec<Monitor> {
                         Workspace {
                             name: n["name"].as_str().unwrap_or("").to_string(),
                             layout: n["layout"].as_str().unwrap_or("").to_string(),
+                            wallpaper: n["wallpaper"].as_str().unwrap_or("").to_string(),
                             displayed: n["isDisplayed"] == true,
                             focused: n["hasFocus"] == true,
                             windows,

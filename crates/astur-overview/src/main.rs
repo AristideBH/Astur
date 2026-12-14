@@ -29,7 +29,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::time::Instant;
 use tungstenite::{Message, WebSocket};
-use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::core::{w, Interface, HSTRING};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -267,6 +267,11 @@ struct App {
     centred: IDWriteTextFormat,
     wic: IWICImagingFactory,
     wallpaper: Option<ID2D1Bitmap>,
+    /// The desktop's picture as it was loaded.
+    wallpaper_path: String,
+    /// The cards' pictures, decoded once, and as the target has them.
+    pictures: std::collections::HashMap<String, Option<IWICBitmapSource>>,
+    bitmaps: std::collections::HashMap<String, ID2D1Bitmap>,
     /// The window's place on the desktop.
     screen: Rect,
     scale: f32,
@@ -402,6 +407,9 @@ impl App {
             ((self.screen.h - row_h) / 2.0).round(),
         );
         let target = self.render_target();
+        if let Some(t) = &target {
+            self.load_pictures(t, &spaces);
+        }
         let (mut live, mut icons, mut sources) = (Vec::new(), Vec::new(), Vec::new());
         let (mut shown, mut total) = (0, 0);
         for (_, space) in &spaces {
@@ -1167,6 +1175,42 @@ impl App {
         ));
     }
 
+    /// All that lies over the thumbnails of a still view.
+    fn scene<'a>(&'a self, v: &'a View) -> layer::Scene<'a> {
+        let screen = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
+        let s = self.scale;
+        let radius = (self.settings.radius - 14.0).max(4.0) * s;
+        let accent = self.accent();
+        let chosen = v.list[v.chosen];
+        let mut rounds = Vec::new();
+        for (at, (_, space)) in v.spaces.iter().enumerate() {
+            let path = picture_of(space, &self.wallpaper_path);
+            for (w, window) in space.windows.iter().enumerate() {
+                if window.rect.is_none() || v.live[at][w].is_none() {
+                    continue;
+                }
+                let (block, inner) = self.block_of(v, at, w);
+                let rect = block.shared(&inner).shared(&screen);
+                if rect.w < 2.0 * radius || rect.h < 2.0 * radius {
+                    continue;
+                }
+                let on = chosen.space == at && chosen.window == Some(w);
+                rounds.push(layer::Round {
+                    rect,
+                    radius,
+                    area: inner,
+                    picture: self.pictures.get(path).and_then(Option::as_ref),
+                    ring: (on || window.drawer).then_some(accent),
+                });
+            }
+        }
+        layer::Scene {
+            rounds,
+            chips: self.chips(v),
+            cross: self.cross().map(|c| (c, self.on_cross)),
+        }
+    }
+
     /// The thumbnails' labels, in the view's pixels.
     fn chips<'a>(&self, v: &'a View) -> Vec<layer::Chip<'a>> {
         let screen = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
@@ -1212,7 +1256,8 @@ impl App {
             Some(v) if still => {
                 let stamp: Vec<u32> = std::iter::once(v.scroll)
                     .chain(v.slides.iter().copied())
-                    // The cross goes with the choice.
+                    // The rings and the cross go with the choice.
+                    .chain([v.chosen as f32])
                     .chain(
                         self.cross()
                             .map(|c| c.x + c.y * 7.0 + f32::from(self.on_cross)),
@@ -1232,17 +1277,16 @@ impl App {
                 } else {
                     let seen = self.labelled.is_some();
                     let drawing = Instant::now();
-                    let chips = self.chips(v);
-                    let count = chips.len();
+                    let scene = self.scene(v);
+                    let count = scene.chips.len();
                     let shown = layer.show(
                         &self.write,
                         &self.text,
-                        &chips,
+                        &scene,
                         (self.screen.x + self.away_by(), self.screen.y),
                         self.scale,
                         if seen { 1.0 } else { 0.0 },
                         self.dark,
-                        self.cross().map(|c| (c, self.on_cross)),
                     );
                     let ms = drawing.elapsed().as_secs_f32() * 1000.0;
                     self.timing.labels_ms.push(ms);
@@ -1416,25 +1460,84 @@ impl App {
                 .ok()?
         };
         self.brush = target.CreateSolidColorBrush(&white(1.0), None).ok();
-        self.wallpaper = self.load_wallpaper(&target);
+        self.wallpaper_path.clear();
+        self.bitmaps.clear();
         self.target = Some(target.clone());
         Some(target)
     }
 
-    /// The desktop's picture, scaled to cover the screen.
-    unsafe fn load_wallpaper(&self, target: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
-        let mut path = [0u16; 520];
-        SystemParametersInfoW(
-            SPI_GETDESKWALLPAPER,
-            path.len() as u32,
-            Some(path.as_mut_ptr().cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .ok()?;
+    /// The desktop's picture and each card's, loaded where they changed.
+    unsafe fn load_pictures(&mut self, target: &ID2D1RenderTarget, spaces: &[(Rect, Workspace)]) {
+        let desktop = desktop_picture();
+        if desktop != self.wallpaper_path {
+            self.wallpaper = self.load_wallpaper(target, &desktop);
+            self.wallpaper_path = desktop.clone();
+        }
+        for (_, space) in spaces {
+            let path = picture_of(space, &desktop);
+            if !self.pictures.contains_key(path) {
+                let picture = self.decode(path);
+                self.pictures.insert(path.to_string(), picture);
+            }
+            if !self.bitmaps.contains_key(path) {
+                if let Some(Some(source)) = self.pictures.get(path) {
+                    if let Ok(bitmap) = target.CreateBitmapFromWicBitmap(source, None) {
+                        self.bitmaps.insert(path.to_string(), bitmap);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A picture at a card's size, kept in memory.
+    unsafe fn decode(&self, path: &str) -> Option<IWICBitmapSource> {
         let frame = self
             .wic
             .CreateDecoderFromFilename(
-                PCWSTR(path.as_ptr()),
+                &HSTRING::from(path),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?
+            .GetFrame(0)
+            .ok()?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        let k = (1200.0 / w.max(1) as f32).min(1.0);
+        let scaler = self.wic.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(
+                &frame,
+                (w as f32 * k).ceil() as u32,
+                (h as f32 * k).ceil() as u32,
+                WICBitmapInterpolationModeFant,
+            )
+            .ok()?;
+        let converter = self.wic.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        self.wic
+            .CreateBitmapFromSource(&converter, WICBitmapCacheOnLoad)
+            .ok()?
+            .cast()
+            .ok()
+    }
+
+    /// The desktop's picture, scaled to cover the screen.
+    unsafe fn load_wallpaper(&self, target: &ID2D1RenderTarget, path: &str) -> Option<ID2D1Bitmap> {
+        let frame = self
+            .wic
+            .CreateDecoderFromFilename(
+                &HSTRING::from(path),
                 None,
                 GENERIC_READ,
                 WICDecodeMetadataCacheOnDemand,
@@ -1632,7 +1735,21 @@ impl App {
         };
         let base = tone(0.125, 0.953);
         target.Clear(Some(&rgb(base, base, base, 1.0)));
-        if let Some(picture) = &self.wallpaper {
+        // Gone to another workspace: its picture, the screen not being it yet.
+        let landing = match &self.phase {
+            Phase::Closing(_, Some(_)) if !v.spaces[v.anchor].1.displayed => self
+                .bitmaps
+                .get(picture_of(&v.spaces[v.anchor].1, &self.wallpaper_path)),
+            _ => None,
+        };
+        if let Some(picture) = landing {
+            let size = picture.GetSize();
+            let all = Rect::new(0.0, 0.0, screen_w, screen_h);
+            if let Ok(wide) = target.CreateBitmapBrush(picture, None, None) {
+                wide.SetTransform(&layer::cover((size.width, size.height), all));
+                target.FillRectangle(&d2d(all), &wide);
+            }
+        } else if let Some(picture) = &self.wallpaper {
             let size = picture.GetSize();
             let place = Rect::new(
                 (screen_w - size.width) / 2.0,
@@ -1771,7 +1888,17 @@ impl App {
                     ink(0.8 * alpha),
                 );
             }
-            fill(inner, (corner - 6.0).max(4.0) * s, white(0.03 * alpha));
+            let box_radius = (corner - 6.0).max(4.0) * s;
+            let path = picture_of(space, &self.wallpaper_path);
+            if let Some(picture) = self.bitmaps.get(path) {
+                let size = picture.GetSize();
+                if let Ok(paint) = target.CreateBitmapBrush(picture, None, None) {
+                    paint.SetTransform(&layer::cover((size.width, size.height), inner));
+                    paint.SetOpacity(alpha);
+                    target.FillRoundedRectangle(&rounded(inner, box_radius), &paint);
+                }
+            }
+            fill(inner, box_radius, white(0.03 * alpha));
             line(inner, (corner - 6.0).max(4.0) * s, s, white(0.07 * alpha));
             if space.focused {
                 fill(
@@ -1826,7 +1953,7 @@ impl App {
                             visible.w + 4.0 * s,
                             visible.h + 4.0 * s,
                         ),
-                        4.0 * s,
+                        (corner - 8.0).max(4.0) * s + 2.0 * s,
                         2.5 * s,
                         D2D1_COLOR_F { a: p, ..accent },
                     );
@@ -1910,17 +2037,16 @@ impl App {
             write("Move to drawer", text, &self.centred, ink(0.95));
         }
         if self.render && p >= 1.0 {
-            let chips = self.chips(v);
+            let scene = self.scene(v);
             let _ = layer::draw(
                 &target,
                 &self.write,
                 &self.text,
-                &chips,
+                &scene,
                 (0.0, 0.0),
                 s,
                 1.0,
                 dark,
-                self.cross().map(|c| (c, false)),
             );
         }
         let drawn = drawing.elapsed().as_secs_f32() * 1000.0;
@@ -2663,6 +2789,32 @@ unsafe fn text_format(
     Ok(f)
 }
 
+/// The picture Windows shows on the desktop now.
+fn desktop_picture() -> String {
+    let mut path = [0u16; 520];
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            path.len() as u32,
+            Some(path.as_mut_ptr().cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if read.is_err() {
+        return String::new();
+    }
+    let end = path.iter().position(|c| *c == 0).unwrap_or(0);
+    String::from_utf16_lossy(&path[..end])
+}
+
+fn picture_of<'a>(space: &'a Workspace, desktop: &'a str) -> &'a str {
+    if space.wallpaper.is_empty() {
+        desktop
+    } else {
+        &space.wallpaper
+    }
+}
+
 fn connect(url: &str) -> Option<WebSocket<TcpStream>> {
     let address = url.strip_prefix("ws://")?.trim_end_matches('/');
     let stream = TcpStream::connect(address).ok()?;
@@ -2882,6 +3034,9 @@ unsafe fn start(
         centred: text_format(&write, dpi / 96.0, true)?,
         wic,
         wallpaper: None,
+        wallpaper_path: String::new(),
+        pictures: Default::default(),
+        bitmaps: Default::default(),
         screen: Rect::default(),
         scale: dpi / 96.0,
         view: None,

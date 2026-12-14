@@ -4,6 +4,7 @@
 
 use crate::model::Rect;
 use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -20,6 +21,159 @@ pub struct Chip<'a> {
     pub icon: Option<&'a IWICBitmapSource>,
 }
 
+/// A thumbnail's corners, which Windows draws square: covered with what lies
+/// behind, its card's picture, and its ring drawn again over that.
+pub struct Round<'a> {
+    pub rect: Rect,
+    pub radius: f32,
+    /// The card's box, which the picture covers.
+    pub area: Rect,
+    pub picture: Option<&'a IWICBitmapSource>,
+    pub ring: Option<D2D1_COLOR_F>,
+}
+
+/// What lies over the thumbnails once the view stands still.
+#[derive(Default)]
+pub struct Scene<'a> {
+    pub rounds: Vec<Round<'a>>,
+    pub chips: Vec<Chip<'a>>,
+    /// The close button, and whether the pointer is on it.
+    pub cross: Option<(Rect, bool)>,
+}
+
+/// A picture of `size` scaled and centred so that it covers `area`.
+pub fn cover(size: (f32, f32), area: Rect) -> Matrix3x2 {
+    let k = (area.w / size.0.max(1.0)).max(area.h / size.1.max(1.0));
+    Matrix3x2 {
+        M11: k,
+        M12: 0.0,
+        M21: 0.0,
+        M22: k,
+        M31: area.x + (area.w - size.0 * k) / 2.0,
+        M32: area.y + (area.h - size.1 * k) / 2.0,
+    }
+}
+
+/// The white veil of a card's box over its picture.
+pub fn veil(dark: bool) -> D2D1_COLOR_F {
+    let v = if dark { 1.0 } else { 0.0 };
+    D2D1_COLOR_F {
+        r: v,
+        g: v,
+        b: v,
+        a: 0.03,
+    }
+}
+
+unsafe fn corners(
+    target: &ID2D1RenderTarget,
+    rounds: &[Round],
+    origin: (f32, f32),
+    scale: f32,
+    dark: bool,
+) -> windows::core::Result<()> {
+    let factory = target.GetFactory()?;
+    let shade = target.CreateSolidColorBrush(&veil(dark), None)?;
+    let under = if dark { 0.125 } else { 0.953 };
+    let plain = target.CreateSolidColorBrush(
+        &D2D1_COLOR_F {
+            r: under,
+            g: under,
+            b: under,
+            a: 1.0,
+        },
+        None,
+    )?;
+    let point = |x: f32, y: f32| D2D_POINT_2F { x, y };
+    for round in rounds {
+        let r = round.rect.moved(-origin.0, -origin.1);
+        let radius = round.radius.min(r.w / 2.0).min(r.h / 2.0);
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        // Each corner: the point of the square, back along one side, and the
+        // quarter circle to the other.
+        for (x, y, dx, dy, turn) in [
+            (r.x, r.y, 1.0, 1.0, D2D1_SWEEP_DIRECTION_CLOCKWISE),
+            (
+                r.x + r.w,
+                r.y,
+                -1.0,
+                1.0,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+            ),
+            (
+                r.x,
+                r.y + r.h,
+                1.0,
+                -1.0,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+            ),
+            (
+                r.x + r.w,
+                r.y + r.h,
+                -1.0,
+                -1.0,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            ),
+        ] {
+            // Half a pixel past the edge, so that no seam shows.
+            let (cx, cy) = (x - 0.5 * dx, y - 0.5 * dy);
+            sink.BeginFigure(point(cx, cy), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(point(x + radius * dx, cy));
+            sink.AddLine(point(x + radius * dx, y));
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: point(x, y + radius * dy),
+                size: D2D_SIZE_F {
+                    width: radius,
+                    height: radius,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: match turn {
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE => D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    _ => D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                },
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(point(cx, y + radius * dy));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        sink.Close()?;
+        match round.picture {
+            Some(picture) => {
+                let bitmap = target.CreateBitmapFromWicBitmap(picture, None)?;
+                let size = bitmap.GetSize();
+                let brush = target.CreateBitmapBrush(&bitmap, None, None)?;
+                let area = round.area.moved(-origin.0, -origin.1);
+                brush.SetTransform(&cover((size.width, size.height), area));
+                target.FillGeometry(&path, &brush, None);
+            }
+            None => target.FillGeometry(&path, &plain, None),
+        }
+        target.FillGeometry(&path, &shade, None);
+        if let Some(color) = round.ring {
+            shade.SetColor(&color);
+            let out = 2.0 * scale;
+            target.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: r.x - out,
+                        top: r.y - out,
+                        right: r.x + r.w + out,
+                        bottom: r.y + r.h + out,
+                    },
+                    radiusX: radius + out,
+                    radiusY: radius + out,
+                },
+                &shade,
+                2.5 * scale,
+                None,
+            );
+            shade.SetColor(&veil(dark));
+        }
+    }
+    Ok(())
+}
+
 /// Where the label of a thumbnail seen at `visible` goes; None: no room.
 pub fn place(visible: Rect, scale: f32) -> Option<Rect> {
     let (side, margin) = (28.0 * scale, 6.0 * scale);
@@ -34,18 +188,19 @@ pub fn place(visible: Rect, scale: f32) -> Option<Rect> {
     ))
 }
 
-/// Draw the chips, inside BeginDraw, their places moved by `-origin`.
+/// Draw the scene, inside BeginDraw, its places moved by `-origin`.
 pub unsafe fn draw(
     target: &ID2D1RenderTarget,
     write: &IDWriteFactory,
     format: &IDWriteTextFormat,
-    chips: &[Chip],
+    scene: &Scene,
     origin: (f32, f32),
     scale: f32,
     alpha: f32,
     dark: bool,
-    cross: Option<(Rect, bool)>,
 ) -> windows::core::Result<()> {
+    corners(target, &scene.rounds, origin, scale, dark)?;
+    let (chips, cross) = (&scene.chips, scene.cross);
     let color = |r: f32, g: f32, b: f32, a: f32| D2D1_COLOR_F {
         r,
         g,
@@ -221,40 +376,52 @@ impl Layer {
         })
     }
 
-    /// Draw `chips` (in the view's pixels) and show them, at `alpha`. `at`:
+    /// Draw the scene (in the view's pixels) and show it, at `alpha`. `at`:
     /// where the view's left and top are on the desktop.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn show(
         &mut self,
         write: &IDWriteFactory,
         format: &IDWriteTextFormat,
-        chips: &[Chip],
+        scene: &Scene,
         at: (f32, f32),
         scale: f32,
         alpha: f32,
         dark: bool,
-        cross: Option<(Rect, bool)>,
     ) -> windows::core::Result<()> {
-        let Some(first) = chips.first().map(|c| c.rect).or(cross.map(|c| c.0)) else {
+        // Room for the rings, which lie outside their windows.
+        let out = 4.0 * scale;
+        let mut all = scene
+            .rounds
+            .iter()
+            .map(|r| {
+                Rect::new(
+                    r.rect.x - out,
+                    r.rect.y - out,
+                    r.rect.w + 2.0 * out,
+                    r.rect.h + 2.0 * out,
+                )
+            })
+            .chain(scene.chips.iter().map(|c| c.rect))
+            .chain(scene.cross.map(|c| c.0));
+        let Some(first) = all.next() else {
             self.hide();
             return Ok(());
         };
-        let (mut l, mut t, mut r, mut b) = (first.x, first.y, 0.0f32, 0.0f32);
-        for rect in chips.iter().map(|c| c.rect).chain(cross.map(|c| c.0)) {
+        let (mut l, mut t) = (first.x, first.y);
+        let (mut r, mut b) = (first.x + first.w, first.y + first.h);
+        for rect in all {
             l = l.min(rect.x);
             t = t.min(rect.y);
             r = r.max(rect.x + rect.w);
             b = b.max(rect.y + rect.h);
         }
+        let (l, t) = (l.floor().max(0.0), t.floor().max(0.0));
         self.paint(
             Rect::new(l, t, r - l, b - t),
             at,
             alpha,
-            |target, origin| {
-                draw(
-                    target, write, format, chips, origin, scale, 1.0, dark, cross,
-                )
-            },
+            |target, origin| draw(target, write, format, scene, origin, scale, 1.0, dark),
         )
     }
 
