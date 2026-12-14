@@ -269,6 +269,11 @@ pub struct Server {
     pub cycle: Vec<String>,
     /// Four fingers up or down go to the claimant of Win+Tab alone.
     pub claim_swipes: bool,
+    /// `command focus` takes `--instant`: no switch animation after ours.
+    pub instant: bool,
+    /// Astur's `overview_hidden_count` and `overview_minimized`.
+    pub hidden_count: bool,
+    pub minimized: bool,
 }
 
 pub fn server(text: &str) -> Server {
@@ -277,6 +282,11 @@ pub fn server(text: &str) -> Server {
     Server {
         drawer: data["drawer"] == true,
         claim_swipes: data["claim_swipes"] == true,
+        instant: data["focus_flags"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|f| f == "--instant")),
+        hidden_count: data["overview"]["hidden_count"] == true,
+        minimized: data["overview"]["minimized"] == true,
         cycle: data["layout_cycle"]
             .as_array()
             .into_iter()
@@ -284,6 +294,77 @@ pub fn server(text: &str) -> Server {
             .filter_map(|l| l.as_str().map(String::from))
             .collect(),
     }
+}
+
+/// A value on its way to another, as the bar's `Behavior`s take it.
+#[derive(Clone, Copy, Debug)]
+pub struct Tween {
+    from: f32,
+    pub to: f32,
+    since: std::time::Instant,
+    ms: f32,
+}
+
+impl Tween {
+    pub fn still(value: f32) -> Self {
+        Tween {
+            from: value,
+            to: value,
+            since: std::time::Instant::now(),
+            ms: 0.0,
+        }
+    }
+
+    /// From where it is now; `ms` 0: there at once.
+    pub fn towards(&mut self, to: f32, ms: f32, now: std::time::Instant) {
+        if to != self.to {
+            self.from = self.at(now);
+            (self.to, self.since, self.ms) = (to, now, ms);
+        }
+    }
+
+    fn part(&self, now: std::time::Instant) -> f32 {
+        if self.ms <= 0.0 {
+            return 1.0;
+        }
+        (now.saturating_duration_since(self.since).as_secs_f32() * 1000.0 / self.ms).min(1.0)
+    }
+
+    /// Eased out on a cubic, as `Easing.OutCubic`.
+    pub fn at(&self, now: std::time::Instant) -> f32 {
+        let left = 1.0 - self.part(now);
+        self.from + (self.to - self.from) * (1.0 - left * left * left)
+    }
+
+    pub fn done(&self, now: std::time::Instant) -> bool {
+        self.part(now) >= 1.0
+    }
+}
+
+/// The accent the bar draws with when `accentCustom` is empty, as its theme
+/// (`themes/dock.qml`) has it: Qt's accent, Windows' light 2 in dark mode and
+/// its own accent in light mode, 5 % lighter or 15 % darker. `palette` is the
+/// registry's `AccentPalette`, four bytes a shade.
+pub fn bar_accent(palette: &[u8], dark: bool) -> Option<(f32, f32, f32)> {
+    let at = if dark { 4 } else { 12 };
+    let c = palette.get(at..at + 3)?;
+    let (r, g, b) = (c[0] as f32, c[1] as f32, c[2] as f32);
+    let (r, g, b) = if dark {
+        // `Qt.lighter`: HSV value up; what passes white comes off saturation.
+        let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+        let value = most * 1.05;
+        if value <= 255.0 {
+            (r * 1.05, g * 1.05, b * 1.05)
+        } else {
+            let was = (most - least) / most;
+            let now = (was - (value - 255.0) / 255.0).max(0.0);
+            let part = |x: f32| 255.0 * (1.0 - now * (most - x) / (most - least).max(1.0));
+            (part(r), part(g), part(b))
+        }
+    } else {
+        (r / 1.15, g / 1.15, b / 1.15)
+    };
+    Some((r / 255.0, g / 255.0, b / 255.0))
 }
 
 /// When along the spring only `y` of the way is left, first.
@@ -925,5 +1006,20 @@ mod tests {
         assert_eq!(title("3", false), "");
         assert_eq!(title("3", true), "3");
         assert_eq!(title("web", false), "web");
+    }
+
+    #[test]
+    fn the_accent_is_the_bars_and_a_tween_ends_where_it_was_sent() {
+        let palette = [0, 0, 0, 0, 0x78, 0xca, 0xea, 0];
+        let (r, g, b) = bar_accent(&palette, true).unwrap();
+        let byte = |v: f32| (v * 255.0).round() as u8;
+        // What the bar showed on screen with this palette: #7ED4F6.
+        assert_eq!((byte(r), byte(g), byte(b)), (0x7e, 0xd4, 0xf6));
+        let now = std::time::Instant::now();
+        let mut t = Tween::still(0.0);
+        t.towards(2.0, 180.0, now);
+        assert!(t.at(now) < 0.01 && !t.done(now));
+        let later = now + std::time::Duration::from_millis(200);
+        assert!(t.at(later) == 2.0 && t.done(later));
     }
 }

@@ -29,7 +29,6 @@ pub struct Round<'a> {
     /// The card's box, which the picture covers.
     pub area: Rect,
     pub picture: Option<&'a IWICBitmapSource>,
-    pub ring: Option<D2D1_COLOR_F>,
 }
 
 /// What lies over the thumbnails once the view stands still.
@@ -69,7 +68,6 @@ unsafe fn corners(
     target: &ID2D1RenderTarget,
     rounds: &[Round],
     origin: (f32, f32),
-    scale: f32,
     dark: bool,
 ) -> windows::core::Result<()> {
     let factory = target.GetFactory()?;
@@ -150,27 +148,79 @@ unsafe fn corners(
             None => target.FillGeometry(&path, &plain, None),
         }
         target.FillGeometry(&path, &shade, None);
-        if let Some(color) = round.ring {
-            shade.SetColor(&color);
-            let out = 2.0 * scale;
-            target.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: r.x - out,
-                        top: r.y - out,
-                        right: r.x + r.w + out,
-                        bottom: r.y + r.h + out,
-                    },
-                    radiusX: radius + out,
-                    radiusY: radius + out,
-                },
-                &shade,
-                2.5 * scale,
-                None,
-            );
-            shade.SetColor(&veil(dark));
-        }
     }
+    Ok(())
+}
+
+/// A window's ring: `block` its place, its corners' `radius`, grown `out` past
+/// it (logical units), cut to its card's box with that box's corners. As the
+/// bar's: a 2.5 border drawn inside the grown rectangle.
+pub struct Ring {
+    pub block: Rect,
+    pub radius: f32,
+    pub clip: Rect,
+    pub clip_radius: f32,
+    pub out: f32,
+    pub alpha: f32,
+}
+
+pub unsafe fn ring(
+    target: &ID2D1RenderTarget,
+    ring: &Ring,
+    color: D2D1_COLOR_F,
+    scale: f32,
+    origin: (f32, f32),
+) -> windows::core::Result<()> {
+    let factory = target.GetFactory()?;
+    let rounded = |r: Rect, radius: f32| D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: r.x,
+            top: r.y,
+            right: r.x + r.w,
+            bottom: r.y + r.h,
+        },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    let clip = ring.clip.moved(-origin.0, -origin.1);
+    let mask = factory.CreateRoundedRectangleGeometry(&rounded(clip, ring.clip_radius))?;
+    let layer = target.CreateLayer(None)?;
+    target.PushLayer(
+        &D2D1_LAYER_PARAMETERS {
+            contentBounds: D2D_RECT_F {
+                left: clip.x,
+                top: clip.y,
+                right: clip.x + clip.w,
+                bottom: clip.y + clip.h,
+            },
+            // Borrowed, not given: `mask` outlives the layer.
+            geometricMask: std::mem::transmute_copy(&mask),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        },
+        &layer,
+    );
+    // The stroke's middle, half its width inside the grown rectangle.
+    let grow = (ring.out - 1.25) * scale;
+    let b = ring.block.moved(-origin.0, -origin.1);
+    let at = Rect::new(b.x - grow, b.y - grow, b.w + 2.0 * grow, b.h + 2.0 * grow);
+    let brush = target.CreateSolidColorBrush(
+        &D2D1_COLOR_F {
+            a: color.a * ring.alpha,
+            ..color
+        },
+        None,
+    )?;
+    target.DrawRoundedRectangle(
+        &rounded(at, (ring.radius + grow).max(0.0)),
+        &brush,
+        2.5 * scale,
+        None,
+    );
+    target.PopLayer();
     Ok(())
 }
 
@@ -199,7 +249,7 @@ pub unsafe fn draw(
     alpha: f32,
     dark: bool,
 ) -> windows::core::Result<()> {
-    corners(target, &scene.rounds, origin, scale, dark)?;
+    corners(target, &scene.rounds, origin, dark)?;
     let (chips, cross) = (&scene.chips, scene.cross);
     let color = |r: f32, g: f32, b: f32, a: f32| D2D1_COLOR_F {
         r,
@@ -513,6 +563,11 @@ impl Layer {
             Some(&blend(alpha)),
             ULW_ALPHA,
         );
+    }
+
+    /// Another layer owned by this window stays over it.
+    pub fn window(&self) -> HWND {
+        self.hwnd
     }
 
     pub unsafe fn hide(&self) {

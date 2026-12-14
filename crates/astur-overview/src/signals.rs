@@ -31,6 +31,11 @@ pub enum Signal {
     SwipeCancel(isize),
     Close,
     Cancel,
+    /// `command overview open|toggle`, from the bar.
+    Open {
+        toggle: bool,
+        workspace: Option<String>,
+    },
     /// The server went away: whatever it was holding is let go.
     Lost,
     /// Something for the log.
@@ -62,6 +67,10 @@ fn signal(text: &str) -> Option<Signal> {
         "swipe" => Some(Signal::Swipe(data["direction"].as_i64()?.signum() as isize)),
         "close" => Some(Signal::Close),
         "cancel" => Some(Signal::Cancel),
+        action @ ("open" | "toggle") => Some(Signal::Open {
+            toggle: action == "toggle",
+            workspace: data["workspace"].as_str().map(String::from),
+        }),
         "swipe_down" => Some(Signal::Vertical(1)),
         "swipe_up" => Some(Signal::Vertical(-1)),
         "swipe_progress" => Some(Signal::Progress(

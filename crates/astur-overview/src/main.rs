@@ -44,7 +44,9 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::ProcessStatus::*;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
     WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
@@ -203,6 +205,17 @@ struct Menu {
     space: usize,
     rows: Vec<String>,
     current: Option<usize>,
+    /// 0 the badge, 1 the list.
+    grown: model::Tween,
+    /// The plate under the current row, in rows.
+    plate: model::Tween,
+}
+
+/// A window's ring, growing out of it or back.
+struct Glow {
+    handle: isize,
+    out: model::Tween,
+    alpha: model::Tween,
 }
 
 /// Files resting on something that will open.
@@ -322,6 +335,16 @@ struct App {
     held_at: Option<(f32, f32)>,
     /// Over the thumbnails too: the layouts' list, the files' ring.
     over: Option<layer::Layer>,
+    /// The rings over the thumbnails, and what they were drawn for.
+    ring_layer: Option<layer::Layer>,
+    ringed: Vec<u32>,
+    glows: Vec<Glow>,
+    /// Set as a view opens: its rings show whole at once.
+    fresh: bool,
+    /// Each card's badge width, by workspace name.
+    badges: std::collections::HashMap<String, model::Tween>,
+    /// The list on its way back into its badge.
+    closing_menu: Option<Menu>,
     /// The bar as it was as the view opened, and its height.
     bar: Option<(ID2D1Bitmap, f32)>,
     bar_height: f32,
@@ -492,8 +515,11 @@ impl App {
         }
         view.chosen = model::step(len, view.chosen, steps);
         self.view = Some(view);
+        self.fresh = true;
+        self.badges.clear();
         self.grab = None;
         self.menu = None;
+        self.closing_menu = None;
         self.badge_held = None;
         self.dwell = None;
         self.wanted = None;
@@ -789,6 +815,7 @@ impl App {
             Signal::Vertical(dir) => self.swiped_vertically(dir),
             Signal::Progress(dir, value) => self.swipe_progress(dir, value),
             Signal::SwipeCancel(dir) => self.swipe_cancel(dir),
+            Signal::Open { toggle, workspace } => self.commanded(toggle, workspace),
             Signal::Cancel => {
                 if std::mem::take(&mut self.held) {
                     self.drop_pending();
@@ -802,10 +829,50 @@ impl App {
         }
     }
 
+    /// `command overview open|toggle`: the view, on `workspace`'s window used
+    /// last when one is named.
+    unsafe fn commanded(&mut self, toggle: bool, workspace: Option<String>) {
+        if matches!(self.phase, Phase::Closing(..)) {
+            if let Phase::Closing(_, command) = std::mem::replace(&mut self.phase, Phase::Open) {
+                self.finish(command);
+            }
+        }
+        if self.view.is_some() && toggle {
+            self.send_away(None, None);
+            return;
+        }
+        if self.view.is_none() {
+            self.held = false;
+            self.drop_pending();
+            if !self.open(1, 0) {
+                return;
+            }
+        }
+        let (Some(name), Some(v)) = (workspace, self.view.as_mut()) else {
+            return;
+        };
+        let found = v
+            .list
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| v.spaces[i.space].1.name == name)
+            .min_by_key(|(_, i)| {
+                i.window
+                    .and_then(|w| v.spaces[i.space].1.windows[w].recent)
+                    .unwrap_or(i64::MAX)
+            });
+        if let Some((at, _)) = found {
+            v.chosen = at;
+            v.whole = false;
+            self.last_frame = None;
+            self.note_choice("asked");
+        }
+    }
+
     fn accent(&self) -> D2D1_COLOR_F {
         match self.settings.accent {
             Some((r, g, b)) => rgb(r, g, b, 1.0),
-            None => accent(),
+            None => accent(self.dark),
         }
     }
 
@@ -904,12 +971,16 @@ impl App {
     }
 
     /// The layout badge at the right of a card's header.
-    fn badge(&self, frame: Rect, layout: &str) -> Option<Rect> {
+    fn badge(&self, frame: Rect, name: &str, layout: &str) -> Option<Rect> {
         let s = self.scale;
         if !self.settings.badge || layout.is_empty() {
             return None;
         }
-        let w = (model::layout_name(layout).len() as f32 * 6.5 + 34.0) * s;
+        let w = self
+            .badges
+            .get(name)
+            .map_or_else(|| badge_width(layout), |t| t.at(Instant::now()))
+            * s;
         Some(Rect::new(
             frame.x + frame.w - w - 6.0 * s,
             frame.y + 6.0 * s,
@@ -918,11 +989,25 @@ impl App {
         ))
     }
 
+    /// The badges towards the width of their layout's name.
+    fn update_badges(&mut self) {
+        let Some(v) = self.view.as_ref() else { return };
+        let now = Instant::now();
+        let ms = if self.settings.animations { 140.0 } else { 0.0 };
+        for (_, s) in &v.spaces {
+            let to = badge_width(&s.layout);
+            self.badges
+                .entry(s.name.clone())
+                .or_insert_with(|| model::Tween::still(to))
+                .towards(to, ms, now);
+        }
+    }
+
     fn badge_at(&self, x: f32, y: f32) -> Option<usize> {
         let v = self.view.as_ref()?;
         (0..v.spaces.len()).find(|&i| {
             let frame = v.cards[i].frame.moved(v.origin.0 - v.scroll, v.origin.1);
-            self.badge(frame, &v.spaces[i].1.layout)
+            self.badge(frame, &v.spaces[i].1.name, &v.spaces[i].1.layout)
                 .is_some_and(|b| b.has(x, y))
         })
     }
@@ -933,9 +1018,17 @@ impl App {
         let frame = v.cards[menu.space]
             .frame
             .moved(v.origin.0 - v.scroll, v.origin.1);
-        let badge = self.badge(frame, &v.spaces[menu.space].1.layout)?;
-        let w = (150.0 * self.scale).max(badge.w);
-        let h = (8.0 + 22.0 * menu.rows.len() as f32) * self.scale;
+        let space = &v.spaces[menu.space].1;
+        let badge = self.badge(frame, &space.name, &space.layout)?;
+        let wide = menu
+            .rows
+            .iter()
+            .map(|name| (badge_width(name) + 2.0) * self.scale)
+            .fold(badge.w, f32::max);
+        let tall = (8.0 + 22.0 * menu.rows.len() as f32) * self.scale;
+        let grown = menu.grown.at(Instant::now());
+        let w = badge.w + (wide - badge.w) * grown;
+        let h = badge.h + (tall - badge.h) * grown;
         Some(Rect::new((badge.x + badge.w - w).max(0.0), badge.y, w, h))
     }
 
@@ -954,10 +1047,15 @@ impl App {
         );
         let rows = model::layouts(&self.server.cycle, self.settings.every_layout, &own);
         self.note(&format!("layouts of {name}: {}", rows.len()));
+        let mut grown = model::Tween::still(0.0);
+        grown.towards(1.0, self.menu_ms(), Instant::now());
+        self.closing_menu = None;
         self.menu = Some(Menu {
             space,
             rows,
             current: None,
+            grown,
+            plate: model::Tween::still(0.0),
         });
         // Letting go of Win over an open list goes nowhere.
         self.held = false;
@@ -993,19 +1091,67 @@ impl App {
         }
     }
 
+    fn menu_ms(&self) -> f32 {
+        if self.settings.animations {
+            180.0
+        } else {
+            0.0
+        }
+    }
+
     fn close_menu(&mut self) {
-        if self.menu.take().is_some() {
+        if let Some(mut menu) = self.menu.take() {
+            menu.grown.towards(0.0, self.menu_ms(), Instant::now());
+            self.closing_menu = Some(menu);
             self.show_over();
         }
     }
 
+    /// A frame of the list's growth and of its plate. True while they move.
+    fn menu_frame(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .closing_menu
+            .as_ref()
+            .is_some_and(|m| m.grown.done(now))
+        {
+            self.closing_menu = None;
+            self.show_over();
+            return false;
+        }
+        let moving = self
+            .menu
+            .iter()
+            .chain(&self.closing_menu)
+            .any(|m| !m.grown.done(now) || !m.plate.done(now));
+        // One more frame once still, so that the last one is drawn whole.
+        let settled = self.menu.as_ref().is_some_and(|m| {
+            !m.grown.done(now - std::time::Duration::from_millis(40))
+                || !m.plate.done(now - std::time::Duration::from_millis(40))
+        });
+        if moving || settled {
+            self.show_over();
+        }
+        moving || settled
+    }
+
     fn pick_layout(&mut self, row: usize) {
-        let Some(menu) = self.menu.take() else { return };
-        self.show_over();
+        if row >= self.menu.as_ref().map_or(0, |m| m.rows.len()) {
+            return;
+        }
+        let name = self
+            .menu
+            .as_ref()
+            .map(|m| m.rows[row].clone())
+            .unwrap_or_default();
+        let Some(space) = self.menu.as_ref().map(|m| m.space) else {
+            return;
+        };
+        self.close_menu();
         let Some(v) = self.view.as_ref() else { return };
         let command = format!(
             "command layout {} --workspace {}",
-            menu.rows[row], v.spaces[menu.space].1.name
+            name, v.spaces[space].1.name
         );
         self.note(&format!("sent: {command}"));
         let _ = self.ask(&command);
@@ -1030,6 +1176,7 @@ impl App {
         let menu = self
             .menu
             .as_ref()
+            .or(self.closing_menu.as_ref())
             .and_then(|m| Some((m, self.menu_rect(m)?)));
         if let Some((menu, r)) = menu {
             let own = self
@@ -1039,11 +1186,26 @@ impl App {
                 .unwrap_or_default();
             let text = &self.text;
             let glyphs = &self.glyphs;
+            let now = Instant::now();
+            let (grown, plate) = (menu.grown.at(now), menu.plate.at(now));
             let _ = unsafe {
                 over.paint(r, at, 1.0, |target, origin| {
                     let r = r.moved(-origin.0, -origin.1);
                     let brush = target.CreateSolidColorBrush(&tone(0.17, 0.976, 1.0), None)?;
                     target.FillRoundedRectangle(&rounded(r, 11.0 * s), &brush);
+                    brush.SetColor(&tone(1.0, 0.0, 0.09));
+                    target.DrawRoundedRectangle(&rounded(r, 11.0 * s), &brush, s, None);
+                    target.PushAxisAlignedClip(&d2d(r), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    if menu.current.is_some() {
+                        let row = Rect::new(
+                            r.x + 4.0 * s,
+                            r.y + (4.0 + 22.0 * plate) * s,
+                            r.w - 8.0 * s,
+                            22.0 * s,
+                        );
+                        brush.SetColor(&tone(1.0, 0.0, if dark { 0.07 } else { 0.05 } * grown));
+                        target.FillRoundedRectangle(&rounded(row, 7.0 * s), &brush);
+                    }
                     for (i, name) in menu.rows.iter().enumerate() {
                         let row = Rect::new(
                             r.x + 4.0 * s,
@@ -1051,14 +1213,10 @@ impl App {
                             r.w - 8.0 * s,
                             22.0 * s,
                         );
-                        if menu.current == Some(i) {
-                            brush.SetColor(&tone(1.0, 0.0, 0.1));
-                            target.FillRoundedRectangle(&rounded(row, 7.0 * s), &brush);
-                        }
                         brush.SetColor(&if *name == own {
-                            mark
+                            D2D1_COLOR_F { a: grown, ..mark }
                         } else {
-                            tone(1.0, 0.11, 0.95)
+                            tone(1.0, 0.11, 0.95 * grown)
                         });
                         let wide: Vec<u16> = model::layout_name(name).encode_utf16().collect();
                         if let Some(g) = glyphs.get(name.as_str()) {
@@ -1074,6 +1232,7 @@ impl App {
                             DWRITE_MEASURING_MODE_NATURAL,
                         );
                     }
+                    target.PopAxisAlignedClip();
                     Ok(())
                 })
             };
@@ -1279,7 +1438,6 @@ impl App {
         let screen = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
         let s = self.scale;
         let radius = (self.settings.radius - 14.0).max(4.0) * s;
-        let accent = self.accent();
         let mut rounds = Vec::new();
         for (at, (area, space)) in v.spaces.iter().enumerate() {
             let path = picture_of(space, &self.wallpaper_path);
@@ -1299,7 +1457,6 @@ impl App {
                     radius,
                     area: inner,
                     picture: self.pictures.get(path).and_then(Option::as_ref),
-                    ring: (on || window.drawer).then_some(accent),
                 });
             }
         }
@@ -1330,6 +1487,149 @@ impl App {
                 let both = block.shared(&inner).shared(&rect);
                 both.w > 4.0 && both.h > 4.0
             })
+    }
+
+    /// Which windows wear a ring: the chosen one and those of the drawer. Each
+    /// grows out in 180 ms and fades in 120, and back the same way.
+    fn update_glows(&mut self) {
+        let Some(v) = self.view.as_ref() else {
+            self.glows.clear();
+            return;
+        };
+        let now = Instant::now();
+        let fresh = std::mem::take(&mut self.fresh);
+        if fresh {
+            self.glows.clear();
+        }
+        let mut lit = Vec::new();
+        for (at, (_, space)) in v.spaces.iter().enumerate() {
+            for (w, window) in space.windows.iter().enumerate() {
+                if picked(v, at) == Some(w) || (window.drawer && window.rect.is_some()) {
+                    lit.push(window.handle);
+                }
+            }
+        }
+        let moves = self.settings.animations && !fresh;
+        let (out_ms, alpha_ms) = if moves { (180.0, 120.0) } else { (0.0, 0.0) };
+        for handle in &lit {
+            if !self.glows.iter().any(|g| g.handle == *handle) {
+                self.glows.push(Glow {
+                    handle: *handle,
+                    out: model::Tween::still(0.0),
+                    alpha: model::Tween::still(0.0),
+                });
+            }
+        }
+        for glow in &mut self.glows {
+            let on = lit.contains(&glow.handle);
+            glow.out.towards(if on { 2.0 } else { 0.0 }, out_ms, now);
+            glow.alpha.towards(f32::from(on), alpha_ms, now);
+        }
+        self.glows
+            .retain(|g| g.alpha.to > 0.0 || !g.alpha.done(now) || !g.out.done(now));
+    }
+
+    fn glowing(&self) -> bool {
+        let now = Instant::now();
+        self.glows
+            .iter()
+            .any(|g| !g.alpha.done(now) || !g.out.done(now))
+    }
+
+    fn ring_of(&self, handle: isize, block: Rect, inner: Rect) -> Option<layer::Ring> {
+        let glow = self.glows.iter().find(|g| g.handle == handle)?;
+        let now = Instant::now();
+        let card = self.settings.radius - 6.0;
+        let clip_radius = (card.max(4.0) - 6.0).max(4.0);
+        Some(layer::Ring {
+            block,
+            radius: (clip_radius - 2.0).max(4.0) * self.scale,
+            clip: inner,
+            clip_radius: clip_radius * self.scale,
+            out: glow.out.at(now),
+            alpha: glow.alpha.at(now),
+        })
+    }
+
+    /// Every ring where its window is drawn, the view standing still.
+    fn rings(&self, v: &View) -> Vec<layer::Ring> {
+        let mut rings = Vec::new();
+        for (at, (area, space)) in v.spaces.iter().enumerate() {
+            let covered = model::covered(&space.windows, *area);
+            for (w, window) in space.windows.iter().enumerate() {
+                if !self.shows(v, at, w) || (covered[w] && picked(v, at) != Some(w)) {
+                    continue;
+                }
+                let (block, inner) = self.block_of(v, at, w);
+                if let Some(ring) = self.ring_of(window.handle, block, inner) {
+                    let seen = block.shared(&inner);
+                    if seen.w > 1.0 && seen.h > 1.0 {
+                        rings.push(ring);
+                    }
+                }
+            }
+        }
+        rings
+    }
+
+    /// The rings over the thumbnails, on a window of their own so that a
+    /// growing one costs no new labels.
+    unsafe fn show_rings(&mut self, still: bool) {
+        let Some(mut layer) = self.ring_layer.take() else {
+            return;
+        };
+        let rings = match self.view.as_ref() {
+            Some(v) if still && !self.render => self.rings(v),
+            _ => Vec::new(),
+        };
+        let out = 4.0 * self.scale;
+        let area = rings.iter().map(|r| r.block.shared(&r.clip)).fold(
+            None::<(f32, f32, f32, f32)>,
+            |all, r| {
+                let one = (r.x - out, r.y - out, r.x + r.w + out, r.y + r.h + out);
+                Some(all.map_or(one, |a| {
+                    (
+                        a.0.min(one.0),
+                        a.1.min(one.1),
+                        a.2.max(one.2),
+                        a.3.max(one.3),
+                    )
+                }))
+            },
+        );
+        let stamp: Vec<u32> = rings
+            .iter()
+            .flat_map(|r| [r.block.x, r.block.y, r.block.w, r.block.h, r.out, r.alpha])
+            .map(f32::to_bits)
+            .collect();
+        match area {
+            None => {
+                if !self.ringed.is_empty() {
+                    layer.hide();
+                }
+            }
+            Some((l, t, r, b)) if stamp != self.ringed => {
+                let (accent, scale) = (self.accent(), self.scale);
+                let (l, t) = (l.floor().max(0.0), t.floor().max(0.0));
+                let shown = layer.paint(
+                    Rect::new(l, t, r - l, b - t),
+                    (self.screen.x + self.away_by(), self.screen.y),
+                    1.0,
+                    |target, origin| {
+                        for ring in &rings {
+                            layer::ring(target, ring, accent, scale, origin)?;
+                        }
+                        Ok(())
+                    },
+                );
+                if let Err(e) = shown {
+                    self.note(&format!("rings failed: {e}"));
+                }
+            }
+            Some(_) => {}
+        }
+        self.ringed = stamp;
+        self.ring_layer = Some(layer);
     }
 
     /// The thumbnails' labels, in the view's pixels.
@@ -1745,10 +2045,12 @@ impl App {
             None => {
                 // Minimised: a small square in the row at the foot of the box.
                 let side = 22.0 * self.scale;
-                let small = |list: &[model::Window]| {
-                    list.iter().filter(|w| w.rect.is_none()).count() as f32
+                let small = |up_to: usize| {
+                    (0..up_to)
+                        .filter(|&w| s.windows[w].rect.is_none() && self.shows(v, space, w))
+                        .count() as f32
                 };
-                let (at, all) = (small(&s.windows[..window]), small(&s.windows));
+                let (at, all) = (small(window), small(s.windows.len()));
                 let step = 24.0 * self.scale;
                 Rect::new(
                     inner.x + (inner.w - all * step) / 2.0 + at * step + self.scale,
@@ -1759,6 +2061,22 @@ impl App {
             }
         };
         (block, inner)
+    }
+
+    /// A minimised window shows when the setting says so, or when chosen.
+    fn shows(&self, v: &View, space: usize, window: usize) -> bool {
+        v.spaces[space].1.windows[window].rect.is_some()
+            || self.server.minimized
+            || picked(v, space) == Some(window)
+    }
+
+    /// The count at a card's foot, 0 when the setting leaves it out.
+    fn counted(&self, v: &View, space: usize) -> usize {
+        if self.server.hidden_count {
+            self.unseen(v, space)
+        } else {
+            0
+        }
     }
 
     /// How many of a card's windows are off its screen or behind another.
@@ -1775,8 +2093,10 @@ impl App {
     /// What of a card's box live images may take: not the row at its foot with
     /// the minimised windows and the count.
     fn room(&self, v: &View, space: usize, inner: Rect) -> Rect {
-        let footed =
-            v.spaces[space].1.windows.iter().any(|w| w.rect.is_none()) || self.unseen(v, space) > 0;
+        let windows = &v.spaces[space].1.windows;
+        let footed = (0..windows.len())
+            .any(|w| windows[w].rect.is_none() && self.shows(v, space, w))
+            || self.counted(v, space) > 0;
         let foot = if footed { 28.0 * self.scale } else { 0.0 };
         Rect::new(inner.x, inner.y, inner.w, inner.h - foot)
     }
@@ -1855,6 +2175,8 @@ impl App {
 
     /// `raw`: 0 as the screen was, 1 in place, past either end as it bounces.
     unsafe fn draw(&mut self, raw: f32) {
+        self.update_glows();
+        self.update_badges();
         let Some(target) = self.target.clone() else {
             return;
         };
@@ -1988,7 +2310,7 @@ impl App {
                 Some(w) => format!("{name}  ·  {}", space.windows[w].title),
                 None => name.to_string(),
             };
-            let badge = self.badge(frame, &space.layout);
+            let badge = self.badge(frame, &space.name, &space.layout);
             let badge_w = badge.map_or(0.0, |b| b.w + 6.0 * s);
             write(
                 &title,
@@ -2061,7 +2383,7 @@ impl App {
             order.sort_by_key(|i| (space.windows[*i].rect.is_none(), picked(v, at) == Some(*i)));
             for w in order {
                 let window = &space.windows[w];
-                if covered[w] && picked(v, at) != Some(w) && p >= 1.0 {
+                if !self.shows(v, at, w) || (covered[w] && picked(v, at) != Some(w) && p >= 1.0) {
                     continue;
                 }
                 let (block, _) = self.block_of(v, at, w);
@@ -2073,8 +2395,6 @@ impl App {
                         block = Rect::lerp(real, block, raw);
                     }
                 }
-                // One of the drawer is marked, chosen or not.
-                let on = picked(v, at) == Some(w) || (window.drawer && window.rect.is_some());
                 let small = window.rect.is_none();
                 let carried = drag.filter(|g| g.space == at && g.window == w);
                 if let (Some(g), false, Some(live)) = (carried, small, &v.live[at][w]) {
@@ -2088,18 +2408,14 @@ impl App {
                     continue;
                 }
                 let visible = block.shared(if small { &low } else { &cut });
-                if on && p > 0.9 && visible.w > 1.0 {
-                    line(
-                        Rect::new(
-                            visible.x - 2.0 * s,
-                            visible.y - 2.0 * s,
-                            visible.w + 4.0 * s,
-                            visible.h + 4.0 * s,
-                        ),
-                        (corner - 8.0).max(4.0) * s + 2.0 * s,
-                        2.5 * s,
-                        D2D1_COLOR_F { a: p, ..accent },
-                    );
+                if p > 0.9 && visible.w > 1.0 {
+                    if let Some(ring) = self.ring_of(window.handle, block, low) {
+                        let ring = layer::Ring {
+                            alpha: ring.alpha * p,
+                            ..ring
+                        };
+                        let _ = layer::ring(&target, &ring, accent, s, (0.0, 0.0));
+                    }
                 }
                 match &v.live[at][w] {
                     Some(live) if !small => {
@@ -2160,7 +2476,7 @@ impl App {
         // The windows off their screen or behind another, counted at the foot of
         // the box, which no live image covers.
         for (at, card) in v.cards.iter().enumerate() {
-            let unseen = self.unseen(v, at);
+            let unseen = self.counted(v, at);
             let inner = card.inner.moved(v.origin.0 - v.scroll, v.origin.1);
             if unseen == 0 || p < 1.0 {
                 continue;
@@ -2215,6 +2531,9 @@ impl App {
                 1.0,
                 dark,
             );
+            for ring in self.rings(v) {
+                let _ = layer::ring(&target, &ring, accent, s, (0.0, 0.0));
+            }
         }
         let drawn = drawing.elapsed().as_secs_f32() * 1000.0;
         let present = Instant::now();
@@ -2241,12 +2560,23 @@ impl App {
         }
         self.drop_grab();
         self.close_menu();
+        self.closing_menu = None;
+        self.show_over();
         self.end_dwell();
+        // Our own glide was the animation: the switch after it has none.
+        let command = command.map(|c| {
+            if self.server.instant && c.starts_with("command focus") {
+                format!("{c} --instant")
+            } else {
+                c
+            }
+        });
         self.phase = Phase::Closing(Instant::now(), command);
         self.last_frame = None;
         self.held = false;
         unsafe {
             self.label(false);
+            self.show_rings(false);
         }
     }
 
@@ -2325,7 +2655,11 @@ impl App {
             self.phase = Phase::Open;
         }
         let still = !gliding && !sliding && matches!(self.phase, Phase::Open);
-        let moving = self.label(still) || gliding || sliding;
+        let labelling = self.label(still);
+        self.show_rings(still);
+        let listing = self.menu_frame();
+        let badging = self.badges.values().any(|t| !t.done(now));
+        let moving = labelling || listing || badging || self.glowing() || gliding || sliding;
         if !moving {
             self.last_frame = None;
         }
@@ -2345,7 +2679,7 @@ impl App {
             match item.window {
                 Some(w) => {
                     let (block, inner) = self.block_of(v, item.space, w);
-                    if block.shared(&inner).has(x, y) {
+                    if self.shows(v, item.space, w) && block.shared(&inner).has(x, y) {
                         return Some(i);
                     }
                 }
@@ -2429,12 +2763,7 @@ impl App {
                     v.live[space][window] = None;
                     let handle = v.spaces[space].1.windows[window].handle;
                     let source = HWND(handle as *mut core::ffi::c_void);
-                    v.live[space][window] = unsafe {
-                        DwmRegisterThumbnail(hwnd, source).ok().map(|thumb| Live {
-                            thumb,
-                            size: DwmQueryThumbnailSourceSize(thumb).unwrap_or_default(),
-                        })
-                    };
+                    v.live[space][window] = unsafe { live(hwnd, source) };
                 }
             }
         }
@@ -2582,7 +2911,7 @@ impl App {
                     let row = self.row_at(x, y);
                     if let Some(menu) = self.menu.as_mut() {
                         if menu.current != row {
-                            menu.current = row;
+                            glide_plate(menu, row, self.settings.animations);
                             self.show_over();
                         }
                     }
@@ -2694,9 +3023,12 @@ impl App {
                     self.close_menu();
                     return;
                 }
-                VK_DOWN => menu.current = step(menu.current, 1),
-                VK_UP => menu.current = step(menu.current, -1),
-                VK_TAB => menu.current = step(menu.current, if back { -1 } else { 1 }),
+                VK_DOWN => glide_plate(menu, step(menu.current, 1), self.settings.animations),
+                VK_UP => glide_plate(menu, step(menu.current, -1), self.settings.animations),
+                VK_TAB => {
+                    let row = step(menu.current, if back { -1 } else { 1 });
+                    glide_plate(menu, row, self.settings.animations)
+                }
                 VK_RETURN | VK_SPACE => picked = menu.current,
                 _ => {}
             }
@@ -2803,6 +3135,24 @@ unsafe fn dispatch(msg: &MSG) {
     DispatchMessageW(msg);
 }
 
+/// A badge's width for its layout's name, in logical units.
+fn badge_width(layout: &str) -> f32 {
+    model::layout_name(layout).len() as f32 * 6.5 + 34.0
+}
+
+/// The plate to `row`: gliding from the last one, straight there from none.
+fn glide_plate(menu: &mut Menu, row: Option<usize>, animations: bool) {
+    if let Some(at) = row {
+        let ms = if animations && menu.current.is_some() {
+            120.0
+        } else {
+            0.0
+        };
+        menu.plate.towards(at as f32, ms, Instant::now());
+    }
+    menu.current = row;
+}
+
 /// A card's thumbnails, registered bottom first as each lies over those before
 /// it: by last use, `top` above them all.
 unsafe fn register(hwnd: HWND, windows: &[model::Window], top: Option<usize>) -> Vec<Option<Live>> {
@@ -2811,13 +3161,16 @@ unsafe fn register(hwnd: HWND, windows: &[model::Window], top: Option<usize>) ->
     order.sort_by_key(|i| Some(*i) == top);
     for i in order {
         let source = HWND(windows[i].handle as *mut core::ffi::c_void);
-        out[i] = DwmRegisterThumbnail(hwnd, source).ok().and_then(|thumb| {
-            let size = DwmQueryThumbnailSourceSize(thumb).unwrap_or_default();
-            let entry = Live { thumb, size };
-            (size.cx > 0 && size.cy > 0).then_some(entry)
-        });
+        out[i] = live(hwnd, source);
     }
     out
+}
+
+unsafe fn live(hwnd: HWND, source: HWND) -> Option<Live> {
+    let thumb = DwmRegisterThumbnail(hwnd, source).ok()?;
+    let size = DwmQueryThumbnailSourceSize(thumb).unwrap_or_default();
+    let entry = Live { thumb, size };
+    (size.cx > 0 && size.cy > 0).then_some(entry)
 }
 
 /// The chosen window of a card, none when the workspace itself is.
@@ -2931,19 +3284,25 @@ unsafe fn hide(live: &Live) {
     let _ = DwmUpdateThumbnailProperties(live.thumb, &props);
 }
 
-fn accent() -> D2D1_COLOR_F {
-    let (mut argb, mut opaque) = (0u32, BOOL(0));
+/// The bar's accent for a mode, from Windows' palette.
+fn accent(dark: bool) -> D2D1_COLOR_F {
+    let mut palette = [0u8; 32];
+    let mut size = 32u32;
     unsafe {
-        if DwmGetColorizationColor(&mut argb, &mut opaque).is_err() {
-            argb = 0x0060_cdff;
-        }
+        let _ = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"),
+            w!("AccentPalette"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(palette.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut size),
+        );
     }
-    let part = |shift: u32| ((argb >> shift) & 0xff) as f32 / 255.0;
-    let (r, g, b) = (part(16), part(8), part(0));
-    // A dark accent does not read on the dark tint: lifted towards white.
-    let light = 0.3 * r + 0.6 * g + 0.1 * b;
-    let k = ((0.65 - light) / (1.0 - light).max(0.01)).clamp(0.0, 1.0);
-    rgb(r + (1.0 - r) * k, g + (1.0 - g) * k, b + (1.0 - b) * k, 1.0)
+    let (r, g, b) = model::bar_accent(&palette, dark)
+        .filter(|c| *c != (0.0, 0.0, 0.0))
+        .unwrap_or((0.38, 0.8, 1.0));
+    rgb(r, g, b, 1.0)
 }
 
 unsafe fn cloak(h: HWND, on: bool) {
@@ -3295,7 +3654,20 @@ unsafe fn start(
         let _ = SetWindowTextW(hwnd, w!("astur-overview-away"));
     }
     let labels = layer::Layer::new(hwnd, instance.into(), &factory, "Workspace overview labels");
-    let over = layer::Layer::new(hwnd, instance.into(), &factory, "Workspace overview list");
+    let above =
+        |under: &windows::core::Result<layer::Layer>| under.as_ref().map_or(hwnd, |l| l.window());
+    let rings = layer::Layer::new(
+        above(&labels),
+        instance.into(),
+        &factory,
+        "Workspace overview rings",
+    );
+    let over = layer::Layer::new(
+        above(&rings),
+        instance.into(),
+        &factory,
+        "Workspace overview list",
+    );
     let dropping = files::register(hwnd);
     let mut app = App {
         hwnd,
@@ -3324,6 +3696,12 @@ unsafe fn start(
         log: value("--log"),
         layer: labels.ok(),
         over: over.ok(),
+        ring_layer: rings.ok(),
+        ringed: Vec::new(),
+        glows: Vec::new(),
+        fresh: false,
+        badges: Default::default(),
+        closing_menu: None,
         write,
         away,
         dock,
