@@ -15380,7 +15380,9 @@ unsafe fn untrack_window(mgr: &mut Manager, h: isize) {
             // real focus too, not whichever window Windows activates next
             // (plan/scrolling.md "Defaults"). Its stale FOREGROUND event then
             // fails Cmd::Focused's foreground check.
-            if was_focus && config::is_strip(mgr.layout(mi, wi)) {
+            // Not with a client's workspace view up: the view has the keyboard,
+            // and taking it would close the view under the close key.
+            if was_focus && !yasb::swipe_captured() && config::is_strip(mgr.layout(mi, wi)) {
                 let f = mgr.monitors[mi].workspaces[wi].focused;
                 if f != 0 {
                     focus_window(f);
