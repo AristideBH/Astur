@@ -1075,6 +1075,20 @@ pub(super) unsafe fn close(mgr: &mut Manager, animate: bool) {
     gone(mgr, animate);
 }
 
+/// Slide away under a view that is opening: the keyboard is the view's, so
+/// no window takes it back.
+pub(super) unsafe fn dismiss(mgr: &mut Manager) {
+    if !OPEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let back = SHOWN.lock().unwrap().as_ref().map_or(0, |s| s.previous);
+    settle(false);
+    gone(mgr, false);
+    if back != 0 && !is_member(back) {
+        note_focus(mgr, back);
+    }
+}
+
 pub(super) unsafe fn toggle(mgr: &mut Manager) {
     if OPEN.load(Ordering::Relaxed) {
         close(mgr, true);

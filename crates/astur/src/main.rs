@@ -3197,6 +3197,7 @@ enum Cmd {
     /// The drawer: close (a click outside), the focused window in or out, and
     /// a vertical swipe following the fingers (opening, percent / commit).
     DrawerClose,
+    DrawerDismiss,
     DrawerSend,
     DrawerDrag(bool, u8),
     DrawerRelease(bool, bool),
@@ -3296,6 +3297,7 @@ impl Cmd {
             Cmd::CycleLayout(_) => "CycleLayout",
             Cmd::ToggleScratchpad => "ToggleScratchpad",
             Cmd::DrawerClose => "DrawerClose",
+            Cmd::DrawerDismiss => "DrawerDismiss",
             Cmd::DrawerSend => "DrawerSend",
             Cmd::DrawerDrag(..) => "DrawerDrag",
             Cmd::DrawerRelease(..) => "DrawerRelease",
@@ -15599,6 +15601,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         }
         Cmd::ToggleScratchpad => toggle_scratchpad(mgr),
         Cmd::DrawerClose => drawer::close(mgr, true),
+        Cmd::DrawerDismiss => drawer::dismiss(mgr),
         Cmd::DrawerSend => {
             let fg = GetForegroundWindow().0 as isize;
             let h = if mgr.locate(fg).is_some() {

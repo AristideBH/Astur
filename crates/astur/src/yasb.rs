@@ -610,11 +610,12 @@ static SWITCHER_LISTENERS: AtomicUsize = AtomicUsize::new(0);
 /// Hook to server thread; held only to push or take.
 static SWITCHER_KEYS: Mutex<Vec<Switcher>> = Mutex::new(Vec::new());
 
-/// The longest the switcher waits for the drawer to leave.
-const HOLD_MAX: Duration = Duration::from_millis(1000);
+/// The drawer's head start on the bar's view: it is well on its way out, and
+/// the view opens over the rest of the slide, with no still frame between.
+const HOLD: Duration = Duration::from_millis(90);
 
-/// Win+Tab with the drawer open: the drawer slides away first, then the bar
-/// hears of the keys and opens its view.
+/// Win+Tab with the drawer open: the drawer starts to slide away, then the
+/// bar hears of the keys and opens its view.
 #[derive(Default)]
 struct HeldKeys {
     keys: Vec<Switcher>,
@@ -638,7 +639,7 @@ impl HeldKeys {
         }
         self.keys.extend(new);
         match self.since {
-            Some(at) if drawer_open && now.duration_since(at) < HOLD_MAX => (Vec::new(), close),
+            Some(at) if drawer_open && now.duration_since(at) < HOLD => (Vec::new(), close),
             _ => {
                 self.since = None;
                 (std::mem::take(&mut self.keys), close)
@@ -1399,7 +1400,7 @@ pub(super) fn worker() {
             let drawer_open = super::drawer::OPEN.load(Ordering::Relaxed);
             let (keys, close) = held.pass(keys, drawer_open, Instant::now());
             if close {
-                super::push_cmd(Cmd::DrawerClose);
+                super::push_cmd(Cmd::DrawerDismiss);
             }
             SWITCHER_LISTENERS.store(server.send_switcher(&keys), Ordering::Relaxed);
             let captured = server.captures_swipes();
@@ -1469,6 +1470,9 @@ mod tests {
             held.pass(vec![], false, now),
             (vec![press, Switcher::Release], false)
         );
+        // Still sliding once its head start is over: the view opens anyway.
+        assert_eq!(held.pass(vec![press], true, now), (vec![], true));
+        assert_eq!(held.pass(vec![], true, now + HOLD), (vec![press], false));
     }
 
     #[test]
