@@ -543,6 +543,8 @@ pub(super) enum Switcher {
     },
     /// Win came up: take the selection.
     Release,
+    /// Win + the close-window key with the view up: close the selected window.
+    Close,
     /// Escape, or a release Astur never saw: close without acting.
     Cancel,
     /// A four-finger swipe taken by `swipe_capture`: +1 next, -1 previous.
@@ -676,6 +678,7 @@ fn switcher_message(key: Switcher) -> Message {
         } => json!({"eventType": "task_switcher", "action": "press",
             "shift": shift, "first": first, "repeat": repeat}),
         Switcher::Release => json!({"eventType": "task_switcher", "action": "release"}),
+        Switcher::Close => json!({"eventType": "task_switcher", "action": "close"}),
         Switcher::Cancel => json!({"eventType": "task_switcher", "action": "cancel"}),
         Switcher::Swipe(direction) => {
             json!({"eventType": "task_switcher", "action": "swipe", "direction": direction})

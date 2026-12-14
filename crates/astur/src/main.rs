@@ -1821,8 +1821,11 @@ unsafe fn inject_key(vk: VIRTUAL_KEY, up: bool) {
 /// only bound keys are swallowed, with the mask key (`needs_mask`).
 /// A Win+Tab switcher session is open (`yasb_win_tab`).
 static WIN_TAB_OPEN: AtomicBool = AtomicBool::new(false);
-/// The Tab / Escape downs taken from apps, whose ups must go too.
+/// The Tab / Escape / close downs taken from apps, whose ups must go too.
 static WIN_TAB_TAKEN: AtomicU8 = AtomicU8::new(0);
+/// `key_close_window`, 0 = none: with the bar's view up it closes the
+/// window selected there, not the one hidden behind the view.
+static VIEW_CLOSE_VK: AtomicU32 = AtomicU32::new(0);
 
 /// What a key means to the bar's Win+Tab switcher; None = not its business.
 /// `open`: a session is running. `ready`: a bar listens for one. `win_down`:
@@ -1866,10 +1869,13 @@ fn win_tab_event(
 /// keyboard_proc's half of win_tab_event. True = swallow the key.
 unsafe fn win_tab_key(vk: u32, down: bool, up: bool) -> bool {
     let (tab, esc) = (vk == VK_TAB.0 as u32, vk == VK_ESCAPE.0 as u32);
+    let close = vk != 0 && vk == VIEW_CLOSE_VK.load(Ordering::Relaxed);
     let bit: u8 = if tab {
         1
     } else if esc {
         2
+    } else if close {
+        4
     } else {
         0
     };
@@ -1882,8 +1888,10 @@ unsafe fn win_tab_key(vk: u32, down: bool, up: bool) -> bool {
     }
     let open = WIN_TAB_OPEN.load(Ordering::Relaxed);
     let ready = tab && yasb::switcher_ready();
-    // Idle cost: two atomic loads per Win, Tab or Escape.
-    if !open && !ready {
+    // Opened by a swipe: no Tab session, the view still takes the close key.
+    let view = close && yasb::swipe_captured();
+    // Idle cost: a few atomic loads per Win, Tab, Escape or close key.
+    if !open && !ready && !view {
         return false;
     }
     let win_down = if win_key && down {
@@ -1897,6 +1905,20 @@ unsafe fn win_tab_key(vk: u32, down: bool, up: bool) -> bool {
     } else {
         vk_down(VK_LWIN) || vk_down(VK_RWIN)
     };
+    if close {
+        let win = vk_down(VK_LWIN) || vk_down(VK_RWIN);
+        let other = vk_down(VK_CONTROL) || vk_down(VK_MENU) || vk_down(VK_SHIFT);
+        if !down || !win || other || !(open || view) {
+            return false;
+        }
+        // Held down, it closes one window, not one per repeat.
+        if WIN_TAB_TAKEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            // Without it Windows opens Start when Win comes up.
+            inject_mask();
+            yasb::switcher_key(yasb::Switcher::Close);
+        }
+        return true;
+    }
     let Some(event) = win_tab_event(
         vk,
         down,
@@ -23381,6 +23403,7 @@ fn apply_theme(cfg: &Config) {
     LAUNCHER_ENABLED.store(cfg.launcher_enabled, Ordering::Relaxed);
     SYSMENU_ENABLED.store(cfg.system_menu_enabled, Ordering::Relaxed);
     ALT_TAB_REPLACE.store(cfg.alt_tab_replacement, Ordering::Relaxed);
+    VIEW_CLOSE_VK.store(cfg.key_close_window, Ordering::Relaxed);
     yasb::SWITCHER_WANTED.store(
         cfg.yasb_win_tab && cfg.workspace_server(),
         Ordering::Relaxed,

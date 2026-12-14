@@ -269,6 +269,7 @@ Win+Tab goes to it instead of Task View; `query monitors` has
 | `press` | Tab with Win held | `first` (open the switcher), `shift` (step back), `repeat` (held Tab) |
 | `release` | Win released: take the selection | |
 | `cancel` | Escape, or a release Astur could not see: close | |
+| `close` | Win + the close-window key with the view up: close the selected window, keep the view | |
 
 The switcher needs no keyboard focus: move the selection on `press`, then on
 `release` send `command focus --container-id <id>`. Over a window running as
