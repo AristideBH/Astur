@@ -780,14 +780,40 @@ pub fn plan(pointed: Option<f32>, led: bool, chosen: Option<f32>, now: f32) -> f
 /// What files can rest on: the item under them, if any, and its card.
 pub type Zone = (Option<usize>, usize);
 
-/// Whether the zone under files may start its wait. `blocked`: the one that was
-/// under the pointer as the view opened, until it has been left once.
-pub fn arms(blocked: &mut Option<Zone>, zone: Option<Zone>) -> bool {
-    if zone.is_some() && *blocked == zone {
+/// Whether files at `at` may start a wait. `rest`: where the pointer was as
+/// the view changed under it (opened, a card grown or back); nothing counts
+/// until it has gone `far` from there.
+pub fn arms(rest: &mut Option<(f32, f32)>, at: (f32, f32), far: f32) -> bool {
+    if rest.is_some_and(|r| (at.0 - r.0).hypot(at.1 - r.1) <= far) {
         return false;
     }
-    *blocked = None;
-    zone.is_some()
+    *rest = None;
+    true
+}
+
+/// A card grown for its windows to be told apart: `most` of the screen, about
+/// the pointer so it stays over it, and inside the screen. All in the screen's
+/// pixels; `pad` and `header` are the card's own, which do not grow.
+pub fn zoomed(card: Card, at: (f32, f32), screen: Rect, pad: f32, header: f32) -> Card {
+    let edge = header + 3.0 * pad;
+    let k = ((screen.w * 0.85 - 2.0 * pad) / card.inner.w)
+        .min((screen.h * 0.8 - edge) / card.inner.h)
+        .max(1.0);
+    let (iw, ih) = ((card.inner.w * k).round(), (card.inner.h * k).round());
+    let (w, h) = (iw + 2.0 * pad, ih + edge);
+    let place = |at: f32, from: f32, long: f32, grown: f32, most: f32| {
+        let share = ((at - from) / long.max(1.0)).clamp(0.0, 1.0);
+        (at - share * grown)
+            .min(most - grown - pad)
+            .max(pad)
+            .round()
+    };
+    let x = place(at.0, card.frame.x, card.frame.w, w, screen.w);
+    let y = place(at.1, card.frame.y, card.frame.h, h, screen.h);
+    Card {
+        frame: Rect::new(x, y, w, h),
+        inner: Rect::new(x + pad, y + header + 2.0 * pad, iw, ih),
+    }
 }
 
 /// What is left of the way `t` (0..1) along, on the bar's spring: past the end
@@ -969,15 +995,21 @@ mod tests {
     }
 
     #[test]
-    fn the_zone_the_view_opened_under_waits_until_it_has_been_left() {
-        let (a, b) = (Some((Some(1), 0)), Some((None, 1)));
-        let mut blocked = a;
-        assert!(!arms(&mut blocked, a) && !arms(&mut blocked, a));
-        assert!(arms(&mut blocked, b) && arms(&mut blocked, a));
-        // Left for no zone at all counts too.
-        let mut blocked = a;
-        assert!(!arms(&mut blocked, None));
-        assert!(arms(&mut blocked, a));
+    fn files_wait_for_a_move_and_a_grown_card_stays_under_them() {
+        let mut rest = Some((10.0, 10.0));
+        assert!(!arms(&mut rest, (20.0, 10.0), 24.0));
+        assert!(arms(&mut rest, (60.0, 10.0), 24.0) && arms(&mut rest, (10.0, 10.0), 24.0));
+        let screen = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        let card = Card {
+            frame: Rect::new(700.0, 300.0, 212.0, 156.0),
+            inner: Rect::new(706.0, 334.0, 200.0, 116.0),
+        };
+        for at in [(701.0, 301.0), (911.0, 455.0), (800.0, 380.0)] {
+            let big = zoomed(card, at, screen, 6.0, 22.0);
+            assert!(big.frame.has(at.0, at.1) && big.inner.w > 700.0);
+            assert!(big.frame.x >= 0.0 && big.frame.x + big.frame.w <= 1000.0);
+            assert!(big.frame.y >= 0.0 && big.frame.y + big.frame.h <= 800.0);
+        }
     }
 
     #[test]

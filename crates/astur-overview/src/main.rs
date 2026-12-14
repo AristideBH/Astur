@@ -63,6 +63,12 @@ const HOTKEY: i32 = 1;
 const CHORD: i32 = 2;
 const TIMER_CHORD: usize = 5;
 const TIMER_HOLD: usize = 6;
+/// Files off a grown card this long put it back.
+const TIMER_BACK: usize = 7;
+const BACK_MS: u32 = 400;
+/// Where the cards not grown wait: off any screen.
+const FAR: f32 = 100_000.0;
+const ZOOM_MS: f32 = 200.0;
 /// A button held this long on a badge lists the layouts.
 const HOLD_MS: u32 = 500;
 /// "switch" mode: a Win+Tab let go before this shows no view.
@@ -238,6 +244,17 @@ struct Dwell {
     since: Instant,
 }
 
+/// A card grown under files, to choose among its windows; or on its way back.
+struct Zoom {
+    space: usize,
+    /// The cards as they were.
+    was: Vec<model::Card>,
+    from: model::Card,
+    to: model::Card,
+    since: Instant,
+    back: bool,
+}
+
 struct View {
     spaces: Vec<(Rect, Workspace)>,
     list: Vec<Item>,
@@ -341,8 +358,13 @@ struct App {
     /// The badge the button is held on; `Err`: its list is already open.
     badge_held: Option<Result<usize, ()>>,
     dwell: Option<Dwell>,
-    /// The zone under a held button as the view opened.
-    blocked: Option<model::Zone>,
+    /// Where the pointer was as the view changed under files.
+    rest: Option<(f32, f32)>,
+    zoom: Option<Zoom>,
+    /// Files are off the grown card, TIMER_BACK running.
+    leaving: bool,
+    /// Where files were last.
+    files: (f32, f32),
     /// `--held`: stands for the pointer and its button.
     held_at: Option<(f32, f32)>,
     /// Over the thumbnails too: the layouts' list, the files' ring.
@@ -451,9 +473,13 @@ impl App {
             self.note("nothing to show: no server, or no window");
             return None;
         }
-        let anchor = spaces
-            .iter()
-            .position(|(_, s)| s.focused)
+        // Something in hand: the screen it is over, whatever has the focus.
+        let under = (placing && self.asked.is_none() && !self.away)
+            .then(carried_at)
+            .flatten()
+            .and_then(|(x, y)| spaces.iter().position(|(a, s)| s.displayed && a.has(x, y)));
+        let anchor = under
+            .or_else(|| spaces.iter().position(|(_, s)| s.focused))
             .or_else(|| spaces.iter().position(|(_, s)| s.displayed))
             .unwrap_or(0);
         let (cards, row_w, _, origin) = match self.asked {
@@ -509,7 +535,9 @@ impl App {
         }
         self.timing.thumbs = (shown, total);
         let list = model::items(&spaces);
-        let chosen = model::initial(&spaces, &list);
+        let chosen = under
+            .and_then(|a| list.iter().position(|i| i.space == a))
+            .unwrap_or_else(|| model::initial(&spaces, &list));
         let slides = vec![0.0; spaces.len()];
         self.generation += 1;
         Some(View {
@@ -567,7 +595,9 @@ impl App {
             self.shoot_bar();
         }
         // Opened under files in hand: where they are does not count yet.
-        self.blocked = self.held_pointer().and_then(|(x, y)| self.zone_at(x, y));
+        self.rest = self.held_pointer();
+        self.zoom = None;
+        self.leaving = false;
         // Its first frame is drawn before it is seen.
         cloak(self.hwnd, true);
         let quiet = if self.away {
@@ -588,6 +618,7 @@ impl App {
         self.draw(0.0);
         let _ = DwmFlush();
         cloak(self.hwnd, false);
+        raise_drag_image();
         self.timing
             .open_ms
             .push(start.elapsed().as_secs_f32() * 1000.0);
@@ -633,6 +664,8 @@ impl App {
         if !self.shown() {
             return;
         }
+        self.stay();
+        self.zoom = None;
         let Some(old) = self.view.as_ref() else {
             return;
         };
@@ -1370,14 +1403,46 @@ impl App {
         Some((self.item_at(x, y), card))
     }
 
-    /// Files over the view: what they rest on opens.
+    /// Files over the view: a card they rest on grows, then a window of it
+    /// opens. In a panel, what they rest on opens at once.
     fn files_at(&mut self, x: f32, y: f32) {
         // Letting go of Win with files in hand goes nowhere.
         self.held = false;
         self.close_menu();
-        let zone = self.zone_at(x, y);
-        let armed = model::arms(&mut self.blocked, zone);
-        let Some((item, space)) = zone.filter(|_| armed) else {
+        self.files = (x, y);
+        unsafe { raise_drag_image() };
+        let grown = self.zoom.as_ref().filter(|z| !z.back).map(|z| z.space);
+        if let Some(space) = grown {
+            let off = self.card_at(x, y) != Some(space);
+            if off != self.leaving {
+                self.leaving = off;
+                unsafe {
+                    if off {
+                        SetTimer(self.hwnd, TIMER_BACK, BACK_MS, None);
+                    } else {
+                        let _ = KillTimer(self.hwnd, TIMER_BACK);
+                    }
+                }
+            }
+        }
+        if !model::arms(&mut self.rest, (x, y), 24.0 * self.scale) {
+            return;
+        }
+        let zone = match grown {
+            // Grown: its windows alone.
+            Some(space) => self
+                .item_at(x, y)
+                .filter(|&i| {
+                    self.view
+                        .as_ref()
+                        .is_some_and(|v| v.list[i].space == space && v.list[i].window.is_some())
+                })
+                .map(|i| (Some(i), space)),
+            None if self.panel.is_some() => self.zone_at(x, y),
+            // Not grown: cards alone.
+            None => self.card_at(x, y).map(|c| (None, c)),
+        };
+        let Some((item, space)) = zone else {
             self.end_dwell();
             return;
         };
@@ -1393,13 +1458,29 @@ impl App {
         self.note(&format!("files over card {space}, item {item:?}"));
         self.dwell = Some(Dwell {
             on: (item, space),
-
             since: Instant::now(),
         });
         unsafe {
             SetTimer(self.hwnd, TIMER_DWELL, 15, None);
         }
         self.show_over();
+    }
+
+    /// Files gone from the view, or let go.
+    fn files_gone(&mut self) {
+        self.rest = None;
+        self.end_dwell();
+        self.stay();
+        self.zoom_back();
+    }
+
+    /// No way back pending.
+    fn stay(&mut self) {
+        if std::mem::take(&mut self.leaving) {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_BACK);
+            }
+        }
     }
 
     fn dwelt(&mut self) {
@@ -1421,8 +1502,110 @@ impl App {
                 self.leading = true;
                 self.go();
             }
+            // A card with windows to tell apart grows; an empty one opens.
+            None if self.panel.is_none() && self.has_windows(space) => self.zoom_in(space),
             None => self.go_space(space),
         }
+    }
+
+    fn has_windows(&self, space: usize) -> bool {
+        self.view.as_ref().is_some_and(|v| {
+            v.list
+                .iter()
+                .any(|i| i.space == space && i.window.is_some_and(|w| self.shows(v, space, w)))
+        })
+    }
+
+    fn zoom_in(&mut self, space: usize) {
+        let s = self.scale;
+        let screen = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
+        let at = self.files;
+        let Some(v) = self.view.as_mut() else { return };
+        // A card still on its way back is taken from its place.
+        let was = match self.zoom.take() {
+            Some(z) => z.was,
+            None => v.cards.clone(),
+        };
+        let (dx, dy) = (v.origin.0 - v.scroll, v.origin.1);
+        let mut shown = was[space];
+        shown.frame = shown.frame.moved(dx, dy);
+        shown.inner = shown.inner.moved(dx, dy);
+        let big = model::zoomed(shown, at, screen, 6.0 * s, 22.0 * s);
+        let to = model::Card {
+            frame: big.frame.moved(-dx, -dy),
+            inner: big.inner.moved(-dx, -dy),
+        };
+        // The others leave the screen: one card to aim in.
+        v.cards = was.clone();
+        for (i, card) in v.cards.iter_mut().enumerate() {
+            if i != space {
+                card.frame = card.frame.moved(0.0, FAR);
+                card.inner = card.inner.moved(0.0, FAR);
+            }
+        }
+        if let Some(i) = v.list.iter().position(|i| i.space == space) {
+            v.chosen = i;
+            v.whole = false;
+        }
+        self.wanted = Some(v.scroll);
+        let from = was[space];
+        self.zoom = Some(Zoom {
+            space,
+            was,
+            from,
+            to,
+            since: Instant::now(),
+            back: false,
+        });
+        // The window now under the pointer must not open by resting.
+        self.rest = Some(at);
+        self.last_frame = None;
+        self.note(&format!("card {space} grown"));
+        unsafe { raise_drag_image() };
+    }
+
+    fn zoom_back(&mut self) {
+        if !self.zoom.as_ref().is_some_and(|z| !z.back) {
+            return;
+        }
+        let (Some(mut z), Some(v)) = (self.zoom.take(), self.view.as_mut()) else {
+            return;
+        };
+        let from = v.cards[z.space];
+        v.cards = z.was.clone();
+        v.cards[z.space] = from;
+        z.from = from;
+        z.to = z.was[z.space];
+        z.since = Instant::now();
+        z.back = true;
+        self.zoom = Some(z);
+        self.rest = Some(self.files);
+        self.end_dwell();
+        self.last_frame = None;
+        self.note("card back");
+    }
+
+    /// One frame of a card growing or going back. True while it moves.
+    fn zoom_step(&mut self) -> bool {
+        let (Some(z), Some(v)) = (&self.zoom, self.view.as_mut()) else {
+            return false;
+        };
+        let whole = if self.settings.animations {
+            ZOOM_MS
+        } else {
+            1.0
+        };
+        let t = (z.since.elapsed().as_secs_f32() * 1000.0 / whole).min(1.0);
+        let e = 1.0 - (1.0 - t).powi(3);
+        v.cards[z.space] = model::Card {
+            frame: Rect::lerp(z.from.frame, z.to.frame, e),
+            inner: Rect::lerp(z.from.inner, z.to.inner, e),
+        };
+        let done = t >= 1.0;
+        if done && z.back {
+            self.zoom = None;
+        }
+        !done
     }
 
     fn go_space(&mut self, space: usize) {
@@ -1864,8 +2047,9 @@ impl App {
     fn panel_room(&self, monitor: Rect) -> model::Room {
         model::Room {
             width: monitor.w - (48.0 + 12.0) * self.scale,
-            least: monitor.h * 0.26,
-            most: monitor.h * 0.6,
+            // `Board.qml`: a panel's box is 138 high, less on a low screen.
+            least: (monitor.h * 0.6).min(138.0 * self.scale),
+            most: (monitor.h * 0.6).min(138.0 * self.scale),
             bleed: 0.0,
         }
     }
@@ -2382,9 +2566,8 @@ impl App {
         };
         let slide = self.panel.as_ref().map(|panel| {
             let entering = !matches!(self.phase, Phase::Closing(..));
-            let reveal = if entering { raw } else { 1.0 - raw };
             let thickness = self.settings.look.thickness * self.scale;
-            let (x, y, _) = flyout::motion(panel.ask.edge, reveal, thickness, entering);
+            let (x, y, _) = flyout::motion(panel.ask.edge, raw, thickness, entering);
             (panel.origin.0 + x, panel.origin.1 + y)
         });
         if let (Some(at), Some(v)) = (slide, self.view.as_mut()) {
@@ -2396,14 +2579,9 @@ impl App {
         // A panel has no glide of its own cards: the whole of it comes and goes.
         let motion = self.panel.as_ref().map(|panel| {
             let entering = !matches!(self.phase, Phase::Closing(..));
-            let reveal = if matches!(self.phase, Phase::Closing(..)) {
-                1.0 - raw
-            } else {
-                raw
-            };
             flyout::motion(
                 panel.ask.edge,
-                reveal,
+                raw,
                 self.settings.look.thickness * self.scale,
                 entering,
             )
@@ -2846,6 +3024,8 @@ impl App {
         self.closing_menu = None;
         self.show_over();
         self.end_dwell();
+        self.stay();
+        self.zoom = None;
         // Our own glide was the animation: the switch after it has none.
         let command = command.map(|c| {
             // A panel does not zoom: Astur's animation is the only one.
@@ -2943,6 +3123,7 @@ impl App {
             self.timing.frames_ms.push(step * 1000.0);
         }
         self.restack();
+        let zooming = self.zoom_step();
         let sliding = self.reveal_step(false, if step > 0.0 { step.min(0.05) } else { 0.008 });
         self.draw(raw);
         self.last_frame = Some(now);
@@ -2955,12 +3136,13 @@ impl App {
         if !gliding && matches!(self.phase, Phase::Opening(_)) {
             self.phase = Phase::Open;
         }
-        let still = !gliding && !sliding && matches!(self.phase, Phase::Open);
+        let still = !gliding && !sliding && !zooming && matches!(self.phase, Phase::Open);
         let labelling = self.label(still);
         self.show_rings(still);
         let listing = self.menu_frame();
         let badging = self.badges.values().any(|t| !t.done(now));
-        let moving = labelling || listing || badging || self.glowing() || gliding || sliding;
+        let moving =
+            labelling || listing || badging || self.glowing() || gliding || sliding || zooming;
         if !moving {
             self.last_frame = None;
         }
@@ -3159,8 +3341,12 @@ impl App {
                 return;
             }
             Event::FilesGone => {
-                self.blocked = None;
-                self.end_dwell();
+                self.files_gone();
+                return;
+            }
+            Event::Timer(TIMER_BACK) => {
+                self.stay();
+                self.zoom_back();
                 return;
             }
             Event::Chord(direction) => {
@@ -3179,7 +3365,11 @@ impl App {
         match e {
             // A held key stops stepping once the pointer has the choice.
             Event::Key(_, true) if self.leading => {}
-            Event::Key(key, _) => self.key(key),
+            Event::Key(key, _) => {
+                self.stay();
+                self.zoom_back();
+                self.key(key)
+            }
             Event::Files(x, y) => self.files_at(x, y),
             Event::Down(x, y) => {
                 let on_cross = self.cross().is_some_and(|c| c.has(x, y));
@@ -3513,6 +3703,40 @@ unsafe fn grab(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
     let _ = DeleteDC(to);
     ReleaseDC(None, from);
     (taken.is_ok() && read == h).then_some(px)
+}
+
+/// Where the pointer is while a button is held.
+fn carried_at() -> Option<(f32, f32)> {
+    let mut p = POINT::default();
+    unsafe {
+        let down = |key: VIRTUAL_KEY| GetAsyncKeyState(i32::from(key.0)) < 0;
+        // Either button: they may be swapped.
+        ((down(VK_LBUTTON) || down(VK_RBUTTON)) && GetCursorPos(&mut p).is_ok())
+            .then_some((p.x as f32, p.y as f32))
+    }
+}
+
+/// The picture and label of what is dragged are a topmost window of the
+/// source's: a view shown after them lies above, and hides them.
+unsafe fn raise_drag_image() {
+    let mut after = HWND::default();
+    while let Ok(found) = FindWindowExW(None, after, w!("SysDragImage"), None) {
+        if found.0.is_null() {
+            break;
+        }
+        if IsWindowVisible(found).as_bool() {
+            let _ = SetWindowPos(
+                found,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
+        after = found;
+    }
 }
 
 /// A badge's width for its layout's name, in logical units.
@@ -4101,7 +4325,10 @@ unsafe fn start(
         menu: None,
         badge_held: None,
         dwell: None,
-        blocked: None,
+        rest: None,
+        zoom: None,
+        leaving: false,
+        files: (0.0, 0.0),
         held_at: value("--held").and_then(|at| {
             let (x, y) = at.split_once(',')?;
             Some((x.parse().ok()?, y.parse().ok()?))
