@@ -18,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// sight.
 pub struct Chip<'a> {
     pub rect: Rect,
+    /// The window's middle, where the badge goes as far as `rect` lets it.
+    pub at: f32,
     /// The app's.
     pub name: &'a str,
     pub icon: Option<&'a IWICBitmapSource>,
@@ -365,7 +367,11 @@ pub unsafe fn draw(
         } else {
             r.h
         };
-        let left = (r.x + (r.w - width) / 2.0).round();
+        // With its window as that slides; held only where it is cut.
+        let left = (chip.at - origin.0 - width / 2.0)
+            .min(r.x + r.w - width)
+            .max(r.x)
+            .round();
         let back = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left,

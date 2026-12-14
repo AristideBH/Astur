@@ -244,6 +244,8 @@ struct Grab {
 /// while their apps draw themselves again.
 struct Frozen {
     since: Instant,
+    /// The stills are on screen under the live images, which may go.
+    covering: bool,
     /// By handle, with the part of the picture that is the window.
     stills: std::collections::HashMap<isize, (ID2D1Bitmap, Rect)>,
 }
@@ -439,6 +441,9 @@ struct App {
     badges: std::collections::HashMap<String, model::Tween>,
     morph: Option<Morph>,
     frozen: Option<Frozen>,
+    /// Thumbnails of a view being made again, by handle: one registered anew
+    /// shows the background until its first frame.
+    spare: std::collections::HashMap<isize, Live>,
     /// Each screen's cards' area beside its whole one.
     full: Vec<(Rect, Rect)>,
     /// Each window's app, by handle.
@@ -613,7 +618,17 @@ impl App {
         let (mut shown, mut total) = (0, 0);
         for (_, space) in &spaces {
             let (mut i, mut s) = (Vec::new(), Vec::new());
-            let l = register(self.hwnd, &space.windows, None);
+            let mut l: Vec<Option<Live>> = space
+                .windows
+                .iter()
+                .map(|w| self.spare.remove(&w.handle))
+                .collect();
+            for w in model::levels(&space.windows) {
+                if l[w].is_none() {
+                    let source = HWND(space.windows[w].handle as *mut core::ffi::c_void);
+                    l[w] = crate::live(self.hwnd, source);
+                }
+            }
             total += l.len();
             shown += l.iter().flatten().count();
             for window in &space.windows {
@@ -682,6 +697,7 @@ impl App {
         self.badges.clear();
         self.morph = None;
         self.frozen = None;
+        self.spare.clear();
         self.grab = None;
         self.menu = None;
         self.closing_menu = None;
@@ -817,9 +833,20 @@ impl App {
         self.drop_grab();
         self.close_menu();
         self.end_dwell();
+        if let Some(old) = self.view.as_mut() {
+            for ((_, s), lives) in old.spaces.iter().zip(&mut old.live) {
+                for (w, kept) in s.windows.iter().zip(lives) {
+                    if let Some(kept) = kept.take() {
+                        self.spare.insert(w.handle, kept);
+                    }
+                }
+            }
+        }
         let Some(mut v) = self.gather(false) else {
             return;
         };
+        // Those of windows gone.
+        self.spare.clear();
         v.anchor = v
             .spaces
             .iter()
@@ -1344,7 +1371,10 @@ impl App {
             return;
         }
         // One still frozen may be mid way through its own drawing: kept.
-        let mut stills = self.frozen.take().map(|f| f.stills).unwrap_or_default();
+        let (mut stills, covering) = self
+            .frozen
+            .take()
+            .map_or_else(Default::default, |f| (f.stills, f.covering));
         for w in &v.spaces[space].1.windows {
             if w.rect.is_none() || stills.contains_key(&w.handle) {
                 continue;
@@ -1379,8 +1409,14 @@ impl App {
         self.note(&format!("stills: {}", stills.len()));
         self.frozen = Some(Frozen {
             since: Instant::now(),
+            covering,
             stills,
         });
+        self.draw(1.0);
+        let _ = DwmFlush();
+        if let Some(f) = self.frozen.as_mut() {
+            f.covering = true;
+        }
         self.draw(1.0);
         let _ = DwmFlush();
     }
@@ -1489,7 +1525,11 @@ impl App {
         let corner = (corner - 6.0).max(4.0);
         let s = self.scale;
         let (block, radius, clip) = match window {
-            Some(w) => (self.block_of(v, space, w).0, (corner - 2.0).max(4.0), inner),
+            Some(w) => {
+                let (block, open) = self.block_of(v, space, w);
+                let block = above_foot(block, self.room(v, space, open));
+                (block, (corner - 2.0).max(4.0), inner)
+            }
             // Grown past the box, so nothing to cut it to but the card.
             None => (
                 inner,
@@ -2052,7 +2092,10 @@ impl App {
                 {
                     continue;
                 }
-                let (block, inner) = self.block_of(v, at, w);
+                let (mut block, inner) = self.block_of(v, at, w);
+                if window.rect.is_some() {
+                    block = above_foot(block, self.room(v, at, inner));
+                }
                 if let Some(ring) = self.ring_of(window.handle, block, inner) {
                     let seen = block.shared(&inner);
                     if seen.w > 1.0 && seen.h > 1.0 {
@@ -2146,6 +2189,7 @@ impl App {
                     }
                     chips.push(layer::Chip {
                         rect,
+                        at: block.x + block.w / 2.0,
                         name: self.apps.get(&window.handle).unwrap_or(&window.title),
                         icon: v.sources[at][w].as_ref(),
                     });
@@ -2165,6 +2209,7 @@ impl App {
             Some(v) if still => {
                 let stamp: Vec<u32> = std::iter::once(v.scroll)
                     .chain(v.slides.iter().copied())
+                    .chain(self.morph.as_ref().map(|m| m.since.elapsed().as_secs_f32()))
                     // The rings and the cross go with the choice.
                     .chain([v.chosen as f32, f32::from(v.whole)])
                     .chain(
@@ -3131,7 +3176,12 @@ impl App {
                 }
                 let visible = block.shared(if small { &low } else { &cut });
                 if p > 0.9 && visible.w > 1.0 && lit >= 1.0 {
-                    if let Some(ring) = self.ring_of(window.handle, block, low) {
+                    let ringed = if small {
+                        block
+                    } else {
+                        above_foot(block, cut)
+                    };
+                    if let Some(ring) = self.ring_of(window.handle, ringed, low) {
                         let ring = layer::Ring {
                             alpha: ring.alpha * p,
                             ..ring
@@ -3153,7 +3203,8 @@ impl App {
                             }
                         } else {
                             let still = self.frozen.as_ref().and_then(|f| {
-                                Some((f.stills.get(&window.handle)?, f.thawed()))
+                                let part = if f.covering { f.thawed() } else { 1.0 };
+                                Some((f.stills.get(&window.handle)?, part))
                             });
                             match still {
                                 Some(((picture, part), thawed)) => {
@@ -3481,13 +3532,11 @@ impl App {
             self.frozen = None;
             self.draw(raw);
         }
-        let still =
-            !gliding && !sliding && !zooming && !morphing && matches!(self.phase, Phase::Open);
-        // The labels follow a plan the pointer slides.
-        let labelling = self.label(
-            !gliding && !zooming && !morphing && matches!(self.phase, Phase::Open),
-        );
-        self.show_rings(still);
+        // Labels and rings follow a plan the pointer slides and blocks on their
+        // way: hidden and faded in again, they blink.
+        let up = !gliding && !zooming && matches!(self.phase, Phase::Open);
+        let labelling = self.label(up);
+        self.show_rings(up);
         let listing = self.menu_frame();
         let badging = self.badges.values().any(|t| !t.done(now));
         let moving = labelling
@@ -4146,6 +4195,17 @@ pub(crate) unsafe fn appear(window: HWND) {
     }
 }
 
+/// A block ending where `room` does: a window is cut above the card's foot,
+/// and its ring with it.
+fn above_foot(block: Rect, room: Rect) -> Rect {
+    Rect::new(
+        block.x,
+        block.y,
+        block.w,
+        block.h.min(room.y + room.h - block.y).max(0.0),
+    )
+}
+
 /// `from` on its way to `to`.
 fn between(from: Rect, to: Rect, part: f32) -> Rect {
     let mix = |a: f32, b: f32| a + (b - a) * part;
@@ -4279,7 +4339,13 @@ unsafe fn show(live: &Live, block: Rect, visible: Rect, alpha: f32) {
         hide(live);
         return;
     }
-    let (fx, fy) = (live.size.cx as f32 / block.w, live.size.cy as f32 / block.h);
+    // As it is now: Astur may have resized the window since, and a part asked
+    // for past its new edge shows the background.
+    let size = DwmQueryThumbnailSourceSize(live.thumb)
+        .ok()
+        .filter(|s| s.cx > 0 && s.cy > 0)
+        .unwrap_or(live.size);
+    let (fx, fy) = (size.cx as f32 / block.w, size.cy as f32 / block.h);
     let source = Rect::new(
         (visible.x - block.x) * fx,
         (visible.y - block.y) * fy,
@@ -4725,6 +4791,7 @@ unsafe fn start(
         badges: Default::default(),
         morph: None,
         frozen: None,
+        spare: Default::default(),
         full: Vec::new(),
         apps: Default::default(),
         closing_menu: None,
