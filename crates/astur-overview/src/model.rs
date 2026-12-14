@@ -594,6 +594,23 @@ pub fn chord(keys: &str) -> Option<(u32, u32)> {
     key.filter(|_| mods != 0).map(|k| (mods, k))
 }
 
+/// The layout a click on the badge goes to, from the list the badge shows.
+pub fn next_layout<'a>(list: &'a [String], own: &str) -> Option<&'a str> {
+    let at = list.iter().position(|l| l == own).map_or(0, |i| i + 1);
+    list.get(at % list.len().max(1)).map(String::as_str)
+}
+
+/// Where a card's scrolled plan goes. `pointed`: what the pointer across it
+/// asks for. `led`: the pointer is elsewhere and has the choice, so the plan
+/// stays where it was left. Else it shows the keys' choice.
+pub fn plan(pointed: Option<f32>, led: bool, chosen: Option<f32>, now: f32) -> f32 {
+    match pointed {
+        Some(stop) => stop,
+        None if led => now,
+        None => chosen.unwrap_or(0.0),
+    }
+}
+
 /// What is left of the way `t` (0..1) along, on the bar's spring: past the end
 /// by a share of the way, then back.
 pub fn left(t: f32) -> f32 {
@@ -753,6 +770,19 @@ mod tests {
         assert_eq!(chord(""), None);
         let s = settings(r#"{"overviewRadius":-1,"workspaceCloseButtons":true}"#);
         assert!(s.radius == 23.0 && s.close_buttons);
+    }
+
+    #[test]
+    fn a_plan_stays_where_the_pointer_left_it_and_a_click_goes_to_the_next_layout() {
+        assert_eq!(plan(Some(5.0), true, Some(2.0), 1.0), 5.0);
+        assert_eq!(plan(None, true, None, 5.0), 5.0);
+        assert_eq!(plan(None, false, Some(2.0), 5.0), 2.0);
+        assert_eq!(plan(None, false, None, 5.0), 0.0);
+        let list = ["scrolling".to_string(), "dwindle".to_string()];
+        assert_eq!(next_layout(&list, "scrolling"), Some("dwindle"));
+        assert_eq!(next_layout(&list, "dwindle"), Some("scrolling"));
+        assert_eq!(next_layout(&list, "grid"), Some("scrolling"));
+        assert_eq!(next_layout(&[], "grid"), None);
     }
 
     #[test]

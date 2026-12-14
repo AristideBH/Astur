@@ -55,6 +55,9 @@ const HOTKEY: i32 = 1;
 /// The bar's keys for the view, forwards and backwards.
 const CHORD: i32 = 2;
 const TIMER_CHORD: usize = 5;
+const TIMER_HOLD: usize = 6;
+/// A button held this long on a badge lists the layouts.
+const HOLD_MS: u32 = 500;
 /// "switch" mode: a Win+Tab let go before this shows no view.
 const QUICK_TAP_MS: u32 = 250;
 /// A window asked to close that is still there comes back after this.
@@ -77,6 +80,7 @@ enum Event {
     Down(f32, f32),
     Click(f32, f32),
     Middle(f32, f32),
+    Right(f32, f32),
     Lost,
     Wheel(f32),
     Inactive,
@@ -107,6 +111,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_LBUTTONDOWN => push(Event::Down(x, y)),
         WM_LBUTTONUP => push(Event::Click(x, y)),
         WM_MBUTTONUP => push(Event::Middle(x, y)),
+        WM_RBUTTONUP => push(Event::Right(x, y)),
         WM_CAPTURECHANGED => push(Event::Lost),
         WM_MOUSEWHEEL => push(Event::Wheel(((w.0 >> 16) as u16 as i16) as f32 / 120.0)),
         WM_ACTIVATE if w.0 & 0xffff == 0 => push(Event::Inactive),
@@ -299,6 +304,8 @@ struct App {
     grab: Option<Grab>,
     server: model::Server,
     menu: Option<Menu>,
+    /// The badge the button is held on; `Err`: its list is already open.
+    badge_held: Option<Result<usize, ()>>,
     dwell: Option<Dwell>,
     /// Over the thumbnails too: the layouts' list, the files' ring.
     over: Option<layer::Layer>,
@@ -479,6 +486,7 @@ impl App {
         self.view = Some(view);
         self.grab = None;
         self.menu = None;
+        self.badge_held = None;
         self.dwell = None;
         self.wanted = None;
         self.rest_pointer = None;
@@ -919,6 +927,34 @@ impl App {
         self.held = false;
         self.wanted = self.view.as_ref().map(|v| v.scroll);
         self.show_over();
+    }
+
+    /// A click on a badge: the next layout.
+    fn next_layout(&mut self, space: usize) {
+        let Some(v) = self.view.as_ref() else { return };
+        let (name, own) = (&v.spaces[space].1.name, &v.spaces[space].1.layout);
+        let list = model::layouts(&self.server.cycle, self.settings.every_layout, own);
+        let Some(next) = model::next_layout(&list, own) else {
+            return;
+        };
+        let command = format!("command layout {next} --workspace {name}");
+        self.held = false;
+        self.note(&format!("sent: {command}"));
+        let _ = self.ask(&command);
+        unsafe {
+            SetTimer(self.hwnd, TIMER_MOVED, 300, None);
+        }
+    }
+
+    /// The button still down on a badge: its list.
+    fn badge_long(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_HOLD);
+        }
+        if let Some(Ok(space)) = self.badge_held {
+            self.badge_held = Some(Err(()));
+            self.open_menu(space);
+        }
     }
 
     fn close_menu(&mut self) {
@@ -1669,19 +1705,21 @@ impl App {
                 let inner = turn(card.inner);
                 let of = |w: &model::Window| model::block(w, *area, card.inner, scale).map(turn);
                 let shown = card.inner.moved(v.origin.0 - v.scroll, v.origin.1);
-                if let Some((x, y)) = self.pointer.filter(|p| shown.has(p.0, p.1)) {
+                let pointed = self.pointer.filter(|p| shown.has(p.0, p.1)).map(|(x, y)| {
                     let blocks: Vec<Rect> = s.windows.iter().filter_map(of).collect();
                     let shown = turn(shown);
                     let along = if upright { y } else { x };
-                    return model::slide_at(
+                    model::slide_at(
                         (along - shown.x) / shown.w.max(1.0),
                         &model::stops(&blocks, inner),
-                    );
-                }
-                item.window
+                    )
+                });
+                let chosen = item
+                    .window
                     .filter(|_| item.space == space)
                     .and_then(|w| of(&s.windows[w]))
-                    .map_or(0.0, |b| model::slide(b, inner))
+                    .map(|b| model::slide(b, inner));
+                model::plan(pointed, self.pointer.is_some(), chosen, v.slides[space])
             })
             .collect();
         let k = if at_once {
@@ -2347,6 +2385,10 @@ impl App {
                 self.dwelt();
                 return;
             }
+            Event::Timer(TIMER_HOLD) => {
+                self.badge_long();
+                return;
+            }
             Event::FilesGone => {
                 self.end_dwell();
                 return;
@@ -2369,7 +2411,16 @@ impl App {
             Event::Files(x, y) => self.files_at(x, y),
             Event::Down(x, y) => {
                 let on_cross = self.cross().is_some_and(|c| c.has(x, y));
-                if self.menu.is_none() && self.badge_at(x, y).is_none() && !on_cross {
+                self.badge_held = None;
+                if let Some(space) = self.badge_at(x, y).filter(|_| self.menu.is_none()) {
+                    self.badge_held = Some(Ok(space));
+                    unsafe {
+                        SetTimer(self.hwnd, TIMER_HOLD, HOLD_MS, None);
+                        SetCapture(self.hwnd);
+                    }
+                    return;
+                }
+                if self.menu.is_none() && !on_cross {
                     self.press(x, y);
                 }
             }
@@ -2378,6 +2429,10 @@ impl App {
                     self.last_frame = None;
                 }
             }
+            Event::Right(x, y) => match self.badge_at(x, y) {
+                Some(space) if self.menu.is_none() => self.open_menu(space),
+                _ => self.close_menu(),
+            },
             Event::Middle(x, y) => {
                 self.close_menu();
                 if let Some(i) = self.item_at(x, y) {
@@ -2420,18 +2475,24 @@ impl App {
                 }
             }
             Event::Click(x, y) => {
+                if let Some(held) = self.badge_held.take() {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_HOLD);
+                        let _ = ReleaseCapture();
+                    }
+                    match held {
+                        Ok(space) if self.badge_at(x, y) == Some(space) => self.next_layout(space),
+                        // The long press's own release leaves its list open.
+                        _ => {}
+                    }
+                    return;
+                }
                 if self.menu.is_some() {
                     match self.row_at(x, y) {
                         Some(row) => self.pick_layout(row),
                         None => self.close_menu(),
                     }
                     return;
-                }
-                if self.grab.is_none() {
-                    if let Some(space) = self.badge_at(x, y) {
-                        self.open_menu(space);
-                        return;
-                    }
                 }
                 if self.grab.is_none() && self.cross().is_some_and(|c| c.has(x, y)) {
                     self.wanted = self.view.as_ref().map(|v| v.scroll);
@@ -3061,6 +3122,7 @@ unsafe fn start(
         grab: None,
         server: model::Server::default(),
         menu: None,
+        badge_held: None,
         dwell: None,
         bar: None,
         bar_height: 0.0,
