@@ -32,7 +32,7 @@ pub(super) static OPEN: AtomicBool = AtomicBool::new(false);
 const UNDECIDED: u8 = 0;
 const OPENING: u8 = 1;
 const CLOSING: u8 = 2;
-const IGNORED: u8 = 3;
+const STRETCHING: u8 = 3;
 const NOT_OURS: u8 = 4;
 static VERTICAL: AtomicU8 = AtomicU8::new(UNDECIDED);
 static HORIZONTAL: AtomicBool = AtomicBool::new(false);
@@ -1114,6 +1114,54 @@ pub(super) unsafe fn release(mgr: &mut Manager, opening: bool, commit: bool) {
     }
 }
 
+/// How far the open drawer gives, px at 100% scale, when the fingers have
+/// gone `percent` further than open: less and less, as on a rubber band.
+fn stretch_px(percent: u8) -> f64 {
+    let p = f64::from(percent.min(100)) / 100.0;
+    72.0 * p / (p + 0.5)
+}
+
+/// Let go: back to its place (0), a little past it, then still.
+fn spring(t: f64) -> f64 {
+    if t >= 1.0 {
+        return 0.0;
+    }
+    (-4.0 * t).exp() * (1.5 * std::f64::consts::PI * t).cos()
+}
+
+/// A swipe in the opening direction with the drawer already open: it follows
+/// the fingers a little (Some), then bounces back (None).
+pub(super) unsafe fn stretch(mgr: &mut Manager, percent: Option<u8>) {
+    let Some(mut shown) = SHOWN.lock().unwrap().take() else {
+        return;
+    };
+    let travel = f64::from(shown.travel.unsigned_abs().max(1));
+    let dpi = mgr
+        .mon_by_hmon(shown.monitor)
+        .map_or(96, |mi| monitor_dpi(mgr.monitors[mi].hmon));
+    if let Some(percent) = percent {
+        let give = f64::from(dpi_px(stretch_px(percent) as i32, dpi));
+        shown.at = 1.0 + give / travel;
+        place(&shown, shown.at, true);
+    } else if shown.at != 1.0 {
+        let from = shown.at - 1.0;
+        let start = Instant::now();
+        loop {
+            let t = (start.elapsed().as_secs_f64() * 1000.0 / SLIDE_MS).min(1.0);
+            place(&shown, 1.0 + from * spring(t), true);
+            if t >= 1.0 {
+                break;
+            }
+            if DwmFlush().is_err() {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        }
+        shown.at = 1.0;
+        reassert(&shown);
+    }
+    *SHOWN.lock().unwrap() = Some(shown);
+}
+
 /// Lay the open drawer out again after its windows, order or layout changed.
 /// `dragged` glides from where the user left it.
 unsafe fn relayout(mgr: &mut Manager, dragged: Option<isize>) {
@@ -1931,6 +1979,8 @@ pub(super) fn take_swipe(event: &touchpad::Event) -> bool {
             }
             if whose == OPENING || whose == CLOSING {
                 push_cmd(Cmd::DrawerDrag(whose == OPENING, percent));
+            } else if whose == STRETCHING {
+                push_cmd(Cmd::DrawerStretch(Some(percent)));
             }
             whose != NOT_OURS
         }
@@ -1939,6 +1989,8 @@ pub(super) fn take_swipe(event: &touchpad::Event) -> bool {
             let whose = VERTICAL.swap(UNDECIDED, Ordering::Relaxed);
             if whose == OPENING || whose == CLOSING {
                 push_cmd(Cmd::DrawerRelease(whose == OPENING, commit));
+            } else if whose == STRETCHING {
+                push_cmd(Cmd::DrawerStretch(None));
             }
             whose != UNDECIDED && whose != NOT_OURS
         }
@@ -1954,7 +2006,7 @@ fn owner(enabled: bool, ours: i32, open: bool, view: bool, dir: i32) -> u8 {
         if dir == -ours {
             CLOSING
         } else {
-            IGNORED
+            STRETCHING
         }
     } else if dir == ours && !view {
         OPENING
@@ -2156,13 +2208,22 @@ mod tests {
     }
 
     #[test]
+    fn a_stretched_drawer_gives_less_and_less_and_bounces_back() {
+        assert_eq!(stretch_px(0), 0.0);
+        assert!(stretch_px(50) - stretch_px(0) > stretch_px(100) - stretch_px(50));
+        assert_eq!(spring(0.0), 1.0);
+        assert!(spring(0.5) < 0.0, "past its place");
+        assert_eq!(spring(1.0), 0.0);
+    }
+
+    #[test]
     fn a_vertical_swipe_goes_to_the_drawer_or_the_view() {
         // Drawer on "down".
         assert_eq!(owner(true, 1, false, false, 1), OPENING);
         assert_eq!(owner(true, 1, false, false, -1), NOT_OURS);
         assert_eq!(owner(true, 1, false, true, 1), NOT_OURS, "the view is up");
         assert_eq!(owner(true, 1, true, false, -1), CLOSING);
-        assert_eq!(owner(true, 1, true, false, 1), IGNORED);
+        assert_eq!(owner(true, 1, true, false, 1), STRETCHING);
         assert_eq!(owner(true, 0, false, false, 1), NOT_OURS);
         assert_eq!(owner(false, 1, false, false, 1), NOT_OURS);
     }

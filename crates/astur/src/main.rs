@@ -3200,6 +3200,7 @@ enum Cmd {
     DrawerSend,
     DrawerDrag(bool, u8),
     DrawerRelease(bool, bool),
+    DrawerStretch(Option<u8>),
     /// Config changed; apply live. true = full (an explicit reload redoes
     /// everything), false = only the groups that differ from mgr.cfg.
     Reload(Box<Config>, bool),
@@ -3298,6 +3299,7 @@ impl Cmd {
             Cmd::DrawerSend => "DrawerSend",
             Cmd::DrawerDrag(..) => "DrawerDrag",
             Cmd::DrawerRelease(..) => "DrawerRelease",
+            Cmd::DrawerStretch(..) => "DrawerStretch",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
             Cmd::AccentChanged => "AccentChanged",
@@ -15608,6 +15610,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         }
         Cmd::DrawerDrag(opening, percent) => drawer::drag(mgr, opening, percent),
         Cmd::DrawerRelease(opening, commit) => drawer::release(mgr, opening, commit),
+        Cmd::DrawerStretch(percent) => drawer::stretch(mgr, percent),
         Cmd::Swipe(dir) => swipe_start(mgr, dir),
         Cmd::SwipeEnd(commit) => swipe_end(mgr, commit),
         Cmd::BarCycle(hmon, dir) => {
