@@ -99,6 +99,61 @@ impl Held {
     }
 }
 
+/// The bar's button a panel comes out of: rectangles as x, y, w, h in
+/// physical pixels of the desktop, and the screen edge the bar is on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anchor {
+    button: [i32; 4],
+    bar: Option<[i32; 4]>,
+    edge: &'static str,
+}
+
+/// What follows `command overview open|toggle`.
+fn overview_options<'a>(
+    mut rest: &[&'a str],
+) -> Result<(Option<&'a str>, Option<Anchor>), &'static str> {
+    let rect = |text: &str| {
+        let mut parts = text.split(',').map(|n| n.parse::<i32>().ok());
+        let mut r = [0; 4];
+        for n in &mut r {
+            *n = parts.next()??;
+        }
+        (parts.next().is_none() && r[2] > 0 && r[3] > 0).then_some(r)
+    };
+    let (mut workspace, mut button, mut bar, mut edge, mut size) = (None, None, None, None, None);
+    while let [option, value, more @ ..] = rest {
+        match *option {
+            "--workspace" if workspace.is_none() => workspace = Some(*value),
+            "--anchor" if button.is_none() => button = Some(rect(value).ok_or("bad anchor")?),
+            "--bar" if bar.is_none() => bar = Some(rect(value).ok_or("bad bar")?),
+            "--edge" if edge.is_none() => {
+                edge = Some(
+                    ["top", "bottom", "left", "right"]
+                        .into_iter()
+                        .find(|e| e == value)
+                        .ok_or("bad edge")?,
+                )
+            }
+            "--size" if size.is_none() && matches!(*value, "panel" | "full") => size = Some(*value),
+            _ => return Err("unknown option"),
+        }
+        rest = more;
+    }
+    if !rest.is_empty() {
+        return Err("unknown option");
+    }
+    let panel = match (size, button) {
+        (Some("full"), _) | (None, None) => None,
+        (_, None) => return Err("missing anchor"),
+        (_, Some(button)) => Some(Anchor {
+            button,
+            bar,
+            edge: edge.unwrap_or("top"),
+        }),
+    };
+    Ok((workspace, panel))
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Focus {
     Workspace {
@@ -126,6 +181,8 @@ pub(super) enum Focus {
     Overview {
         toggle: bool,
         workspace: Option<String>,
+        /// The button the view comes out of as a panel; None: full screen.
+        panel: Option<Anchor>,
     },
     /// Open or close the drawer (`command drawer open` / `close`).
     DrawerShow(bool),
@@ -928,7 +985,7 @@ fn dispatch(
             data["claim_swipes"] = true.into();
             // Whether `command overview` has a view to open, and what that
             // view shows.
-            data["overview"] = json!({"ready": claimed,
+            data["overview"] = json!({"ready": claimed, "flyout": true,
                 "hidden_count": super::overview::HIDDEN_COUNT.load(Ordering::Relaxed),
                 "minimized": super::overview::MINIMIZED.load(Ordering::Relaxed)});
             let apps = &snapshot.drawer.apps;
@@ -954,26 +1011,21 @@ fn dispatch(
             *subscribed = true;
             Ok(json!({"subscriptionId": "astur-workspaces"}))
         }
-        ["command", "overview", verb @ ("open" | "toggle"), rest @ ..] => {
-            let workspace = match rest {
-                [] => Ok(None),
-                ["--workspace", name] if snapshot.workspace(name).is_some() => {
-                    Ok(Some(name.to_string()))
+        ["command", "overview", verb @ ("open" | "toggle"), rest @ ..] => overview_options(rest)
+            .and_then(|(workspace, panel)| {
+                if workspace.is_some_and(|name| snapshot.workspace(name).is_none()) {
+                    return Err("unknown workspace");
                 }
-                ["--workspace", _] => Err("unknown workspace"),
-                _ => Err("unknown option"),
-            };
-            workspace.and_then(|workspace| {
                 if !claimed {
                     return Err("the overview is off");
                 }
                 enqueue(Focus::Overview {
                     toggle: *verb == "toggle",
-                    workspace,
+                    workspace: workspace.map(str::to_string),
+                    panel,
                 });
                 Ok(json!({}))
-            })
-        }
+            }),
         ["command", "overview_swipe", way @ ("up" | "down" | "off")] => {
             super::drawer::set_view_swipe(match *way {
                 "down" => 1,
@@ -1378,7 +1430,11 @@ impl Server {
         let mut opens = Vec::new();
         self.peers.retain_mut(|p| {
             let alive = p.tick(revision, snapshot, monitors, claimed, &mut |f| match f {
-                Focus::Overview { toggle, workspace } => opens.push((toggle, workspace)),
+                Focus::Overview {
+                    toggle,
+                    workspace,
+                    panel,
+                } => opens.push((toggle, workspace, panel)),
                 other => enqueue(other),
             });
             if !alive {
@@ -1386,8 +1442,8 @@ impl Server {
             }
             alive
         });
-        for (toggle, workspace) in opens {
-            self.send_open(toggle, workspace.as_deref());
+        for (toggle, workspace, panel) in opens {
+            self.send_open(toggle, workspace.as_deref(), panel.as_ref());
         }
         let live: Vec<_> = self
             .peers
@@ -1428,13 +1484,20 @@ impl Server {
     }
 
     /// `command overview`, to the views that claimed Win+Tab alone.
-    fn send_open(&mut self, toggle: bool, workspace: Option<&str>) {
+    fn send_open(&mut self, toggle: bool, workspace: Option<&str>, panel: Option<&Anchor>) {
         let action = if toggle { "toggle" } else { "open" };
+        let mut data =
+            json!({"eventType": "task_switcher", "action": action, "workspace": workspace});
+        if let Some(panel) = panel {
+            data["size"] = "panel".into();
+            data["anchor"] = json!(panel.button);
+            data["bar"] = json!(panel.bar);
+            data["edge"] = panel.edge.into();
+        }
         let message = Message::Text(
             json!({
                 "messageType": "event_subscription", "subscriptionId": "astur-workspaces",
-                "success": true, "error": null,
-                "data": {"eventType": "task_switcher", "action": action, "workspace": workspace},
+                "success": true, "error": null, "data": data,
             })
             .to_string()
             .into(),
@@ -1839,6 +1902,18 @@ mod tests {
         assert_eq!(send("command overview toggle", false), (off, 0));
         assert_eq!(send("command overview open --workspace 999", true).1, 0);
         assert_eq!(send("command overview open now", true).1, 0);
+        let panel = "command overview toggle --anchor -1920,8,40,40 --edge bottom --size panel";
+        assert_eq!(send(panel, true), (None, 1));
+        let lacking = Some("missing anchor".to_string());
+        assert_eq!(
+            send("command overview open --size panel", true),
+            (lacking, 0)
+        );
+        assert_eq!(send("command overview open --anchor 1,2,3", true).1, 0);
+        let (_, anchor) = overview_options(&["--anchor", "1,2,3,4"]).unwrap();
+        assert_eq!(anchor.unwrap().edge, "top");
+        let full = overview_options(&["--anchor", "1,2,3,4", "--size", "full"]).unwrap();
+        assert_eq!(full.1, None);
         assert_eq!(
             send("command focus --workspace 1 --instant --keep-cursor", false),
             (None, 1)
