@@ -610,6 +610,43 @@ static SWITCHER_LISTENERS: AtomicUsize = AtomicUsize::new(0);
 /// Hook to server thread; held only to push or take.
 static SWITCHER_KEYS: Mutex<Vec<Switcher>> = Mutex::new(Vec::new());
 
+/// The longest the switcher waits for the drawer to leave.
+const HOLD_MAX: Duration = Duration::from_millis(1000);
+
+/// Win+Tab with the drawer open: the drawer slides away first, then the bar
+/// hears of the keys and opens its view.
+#[derive(Default)]
+struct HeldKeys {
+    keys: Vec<Switcher>,
+    since: Option<Instant>,
+}
+
+impl HeldKeys {
+    /// The keys to send now, and whether the drawer is to be closed.
+    fn pass(
+        &mut self,
+        new: Vec<Switcher>,
+        drawer_open: bool,
+        now: Instant,
+    ) -> (Vec<Switcher>, bool) {
+        let opens = new
+            .iter()
+            .any(|k| matches!(k, Switcher::Press { first: true, .. }));
+        let close = self.since.is_none() && drawer_open && opens;
+        if close {
+            self.since = Some(now);
+        }
+        self.keys.extend(new);
+        match self.since {
+            Some(at) if drawer_open && now.duration_since(at) < HOLD_MAX => (Vec::new(), close),
+            _ => {
+                self.since = None;
+                (std::mem::take(&mut self.keys), close)
+            }
+        }
+    }
+}
+
 /// May the hook take Win+Tab from Windows: only while a bar listens, so Task
 /// View keeps working when it is closed or has no switcher.
 pub(super) fn switcher_ready() -> bool {
@@ -1307,6 +1344,7 @@ pub(super) fn worker() {
     let mut bound_port = 0;
     let mut cached_revision = 0;
     let mut monitors = json!({"monitors": []});
+    let mut held = HeldKeys::default();
     let mut failed_port = None;
     loop {
         let (port, revision, snapshot) = {
@@ -1358,6 +1396,11 @@ pub(super) fn worker() {
                 super::push_cmd(Cmd::YasbFocus(focus))
             });
             let keys = std::mem::take(&mut *SWITCHER_KEYS.lock().unwrap());
+            let drawer_open = super::drawer::OPEN.load(Ordering::Relaxed);
+            let (keys, close) = held.pass(keys, drawer_open, Instant::now());
+            if close {
+                super::push_cmd(Cmd::DrawerClose);
+            }
             SWITCHER_LISTENERS.store(server.send_switcher(&keys), Ordering::Relaxed);
             let captured = server.captures_swipes();
             // The view and the drawer never show together.
@@ -1405,6 +1448,27 @@ mod tests {
         mgr.monitors[1].workspaces[1].windows = vec![123, 456];
         mgr.monitors[1].workspaces[1].floating = vec![456];
         mgr
+    }
+
+    #[test]
+    fn win_tab_waits_for_the_drawer_to_leave() {
+        let press = Switcher::Press {
+            shift: false,
+            first: true,
+            repeat: false,
+        };
+        let now = Instant::now();
+        let mut held = HeldKeys::default();
+        assert_eq!(held.pass(vec![press], false, now), (vec![press], false));
+        assert_eq!(held.pass(vec![press], true, now), (vec![], true));
+        assert_eq!(
+            held.pass(vec![Switcher::Release], true, now),
+            (vec![], false)
+        );
+        assert_eq!(
+            held.pass(vec![], false, now),
+            (vec![press, Switcher::Release], false)
+        );
     }
 
     #[test]
