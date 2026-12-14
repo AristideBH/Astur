@@ -2295,14 +2295,12 @@ impl App {
                     );
                     coats.push(layer::Paint::Placed(source, at));
                 }
-                match &self.ground {
-                    Some(g) => {
-                        let (w, h) = (g.size.0 as f32 * 8.0, g.size.1 as f32 * 8.0);
-                        let at = Rect::new(0.0, 0.0, w, h);
-                        coats.push(layer::Paint::Pixels(&g.pixels, g.size.0, g.size.1, at));
-                    }
-                    None => coats.push(layer::Paint::Fill(self.base(self.settings.backdrop))),
+                if let Some(g) = &self.ground {
+                    let (w, h) = (g.size.0 as f32 * 8.0, g.size.1 as f32 * 8.0);
+                    let at = Rect::new(0.0, 0.0, w, h);
+                    coats.push(layer::Paint::Pixels(&g.pixels, g.size.0, g.size.1, at));
                 }
+                coats.push(layer::Paint::Fill(self.base(self.settings.backdrop)));
             }
         }
         if let Some(plate) = self.plate_now() {
@@ -3521,23 +3519,23 @@ impl App {
                     None,
                 );
             }
-            match &self.ground {
-                Some(g) => {
-                    let (w, h) = (g.size.0 as f32 * 8.0, g.size.1 as f32 * 8.0);
-                    target.DrawBitmap(
-                        &g.bitmap,
-                        Some(&d2d(Rect::new(0.0, 0.0, w, h))),
-                        p.clamp(0.0, 1.0),
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                }
-                None => fill(
-                    Rect::new(0.0, 0.0, screen_w, screen_h),
-                    0.0,
-                    rgb(base, base, base, self.settings.backdrop * p),
-                ),
+            // The blur is what the way there shows; the bar's backdrop
+            // strength is what it ends on.
+            if let Some(g) = &self.ground {
+                let (w, h) = (g.size.0 as f32 * 8.0, g.size.1 as f32 * 8.0);
+                target.DrawBitmap(
+                    &g.bitmap,
+                    Some(&d2d(Rect::new(0.0, 0.0, w, h))),
+                    p.clamp(0.0, 1.0),
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
             }
+            fill(
+                Rect::new(0.0, 0.0, screen_w, screen_h),
+                0.0,
+                rgb(base, base, base, self.settings.backdrop * p),
+            );
         }
         let chosen = v.list[v.chosen];
         let accent = self.accent();
