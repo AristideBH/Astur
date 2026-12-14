@@ -238,8 +238,10 @@ off` means `drawer_enabled` is off; `success` means queued. Opening does nothing
 while the view is up: send `swipe_capture off` first. Closing a closed drawer,
 or opening an open one, does nothing.
 
-While a button held elsewhere (a file being dragged) rests on the drawer's dim
-for half a second, the drawer closes so the drop can land underneath.
+While a button held elsewhere (a file being dragged) goes from a drawer window
+to the dim and rests there for half a second, the drawer closes so the drop can
+land underneath. A drawer opened mid drag stays until the drag has been over one
+of its windows.
 
 A client says which way its workspace view opens with `command overview_swipe
 up|down|off`; `drawer_swipe = auto` then opens the drawer the other way. The

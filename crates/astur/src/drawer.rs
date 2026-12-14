@@ -2077,6 +2077,15 @@ static PRESSED_ON_DIM: AtomicBool = AtomicBool::new(false);
 /// Since when a drag has been over the dim, 0 = none. Dim thread only.
 static DRAG_SINCE: AtomicU64 = AtomicU64::new(0);
 
+/// The carried pointer has been over a drawer window: only then does the dim
+/// count. A drawer opened mid drag often appears with the pointer on the dim,
+/// on its way to a window. Dim thread only.
+static DRAG_ARMED: AtomicBool = AtomicBool::new(false);
+
+fn armed(was: bool, carried: bool, on_window: bool) -> bool {
+    carried && (was || on_window)
+}
+
 /// True once `since` (0 = not over) has lasted long enough; it then starts over.
 fn dragged_out(since: &mut u64, over: bool, now: u64) -> bool {
     if !over {
@@ -2103,10 +2112,17 @@ unsafe fn drag_tick() {
         && !ANY_DRAG.load(Ordering::Relaxed)
         && NATIVE_DRAG.load(Ordering::Relaxed) == 0;
     let mut p = POINT::default();
-    let over = carried && GetCursorPos(&mut p).is_ok() && {
-        let at = WindowFromPoint(p).0 as isize;
-        at == DIM.load(Ordering::Relaxed) || at == DIM_EDGE.load(Ordering::Relaxed)
+    let at = if carried && GetCursorPos(&mut p).is_ok() {
+        WindowFromPoint(p)
+    } else {
+        HWND::default()
     };
+    let on_window = !at.0.is_null() && is_member(GetAncestor(at, GA_ROOT).0 as isize);
+    let ready = armed(DRAG_ARMED.load(Ordering::Relaxed), carried, on_window);
+    DRAG_ARMED.store(ready, Ordering::Relaxed);
+    let at = at.0 as isize;
+    let over =
+        ready && (at == DIM.load(Ordering::Relaxed) || at == DIM_EDGE.load(Ordering::Relaxed));
     let mut since = DRAG_SINCE.load(Ordering::Relaxed);
     let out = dragged_out(&mut since, over, GetTickCount64());
     DRAG_SINCE.store(since, Ordering::Relaxed);
@@ -2124,6 +2140,7 @@ unsafe extern "system" fn dim_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             } else {
                 let _ = KillTimer(h, DRAG_TIMER);
                 DRAG_SINCE.store(0, Ordering::Relaxed);
+                DRAG_ARMED.store(false, Ordering::Relaxed);
             }
             DefWindowProcW(h, msg, w, l)
         }
@@ -2206,6 +2223,17 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn the_dim_counts_only_after_the_drag_was_over_a_window() {
+        assert!(
+            !armed(false, true, false),
+            "opened with the pointer on the dim"
+        );
+        assert!(armed(false, true, true));
+        assert!(armed(true, true, false), "then out onto the dim");
+        assert!(!armed(true, false, false), "let go");
     }
 
     #[test]
