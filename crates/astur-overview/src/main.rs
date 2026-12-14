@@ -4060,7 +4060,7 @@ unsafe fn text_format(
     centred: bool,
 ) -> windows::core::Result<IDWriteTextFormat> {
     let f = write.CreateTextFormat(
-        w!("Segoe UI"),
+        w!("Segoe UI Variable Text"),
         None,
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_STYLE_NORMAL,
