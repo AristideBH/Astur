@@ -2181,6 +2181,11 @@ static DRAG_SINCE: AtomicU64 = AtomicU64::new(0);
 /// on its way to a window. Dim thread only.
 static DRAG_ARMED: AtomicBool = AtomicBool::new(false);
 
+/// A file carried has been on a drawer window: resting on the dim closes it.
+pub(crate) fn drag_armed() -> bool {
+    DRAG_ARMED.load(Ordering::Relaxed)
+}
+
 fn armed(was: bool, carried: bool, on_window: bool) -> bool {
     carried && (was || on_window)
 }

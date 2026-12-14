@@ -377,6 +377,7 @@ macro_rules! log_debug {
 }
 
 // Declared here to see the log macros.
+mod drag_card;
 mod drop_image;
 mod overview;
 
