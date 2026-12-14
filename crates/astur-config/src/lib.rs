@@ -151,7 +151,7 @@ pub struct Config {
     /// The drawer: windows kept aside, shown together over the workspace. On,
     /// it takes the scratchpad's shortcut.
     pub drawer_enabled: bool,
-    /// `match|command|demand|capture|startup` entries, `;;` between them.
+    /// `match|command|demand|capture|startup|own` entries, `;;` between them.
     pub drawer_apps: String,
     pub drawer_layout: String,
     /// Space around the drawer's panel, px at 100% scale.
@@ -2116,7 +2116,8 @@ scratchpad_class = CASCADIA_HOSTING_WINDOW_CLASS
 drawer_enabled = false
 # match|command|mode, ` ;; ` between entries. match: an .exe name or a window
 # class. mode: demand (caught, started with the drawer), capture (caught only),
-# startup (also started with Astur).
+# startup (also started with Astur), own (started with the drawer, and only the
+# window that start opens is taken; its other windows stay put).
 drawer_apps =
 # The layout it starts with: astur (= `layout`), columns, rows, grid, dwindle,
 # mosaic, master, monocle or scrolling. While it is open, the layout shortcuts

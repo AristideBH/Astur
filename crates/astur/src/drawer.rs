@@ -188,8 +188,12 @@ fn members() -> Vec<isize> {
     MEMBERS.lock().unwrap().clone()
 }
 
+/// Members that are the window of an `own` app's start.
+static OWN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
 /// Gone, or moved to a workspace by hand: an ordinary window again.
 pub(super) fn forget(h: isize) {
+    OWN.lock().unwrap().retain(|&w| w != h);
     MEMBERS.lock().unwrap().retain(|&w| w != h);
 }
 
@@ -210,6 +214,9 @@ pub(super) enum Mode {
     Capture,
     /// Also started with Astur.
     Startup,
+    /// Started like Demand, but only the window that start opens is caught:
+    /// the app's other windows stay where they are.
+    Own,
 }
 
 pub(super) fn apps(text: &str) -> Vec<App> {
@@ -220,6 +227,7 @@ pub(super) fn apps(text: &str) -> Vec<App> {
             mode: match mode {
                 "capture" => Mode::Capture,
                 "startup" => Mode::Startup,
+                "own" => Mode::Own,
                 _ => Mode::Demand,
             },
         })
@@ -261,13 +269,34 @@ pub(super) fn wants(cfg: &Config, h: isize) -> bool {
     if is_member(owner) {
         return true;
     }
-    listed(&cfg.drawer_apps, h)
+    listed(&cfg.drawer_apps, h) || {
+        let (exe, class) = exe_and_class(h);
+        let launched = LAUNCHED.lock().unwrap();
+        own_waits(&apps(&cfg.drawer_apps), &launched, &exe, &class)
+    }
 }
 
-/// Is `h` one of the apps `drawer_apps` names.
+/// Is a window of `exe` / `class` the one an `own` app's start still owes.
+fn own_waits(apps: &[App], launched: &[(String, Instant)], exe: &str, class: &str) -> bool {
+    apps.iter().any(|a| {
+        a.mode == Mode::Own
+            && a.takes(exe, class)
+            && launched
+                .iter()
+                .any(|(p, at)| *p == a.pattern && at.elapsed() < LAUNCH_WAIT)
+    })
+}
+
+/// Did `h` go to the drawer by itself: a window of an app `drawer_apps`
+/// catches, or the one an `own` app's start opened.
 pub(super) fn listed(drawer_apps: &str, h: isize) -> bool {
+    if OWN.lock().unwrap().contains(&h) {
+        return true;
+    }
     let (exe, class) = exe_and_class(h);
-    apps(drawer_apps).iter().any(|a| a.takes(&exe, &class))
+    apps(drawer_apps)
+        .iter()
+        .any(|a| a.mode != Mode::Own && a.takes(&exe, &class))
 }
 
 /// Every window of the drawer, shown or put away, in its on-screen order;
@@ -526,7 +555,7 @@ pub(super) unsafe fn collect(mgr: &mut Manager) {
         .iter()
         .flat_map(|m| &m.workspaces)
         .flat_map(|ws| ws.windows.iter().copied())
-        .filter(|&h| !is_member(h) && wants(&mgr.cfg, h))
+        .filter(|&h| !is_member(h) && listed(&mgr.cfg.drawer_apps, h))
         .collect();
     if found.is_empty() {
         return;
@@ -567,7 +596,7 @@ pub(super) unsafe fn launch_missing(cfg: &Config, startup_only: bool) {
         let wanted = match app.mode {
             Mode::Capture => false,
             Mode::Startup => true,
-            Mode::Demand => !startup_only,
+            Mode::Demand | Mode::Own => !startup_only,
         };
         if wanted && !app.command.is_empty() && !here.iter().any(|(e, c)| app.takes(e, c)) {
             LAUNCHED
@@ -1286,6 +1315,16 @@ pub(super) unsafe fn focused(mgr: &mut Manager, h: isize) -> bool {
 
 /// A new window of a drawer app, already tracked on a workspace.
 pub(super) unsafe fn adopt(mgr: &mut Manager, h: isize) {
+    let (exe, class) = exe_and_class(h);
+    let own = own_waits(
+        &apps(&mgr.cfg.drawer_apps),
+        &LAUNCHED.lock().unwrap(),
+        &exe,
+        &class,
+    );
+    if own {
+        OWN.lock().unwrap().push(h);
+    }
     let ours = astur_started(h);
     enrol(mgr, h);
     if OPEN.load(Ordering::Relaxed) {
@@ -2105,6 +2144,36 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn an_own_app_takes_only_the_window_its_start_opens() {
+        let apps = apps("CabinetWClass|explorer.exe|own ;; wt.exe|wt.exe|demand");
+        assert_eq!(apps[0].mode, Mode::Own);
+        // Nothing started: an Explorer window stays on its workspace.
+        let mut launched = Vec::new();
+        assert!(!own_waits(
+            &apps,
+            &launched,
+            "explorer.exe",
+            "CabinetWClass"
+        ));
+        // Started: the window the running explorer.exe opens is known by its
+        // class, once.
+        launched.push(("CabinetWClass".to_string(), Instant::now()));
+        assert!(own_waits(&apps, &launched, "explorer.exe", "CabinetWClass"));
+        assert!(!own_waits(&apps, &launched, "wt.exe", "x"), "not its mode");
+        assert!(take_launched(
+            &mut launched,
+            "explorer.exe",
+            "CabinetWClass"
+        ));
+        assert!(!own_waits(
+            &apps,
+            &launched,
+            "explorer.exe",
+            "CabinetWClass"
+        ));
     }
 
     #[test]

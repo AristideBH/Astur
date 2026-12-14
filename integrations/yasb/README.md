@@ -226,8 +226,9 @@ workspace.
 ```
 
 `windows` holds every window of the drawer, open or not, in the drawer's
-order. `auto` is true for an app named in `drawer_apps`, false for a window
-put there by hand. `monitor` is the handle of the monitor it is shown on.
+order. `auto` is true for a window that went there by itself (an app named in
+`drawer_apps`, or with mode `own` the window the drawer's start opened), false
+for a window put there by hand. `monitor` is the handle of the monitor it is shown on.
 A `workspace_updated` event follows each change, so query again. The `drawer`
 commands do not take the id of a window that is put away.
 

@@ -356,7 +356,7 @@ impl Rows {
                     app: app.to_string(),
                     command: command.to_string(),
                     mode: match mode {
-                        "startup" | "capture" => mode,
+                        "startup" | "capture" | "own" => mode,
                         _ => "demand",
                     }
                     .to_string(),
@@ -4332,7 +4332,7 @@ fn drawer_table(
     if table(
         ui,
         f,
-        ("Apps", "Windows of these apps go to the drawer by themselves. Start with Astur: already running, hidden, before you first open it. Start with the drawer: started the first time you open it.", "drawer_apps"),
+        ("Apps", "Windows of these apps go to the drawer by themselves. Start with Astur: already running, hidden, before you first open it. Start with the drawer: started the first time you open it. Keep only the one it starts: the app's other windows stay on their workspace.", "drawer_apps"),
         rows,
         def,
         (
@@ -4369,6 +4369,7 @@ fn drawer_ui(ui: &mut Ui, r: &mut DrawerRow) -> Option<String> {
         &[
             ("demand", "Start with the drawer"),
             ("startup", "Start with Astur"),
+            ("own", "Keep only the one it starts"),
             ("capture", "Never start it"),
         ],
         170.0,
@@ -4397,6 +4398,9 @@ fn drawer_check(r: &DrawerRow) -> Result<String, String> {
         .any(|v| v.contains('|') || v.contains(";;"))
     {
         return Err("This can't contain | or ;;".into());
+    }
+    if r.mode == "own" && command.is_empty() {
+        return Err("Give the command that starts it".into());
     }
     Ok(format!("{app}|{command}|{}", r.mode))
 }
