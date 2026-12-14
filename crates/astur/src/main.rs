@@ -11209,8 +11209,6 @@ struct ShadowLook {
     top: &'static [(f64, f64)],
     side: &'static [(f64, f64)],
     bottom: &'static [(f64, f64)],
-    /// Where two sides meet in full: the opacity just inside the frame.
-    full: f64,
 }
 
 /// The dpi the tables were measured at.
@@ -11259,7 +11257,6 @@ const SHADOW_ACTIVE: ShadowLook = ShadowLook {
         (96.0, 8.0),
         (112.0, 0.0),
     ],
-    full: 78.0,
 };
 
 const SHADOW_INACTIVE: ShadowLook = ShadowLook {
@@ -11301,7 +11298,6 @@ const SHADOW_INACTIVE: ShadowLook = ShadowLook {
         (96.0, 5.0),
         (112.0, 0.0),
     ],
-    full: 58.0,
 };
 
 /// Damage covering at least this share (percent) of the work area animates
@@ -11705,29 +11701,23 @@ fn motion_alphas(
     (a0 != 0 || a1 != 0).then_some((a0, a1))
 }
 
-/// A measured side `d` physical px (at SHADOW_DPI) out from the frame; inside
-/// it (negative) it mirrors up to `full`, as a blurred edge does.
-fn shadow_side(table: &[(f64, f64)], full: f64, d: f64) -> f64 {
-    let at = |d: f64| {
-        let mut last = table[0];
-        for &(x, v) in table {
-            if d <= x {
-                let span = x - last.0;
-                return if span > 0.0 {
-                    last.1 + (v - last.1) * (d - last.0) / span
-                } else {
-                    v
-                };
-            }
-            last = (x, v);
+/// A measured side `d` physical px (at SHADOW_DPI) out from the outline; what
+/// is inside it has the outline's own shade.
+fn shadow_side(table: &[(f64, f64)], d: f64) -> f64 {
+    let d = d.max(0.0);
+    let mut last = table[0];
+    for &(x, v) in table {
+        if d <= x {
+            let span = x - last.0;
+            return if span > 0.0 {
+                last.1 + (v - last.1) * (d - last.0) / span
+            } else {
+                v
+            };
         }
-        0.0
-    };
-    if d >= 0.0 {
-        at(d)
-    } else {
-        (2.0 * at(0.0) - at(-d)).min(full)
+        last = (x, v);
     }
+    0.0
 }
 
 /// The 9-slice's measures in px: how far the shadow reaches out on each side,
@@ -11761,35 +11751,44 @@ impl ShadowBox {
 }
 
 /// The shadow 9-slice: premultiplied ARGB pixels (black, so only the alpha
-/// byte is set), row-major top-down. It holds the corners with what a round
-/// corner leaves bare inside the frame, and a 1 px middle row and column that
-/// are the edges' profile.
+/// byte is set), row-major top-down. It follows the window's rounded outline:
+/// the corners hold what a round corner leaves bare inside the frame, and a
+/// 1 px middle row and column are the edges' profile.
 fn shadow_pixels(look: &ShadowLook, b: ShadowBox, dpi: u32) -> Vec<u32> {
     let phys = SHADOW_DPI / f64::from(dpi.max(1));
-    // Signed distance out from the nearer edge along one axis.
+    let r = f64::from(b.inner);
+    // How far out from the corner circle's centre, along one axis.
     let out = |i: i32, near: i32| {
         let mid = near + b.inner;
         if i < mid {
-            f64::from(near - i) - 0.5
+            f64::from(mid - i) - 0.5
         } else if i == mid {
-            -f64::from(b.inner + near)
+            0.0
         } else {
-            f64::from(i - mid - 1 - b.inner) + 0.5
+            f64::from(i - mid - 1) + 0.5
         }
     };
     let (w, h) = (b.width(), b.height());
     (0..w * h)
         .map(|i| {
             let (x, y) = (i % w, i / w);
-            let fx = shadow_side(look.side, look.full, out(x, b.side) * phys);
+            let (cx, cy) = (out(x, b.side), out(y, b.top));
             let table = if y <= b.top + b.inner {
                 look.top
             } else {
                 look.bottom
             };
-            let fy = shadow_side(table, look.full, out(y, b.top) * phys);
-            let a = (fx * fy / look.full).round().clamp(0.0, 255.0) as u32;
-            a << 24
+            let a = if cx > 0.0 && cy > 0.0 {
+                // Round the corner: from one side's profile to the other's.
+                let d = (cx.hypot(cy) - r) * phys;
+                let across = cx * cx / (cx * cx + cy * cy);
+                across * shadow_side(look.side, d) + (1.0 - across) * shadow_side(table, d)
+            } else if cy > 0.0 {
+                shadow_side(table, (cy - r) * phys)
+            } else {
+                shadow_side(look.side, (cx - r) * phys)
+            };
+            (a.round().clamp(0.0, 255.0) as u32) << 24
         })
         .collect()
 }
@@ -30297,13 +30296,10 @@ mod tests {
     fn shadow_nine_slice_fades_out_and_frames_the_item() {
         let look = &SHADOW_ACTIVE;
         // Out it fades to nothing, in it rises to the full shade.
-        assert_eq!(shadow_side(look.bottom, look.full, 0.0), 76.0);
-        assert_eq!(shadow_side(look.bottom, look.full, 500.0), 0.0);
-        assert_eq!(
-            shadow_side(look.side, look.full, -500.0),
-            look.full.min(80.0)
-        );
-        assert!(shadow_side(look.side, look.full, 4.0) > shadow_side(look.side, look.full, 8.0));
+        assert_eq!(shadow_side(look.bottom, 0.0), 76.0);
+        assert_eq!(shadow_side(look.bottom, 500.0), 0.0);
+        assert_eq!(shadow_side(look.side, -500.0), 40.0, "inside is the edge's");
+        assert!(shadow_side(look.side, 4.0) > shadow_side(look.side, 8.0));
         let b = ShadowBox::new(look, 168);
         assert_eq!((b.side, b.top, b.bottom, b.inner), (64, 56, 112, 28));
         assert!(
@@ -30317,8 +30313,16 @@ mod tests {
             "premultiplied black"
         );
         let at = |x: i32, y: i32| px[(y * b.width() + x) as usize] >> 24;
-        // Under a round corner the shadow goes on, never weaker than outside.
-        assert!(at(b.side + 2, b.height() / 2) >= at(b.side - 2, b.height() / 2));
+        // Under a round corner the shadow goes on, no darker than at the
+        // edge: a darker square would show there.
+        let notch = at(b.side + 1, b.top + 1);
+        assert!(notch > 0 && notch <= at(b.side + 1, b.top + b.inner));
+        // The middle row is the side's own profile.
+        let mid = b.top + b.inner;
+        assert_eq!(
+            at(b.side - 1, mid),
+            shadow_side(look.side, 0.5).round() as u32
+        );
         assert_eq!(at(0, 0), 0);
         let rc = RECT {
             left: 200,
