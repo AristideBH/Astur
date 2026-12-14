@@ -180,6 +180,10 @@ pub struct Config {
     pub yasb_win_tab: bool,
     /// The workspace overview program to keep running, "" for the bar's own.
     pub overview_program: String,
+    /// That view counts the windows off screen or behind another ("+n").
+    pub overview_hidden_count: bool,
+    /// That view shows minimised windows without their being chosen.
+    pub overview_minimized: bool,
     /// Per-workspace wallpapers slide with the windows.
     pub wallpaper_slide: bool,
     /// Four-finger touchpad swipe switches workspace.
@@ -1401,6 +1405,8 @@ impl Config {
             yasb_port: 6123,
             yasb_win_tab: false,
             overview_program: String::new(),
+            overview_hidden_count: false,
+            overview_minimized: false,
             wallpaper_slide: false,
             touchpad_swipe: false,
             status_bar: None,
@@ -2210,6 +2216,10 @@ yasb_win_tab = false
 # astur-overview.exe. Started with Astur, started again if it stops, and it takes
 # Win+Tab from the bar. Empty: the bar's own view. Needs the server above.
 overview_program =
+# In that view: count the windows off screen or behind another (+2), and
+# show minimised windows all the time rather than when the keys choose them.
+overview_hidden_count = false
+overview_minimized = false
 
 # Windows normally refuses to let a background app steal the foreground. Astur
 # disables that timeout so focus changes land reliably. It is a SYSTEM-WIDE
@@ -3656,6 +3666,8 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "yasb_enabled" => c.yasb_enabled = parse_bool(v),
             "yasb_win_tab" => c.yasb_win_tab = parse_bool(v),
             "overview_program" => c.overview_program = v.to_string(),
+            "overview_hidden_count" => c.overview_hidden_count = parse_bool(v),
+            "overview_minimized" => c.overview_minimized = parse_bool(v),
             "wallpaper_slide" => c.wallpaper_slide = parse_bool(v),
             "touchpad_swipe" => c.touchpad_swipe = parse_bool(v),
             "yasb_port" => {
@@ -4247,6 +4259,8 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         yasb_port,
         yasb_win_tab,
         overview_program,
+        overview_hidden_count,
+        overview_minimized,
         wallpaper_slide,
         touchpad_swipe,
         status_bar,
@@ -4441,6 +4455,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: slide_under_bar);
     diff!(live: wallpaper_slide, touchpad_swipe);
     diff!(live: yasb_enabled, yasb_port, yasb_win_tab, overview_program);
+    diff!(live: overview_hidden_count, overview_minimized);
     diff!(live: persist_state, remember_layouts, remember_windows, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);

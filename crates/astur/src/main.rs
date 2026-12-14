@@ -23433,6 +23433,8 @@ fn apply_theme(cfg: &Config) {
         cfg.yasb_win_tab && cfg.workspace_server(),
         Ordering::Relaxed,
     );
+    overview::HIDDEN_COUNT.store(cfg.overview_hidden_count, Ordering::Relaxed);
+    overview::MINIMIZED.store(cfg.overview_minimized, Ordering::Relaxed);
     overview::want(if cfg.workspace_server() {
         &cfg.overview_program
     } else {

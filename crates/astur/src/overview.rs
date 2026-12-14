@@ -5,6 +5,7 @@
 
 use crate::{log_on, log_push, LOG_ERROR};
 use std::process::{Child, Command};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,10 @@ const ALREADY_RUNNING: i32 = 2;
 const SETTLED: Duration = Duration::from_secs(30);
 
 static WANTED: Mutex<String> = Mutex::new(String::new());
+/// What the view shows, told to it by the server (`overview_hidden_count`,
+/// `overview_minimized`).
+pub(crate) static HIDDEN_COUNT: AtomicBool = AtomicBool::new(false);
+pub(crate) static MINIMIZED: AtomicBool = AtomicBool::new(false);
 
 /// The program to keep running, "" for none.
 pub(crate) fn want(program: &str) {
