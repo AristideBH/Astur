@@ -629,6 +629,21 @@ pub(super) enum Switcher {
     SwipeProgress(i32, u8),
     /// That swipe was let go short of committing: the view goes back.
     SwipeCancel(i32),
+    /// The layout shortcut with the view up: `next`, `previous` or a name,
+    /// for the workspace the view has in hand.
+    Layout(&'static str),
+}
+
+/// A client's view is on screen: Astur's own strip scroll, active border and
+/// layout shortcut stand aside.
+pub(super) fn overview_open() -> bool {
+    OVERVIEW_OPEN.load(Ordering::Relaxed)
+}
+
+fn set_overview_open(open: bool) {
+    if OVERVIEW_OPEN.swap(open, Ordering::Relaxed) != open {
+        super::push_cmd(super::Cmd::OverviewShown);
+    }
 }
 
 /// A client's view takes the four-finger swipes (`command swipe_capture on`).
@@ -763,6 +778,9 @@ fn switcher_message(key: Switcher) -> Message {
         Switcher::SwipeProgress(dir, percent) => {
             json!({"eventType": "task_switcher", "action": "swipe_progress",
                 "direction": vertical_name(dir), "progress": f64::from(percent) / 100.0})
+        }
+        Switcher::Layout(layout) => {
+            json!({"eventType": "task_switcher", "action": "layout", "layout": layout})
         }
         Switcher::SwipeCancel(dir) => {
             json!({"eventType": "task_switcher", "action": "swipe_cancel",
@@ -908,7 +926,12 @@ unsafe fn change_layout(mgr: &mut Manager, target: Option<(isize, usize)>, layou
             .map(|m| (mgr.focused_mon, m.active)),
     };
     if let Some((mi, wi)) = at {
+        // Under the view nothing is seen to glide, and the view asks for the
+        // new places at once.
+        let animations = mgr.cfg.animations;
+        mgr.cfg.animations = animations && !overview_open();
         super::set_layout_of(mgr, mi, wi, layout);
+        mgr.cfg.animations = animations;
     }
 }
 
@@ -1438,7 +1461,7 @@ impl Server {
             .peers
             .iter()
             .any(|p| p.switcher && p.claim && p.capture);
-        OVERVIEW_OPEN.store(open, Ordering::Relaxed);
+        set_overview_open(open);
         let mut opens = Vec::new();
         self.peers.retain_mut(|p| {
             let alive = p.tick(revision, snapshot, monitors, claimed, &mut |f| match f {
@@ -1534,6 +1557,7 @@ impl Server {
 fn close(server: &mut Option<Server>) {
     SWITCHER_LISTENERS.store(0, Ordering::Relaxed);
     SWIPE_CAPTURED.store(false, Ordering::Relaxed);
+    set_overview_open(false);
     if server.take().is_some_and(|s| !s.held.applied.is_empty()) {
         super::push_cmd(Cmd::YasbFocus(Focus::Reserved(Vec::new())));
     }

@@ -2749,7 +2749,11 @@ unsafe fn work_area_at(pt: POINT) -> RECT {
 /// published rects. Hook-legal.
 #[inline]
 unsafe fn alt_wheel_scrolls(pt: POINT) -> bool {
-    SCROLLMON_N.load(Ordering::Relaxed) != 0 && !drag_active() && main_held() && scrollmon_at(pt)
+    SCROLLMON_N.load(Ordering::Relaxed) != 0
+        && !yasb::overview_open()
+        && !drag_active()
+        && main_held()
+        && scrollmon_at(pt)
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -3248,6 +3252,8 @@ enum Cmd {
     /// Alt+Y / Alt+Shift+Y: this workspace's next (> 0) / previous layout.
     /// Not SetLayout("next"): that String would allocate on the hook path.
     CycleLayout(i8),
+    /// A client's view came up or left: the active border goes or comes back.
+    OverviewShown,
     ToggleScratchpad,
     /// The drawer: close (a click outside), the focused window in or out, and
     /// a vertical swipe following the fingers (opening, percent / commit).
@@ -3354,6 +3360,7 @@ impl Cmd {
             Cmd::Extra(_) => "Extra",
             Cmd::SetLayout(_) => "SetLayout",
             Cmd::CycleLayout(_) => "CycleLayout",
+            Cmd::OverviewShown => "OverviewShown",
             Cmd::ToggleScratchpad => "ToggleScratchpad",
             Cmd::DrawerClose => "DrawerClose",
             Cmd::DrawerDismiss => "DrawerDismiss",
@@ -9670,7 +9677,8 @@ unsafe fn set_border(hwnd: HWND, focused: bool, cfg: &Config) {
     }
     let color = COLORREF(border_color(
         cfg,
-        focused,
+        // Nothing is marked active behind a client's view.
+        focused && !yasb::overview_open(),
         sys_accent(APPS_LIGHT.load(Ordering::Relaxed)),
     ));
     let _ = DwmSetWindowAttribute(
@@ -15882,10 +15890,30 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         } => run_bar_action(mgr, hmon, wgt, button, sub),
         // The focused monitor's active workspace only (#28). The extra
         // hotkey `layout` and the IPC verb both arrive here.
+        // With a client's view up, the card in hand is what changes, and only
+        // the view knows which one that is.
+        Cmd::SetLayout(layout) if yasb::overview_open() => {
+            if let Some(name) = config::layout_step(&mgr.cfg.layout_cycle, "", &layout) {
+                yasb::switcher_key(yasb::Switcher::Layout(name));
+            }
+        }
+        Cmd::CycleLayout(d) if yasb::overview_open() => {
+            let step = if d > 0 { "next" } else { "previous" };
+            yasb::switcher_key(yasb::Switcher::Layout(step));
+        }
         Cmd::SetLayout(layout) => set_workspace_layout(mgr, mgr.focused_mon, &layout),
         Cmd::CycleLayout(d) => {
             let step = if d > 0 { "next" } else { "previous" };
             set_workspace_layout(mgr, mgr.focused_mon, step);
+        }
+        Cmd::OverviewShown => {
+            let f = STYLED_FOCUS.load(Ordering::Relaxed);
+            if mgr.cfg.border_enabled
+                && mgr.locate(f).is_some()
+                && !IsHungAppWindow(hwnd_from(f)).as_bool()
+            {
+                set_border(hwnd_from(f), true, &mgr.cfg);
+            }
         }
         Cmd::ToggleScratchpad => toggle_scratchpad(mgr),
         Cmd::DrawerClose => drawer::close(mgr, true),
