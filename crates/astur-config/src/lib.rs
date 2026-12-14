@@ -178,6 +178,8 @@ pub struct Config {
     pub yasb_enabled: bool,
     /// Win+Tab goes to a listening bar instead of Task View.
     pub yasb_win_tab: bool,
+    /// The workspace overview program to keep running, "" for the bar's own.
+    pub overview_program: String,
     /// Per-workspace wallpapers slide with the windows.
     pub wallpaper_slide: bool,
     /// Four-finger touchpad swipe switches workspace.
@@ -1398,6 +1400,7 @@ impl Config {
             yasb_enabled: false,
             yasb_port: 6123,
             yasb_win_tab: false,
+            overview_program: String::new(),
             wallpaper_slide: false,
             touchpad_swipe: false,
             status_bar: None,
@@ -2203,6 +2206,10 @@ yasb_port = 6123
 # Send Win+Tab to a bar that subscribes to task_switcher on this server,
 # instead of Windows Task View. Without such a client Windows keeps Win+Tab.
 yasb_win_tab = false
+# A workspace overview program that Astur keeps running: the full path to
+# astur-overview.exe. Started with Astur, started again if it stops, and it takes
+# Win+Tab from the bar. Empty: the bar's own view. Needs the server above.
+overview_program =
 
 # Windows normally refuses to let a background app steal the foreground. Astur
 # disables that timeout so focus changes land reliably. It is a SYSTEM-WIDE
@@ -3648,6 +3655,7 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "ipc_enabled" => c.ipc_enabled = parse_bool(v),
             "yasb_enabled" => c.yasb_enabled = parse_bool(v),
             "yasb_win_tab" => c.yasb_win_tab = parse_bool(v),
+            "overview_program" => c.overview_program = v.to_string(),
             "wallpaper_slide" => c.wallpaper_slide = parse_bool(v),
             "touchpad_swipe" => c.touchpad_swipe = parse_bool(v),
             "yasb_port" => {
@@ -4238,6 +4246,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         yasb_enabled,
         yasb_port,
         yasb_win_tab,
+        overview_program,
         wallpaper_slide,
         touchpad_swipe,
         status_bar,
@@ -4431,7 +4440,7 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: ipc_allow_launch, foreground_lock_disable, async_window_pos);
     diff!(live: slide_under_bar);
     diff!(live: wallpaper_slide, touchpad_swipe);
-    diff!(live: yasb_enabled, yasb_port, yasb_win_tab);
+    diff!(live: yasb_enabled, yasb_port, yasb_win_tab, overview_program);
     diff!(live: persist_state, remember_layouts, remember_windows, log_level, unknown_keys, extra_hotkeys, window_rules);
     // Read once, at startup (the folder move): nothing to re-apply.
     diff!(live: config_folder);

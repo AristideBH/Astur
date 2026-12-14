@@ -376,6 +376,9 @@ macro_rules! log_debug {
     };
 }
 
+// Declared here to see the log macros.
+mod overview;
+
 // =========================================================================
 // Latency probes and counters
 // =========================================================================
@@ -23430,6 +23433,11 @@ fn apply_theme(cfg: &Config) {
         cfg.yasb_win_tab && cfg.workspace_server(),
         Ordering::Relaxed,
     );
+    overview::want(if cfg.workspace_server() {
+        &cfg.overview_program
+    } else {
+        ""
+    });
     LA_W_CFG.store(cfg.launcher_width, Ordering::Relaxed);
     LA_WIDE_W_CFG.store(cfg.launcher_wide_width, Ordering::Relaxed);
     LA_H_CFG.store(cfg.launcher_height, Ordering::Relaxed);
