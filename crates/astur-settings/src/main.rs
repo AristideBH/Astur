@@ -1863,6 +1863,30 @@ impl App {
         if ws_table(ui, f, &mut m.rows.ws, &mut c.workspaces, defs, keys) {
             fold_ws(&m.rows.ws, c);
         }
+        section(ui, f, "Workspace overview");
+        overview_view(ui, f, &c.overview_program);
+        toggle(
+            ui,
+            f,
+            (
+                "Count the hidden windows",
+                "In the overview, a badge says how many windows a layout hides on a workspace.",
+                "overview_hidden_count",
+            ),
+            &mut c.overview_hidden_count,
+            d.overview_hidden_count,
+        );
+        toggle(
+            ui,
+            f,
+            (
+                "Show minimised windows",
+                "The overview lists a workspace's minimised windows too.",
+                "overview_minimized",
+            ),
+            &mut c.overview_minimized,
+            d.overview_minimized,
+        );
         section(ui, f, "Memory");
         toggle(
             ui,
@@ -5091,6 +5115,40 @@ fn section_title(ui: &mut Ui, title: &str) {
     ui.add_space(2.0);
 }
 
+/// Which view of the workspaces opens. Not a line of astur.conf but the mark
+/// `command overview program on|off` leaves next to state.conf, so a bar's
+/// switch and this row are one setting. It takes effect at once, without Save.
+/// With no `overview_program` there is nothing to choose.
+fn overview_view(ui: &mut Ui, f: &mut Find, program: &str) {
+    if program.trim().is_empty() {
+        return;
+    }
+    let mark =
+        astur_config::config_path("ASTUR_STATE", "state.conf").with_file_name("overview.off");
+    let was = if mark.exists() { "bar" } else { "astur" };
+    let mut view = was.to_string();
+    pick(
+        ui,
+        f,
+        (
+            "View program",
+            "Astur's own view (the program named by overview_program), or the one of a bar that listens for Win+Tab. Applies at once.",
+            "overview_program",
+        ),
+        &mut view,
+        "astur",
+        &[("astur", "Astur's view"), ("bar", "The bar's view")],
+    );
+    if view != was {
+        // A failed write shows as the row not moving.
+        let _ = if view == "bar" {
+            std::fs::write(&mark, "")
+        } else {
+            std::fs::remove_file(&mark)
+        };
+    }
+}
+
 fn note(ui: &mut Ui, text: &str) {
     ui.add_space(4.0);
     ui.label(RichText::new(text).color(sub(ui)));
@@ -7245,6 +7303,8 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("system_setup_items", c.system_setup_items.join(", ")),
         ("system_actions", format_system_actions(&c.system_actions)),
         ("alt_tab_replacement", b(c.alt_tab_replacement)),
+        ("overview_hidden_count", b(c.overview_hidden_count)),
+        ("overview_minimized", b(c.overview_minimized)),
         ("scratchpad_enabled", b(c.scratchpad_enabled)),
         ("scratchpad_command", c.scratchpad_command.clone()),
         ("scratchpad_class", c.scratchpad_class.clone()),

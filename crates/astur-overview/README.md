@@ -28,12 +28,11 @@ Read at each opening, from the bar's `%LOCALAPPDATA%\YASB\dock.json` where there
 | `themeMode`, `accentCustom` | theme and accent |
 | `overviewBackdrop` | strength of the ground it ends on, 0 to 1 |
 | `overviewFullBar` | keep the bar over the view instead of sliding it away |
-| `overviewHiddenCount`, `overviewMinimized` | the hidden-windows count and the minimised windows |
 | `overviewSwipe`, `overviewSwipeDirection` | the touchpad swipe |
 | `overviewHotkey`, `overviewRelease` | a second shortcut, and what letting go of it does |
 | `overviewScope`, `overviewLayouts`, `overviewRadius` | which workspaces, the layout choices, the corners |
 
-From `astur.conf`: `drawer_blur` and `drawer_dim` give the blur shown while it opens.
+From `astur.conf`: `drawer_blur` and `drawer_dim` give the blur shown while it opens; `overview_hidden_count` and `overview_minimized` what a workspace shows (all in Settings).
 
 ## Files
 

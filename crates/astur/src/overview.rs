@@ -83,6 +83,8 @@ fn supervise() {
     let mut next = Instant::now();
     let mut last = String::new();
     loop {
+        // The settings window writes the mark itself.
+        OFF.store(off_mark().exists(), Ordering::Relaxed);
         let wanted = if OFF.load(Ordering::Relaxed) {
             String::new()
         } else {

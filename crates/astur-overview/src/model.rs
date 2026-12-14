@@ -133,9 +133,6 @@ pub struct Settings {
     pub numbers: bool,
     /// `flyoutSpring`: how far past its end a glide goes, logical pixels.
     pub spring: f32,
-    /// `overviewHiddenCount`, `overviewMinimized`; None: Astur's say.
-    pub hidden_count: Option<bool>,
-    pub minimized: Option<bool>,
     /// The bar's flyouts, for a panel.
     pub look: crate::flyout::Look,
 }
@@ -178,8 +175,6 @@ pub fn settings(text: &str) -> Settings {
         spring: v["flyoutSpring"]
             .as_f64()
             .map_or(2.0, |n| n.clamp(0.0, 30.0)) as f32,
-        hidden_count: v["overviewHiddenCount"].as_bool(),
-        minimized: v["overviewMinimized"].as_bool(),
         look: crate::flyout::Look::read(&v),
     }
 }

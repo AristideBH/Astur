@@ -622,11 +622,6 @@ impl App {
             .push(start.elapsed().as_secs_f32() * 1000.0);
         self.keep_cursor = reply.contains("\"--keep-cursor\"");
         self.server = model::server(&reply);
-        self.server.hidden_count = self
-            .settings
-            .hidden_count
-            .unwrap_or(self.server.hidden_count);
-        self.server.minimized = self.settings.minimized.unwrap_or(self.server.minimized);
         let gone: Vec<isize> = self.gone.iter().map(|g| g.0).collect();
         let mut spaces = model::spaces(&model::parse(&reply, self.settings.empty, &gone));
         // The cards show their screens without the bar's strip.
