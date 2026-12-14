@@ -151,8 +151,11 @@ pub fn run(port: u16, out: Option<String>, many: bool, two: bool) {
     });
     let Ok(handles) = windows.recv() else { return };
     let listeners: Arc<Mutex<Vec<WebSocket<TcpStream>>>> = Arc::default();
+    // Each layout asked for mirrors the windows, so that they have somewhere to go.
+    let mirrored: Arc<std::sync::atomic::AtomicBool> = Arc::default();
     for stream in listener.incoming().flatten() {
         let (handles, out, listeners) = (handles.clone(), out.clone(), listeners.clone());
+        let mirrored = mirrored.clone();
         std::thread::spawn(move || {
             let Ok(other) = stream.try_clone() else {
                 return;
@@ -172,8 +175,14 @@ pub fn run(port: u16, out: Option<String>, many: bool, two: bool) {
                     if two {
                         second_screen(&mut reply);
                     }
+                    if mirrored.load(std::sync::atomic::Ordering::Relaxed) {
+                        mirror(&mut reply);
+                    }
                     reply.to_string()
                 } else {
+                    if text.starts_with("command layout ") {
+                        mirrored.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if let Some(path) = &out {
                         if let Ok(mut f) = std::fs::OpenOptions::new()
                             .create(true)
@@ -249,6 +258,23 @@ fn monitors(plan: &[(usize, i32, i32, i32, i32)], handles: &[isize]) -> Value {
     json!({"messageType": "client_response", "success": true, "data": {"drawer": true, "claim_swipes": true, "focus_flags": ["--keep-cursor", "--instant"], "overview": {"ready": true, "hidden_count": shown, "minimized": shown}, "layout_cycle": ["dwindle", "scrolling", "columns"], "monitors": [
         {"x": 0, "y": 0, "width": 3120, "height": 2080, "children": spaces}
     ]}})
+}
+
+/// The first screen's windows, left for right.
+fn mirror(reply: &mut Value) {
+    let Some(spaces) = reply["data"]["monitors"][0]["children"].as_array_mut() else {
+        return;
+    };
+    for window in spaces
+        .iter_mut()
+        .filter_map(|s| s["children"].as_array_mut())
+        .flatten()
+    {
+        let rect = &mut window["rect"];
+        if let (Some(x), Some(w)) = (rect["x"].as_i64(), rect["width"].as_i64()) {
+            rect["x"] = (3120 - x - w).into();
+        }
+    }
 }
 
 /// The workspaces from the third on moved to a smaller screen on the right.

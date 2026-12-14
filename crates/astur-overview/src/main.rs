@@ -86,6 +86,10 @@ const TIMER_DWELL: usize = 4;
 const DWELL_MS: f32 = 800.0;
 /// A swipe that says nothing more for this long closes the view.
 const STALE_S: u64 = 5;
+/// Blocks take this long to their places in a new layout.
+const MORPH_MS: f32 = 160.0;
+/// Astur has applied a layout by then.
+const LAYOUT_MS: u32 = 120;
 /// How far off the desktop `--away` puts the view.
 const AWAY: f32 = -30000.0;
 
@@ -229,6 +233,13 @@ struct Grab {
     from: (f32, f32),
     at: (f32, f32),
     dragging: bool,
+}
+
+/// Windows on their way from where a layout had them.
+struct Morph {
+    since: Instant,
+    /// Each window's block as it was, by handle.
+    from: std::collections::HashMap<isize, Rect>,
 }
 
 /// A card's list of layouts.
@@ -406,6 +417,7 @@ struct App {
     fresh: bool,
     /// Each card's badge width, by workspace name.
     badges: std::collections::HashMap<String, model::Tween>,
+    morph: Option<Morph>,
     /// Asked for by the next opening, and the one on screen.
     asked: Option<flyout::Ask>,
     panel: Option<Panel>,
@@ -611,6 +623,7 @@ impl App {
         self.view = Some(view);
         self.fresh = true;
         self.badges.clear();
+        self.morph = None;
         self.grab = None;
         self.menu = None;
         self.closing_menu = None;
@@ -736,6 +749,13 @@ impl App {
             .map(|((_, s), slide)| (s.name.clone(), *slide))
             .collect();
         let (scroll, at) = (old.scroll, old.chosen);
+        // Where each block is now: they glide from there.
+        let mut from = std::collections::HashMap::new();
+        for (space, (_, s)) in old.spaces.iter().enumerate() {
+            for (w, window) in s.windows.iter().enumerate() {
+                from.insert(window.handle, self.block_of(old, space, w).0);
+            }
+        }
         self.drop_grab();
         self.close_menu();
         self.end_dwell();
@@ -757,7 +777,19 @@ impl App {
             }
         }
         self.view = Some(v);
+        self.morph = self.settings.animations.then(|| Morph {
+            since: Instant::now(),
+            from,
+        });
         self.last_frame = None;
+        // At once, or the new thumbnails show a frame late.
+        if matches!(self.phase, Phase::Open) {
+            self.draw(1.0);
+        }
+        // Timed from that frame: drawing new thumbnails takes a while.
+        if let Some(m) = self.morph.as_mut() {
+            m.since = Instant::now();
+        }
         self.note_choice("rebuilt");
     }
 
@@ -924,6 +956,7 @@ impl App {
                 }
             }
             Signal::Close => self.close_chosen(),
+            Signal::Layout(layout) => self.shortcut_layout(&layout),
             Signal::Swipe(by) => {
                 if !self.shown() || self.grab.as_ref().is_some_and(|g| g.dragging) {
                     return;
@@ -1215,11 +1248,39 @@ impl App {
             return;
         };
         let command = format!("command layout {next} --workspace {name}");
+        self.send_layout(&command);
+    }
+
+    /// The layout shortcut: on the card under the pointer, else the chosen one.
+    fn shortcut_layout(&mut self, layout: &str) {
+        if !self.shown() {
+            return;
+        }
+        self.close_menu();
+        let Some(v) = self.view.as_ref() else { return };
+        let under = self.pointer.and_then(|(x, y)| {
+            v.cards.iter().position(|c| {
+                c.frame
+                    .moved(v.origin.0 - v.scroll, v.origin.1)
+                    .has(x, y)
+            })
+        });
+        let space = under.unwrap_or_else(|| v.list[v.chosen].space);
+        let command = format!(
+            "command layout {layout} --workspace {}",
+            v.spaces[space].1.name
+        );
+        self.send_layout(&command);
+    }
+
+    /// Ask for a layout, and see the new places soon after. The view stays up
+    /// when Win is let go.
+    fn send_layout(&mut self, command: &str) {
         self.held = false;
         self.note(&format!("sent: {command}"));
-        let _ = self.ask(&command);
+        let _ = self.ask(command);
         unsafe {
-            SetTimer(self.hwnd, TIMER_MOVED, 300, None);
+            SetTimer(self.hwnd, TIMER_MOVED, LAYOUT_MS, None);
         }
     }
 
@@ -1296,11 +1357,7 @@ impl App {
             "command layout {} --workspace {}",
             name, v.spaces[space].1.name
         );
-        self.note(&format!("sent: {command}"));
-        let _ = self.ask(&command);
-        unsafe {
-            SetTimer(self.hwnd, TIMER_MOVED, 300, None);
-        }
+        self.send_layout(&command);
     }
 
     /// Round what files rest on, filling over the wait: the window's ring, or
@@ -2521,6 +2578,14 @@ impl App {
                 )
             }
         };
+        let was = self.morph.as_ref().and_then(|m| {
+            let t = (m.since.elapsed().as_secs_f32() * 1000.0 / MORPH_MS).min(1.0);
+            Some((*m.from.get(&w.handle)?, 1.0 - (1.0 - t).powi(3)))
+        });
+        let block = match was {
+            Some((from, e)) => between(from, block, e),
+            None => block,
+        };
         (block, inner)
     }
 
@@ -3103,6 +3168,7 @@ impl App {
         self.drop_grab();
         self.close_menu();
         self.closing_menu = None;
+        self.morph = None;
         self.show_over();
         self.end_dwell();
         // A grown card and the dimmed ones leave as they are.
@@ -3234,6 +3300,12 @@ impl App {
         }
         self.restack();
         let zooming = self.zoom_step();
+        let morphing = self.morph.is_some();
+        // This frame is the last: its blocks are drawn in place.
+        let landed = self
+            .morph
+            .as_ref()
+            .is_some_and(|m| m.since.elapsed().as_secs_f32() * 1000.0 >= MORPH_MS);
         let sliding = self.reveal_step(false, if step > 0.0 { step.min(0.05) } else { 0.008 });
         self.draw(raw);
         self.last_frame = Some(now);
@@ -3246,13 +3318,23 @@ impl App {
         if !gliding && matches!(self.phase, Phase::Opening(_)) {
             self.phase = Phase::Open;
         }
-        let still = !gliding && !sliding && !zooming && matches!(self.phase, Phase::Open);
+        if landed {
+            self.morph = None;
+        }
+        let still =
+            !gliding && !sliding && !zooming && !morphing && matches!(self.phase, Phase::Open);
         let labelling = self.label(still);
         self.show_rings(still);
         let listing = self.menu_frame();
         let badging = self.badges.values().any(|t| !t.done(now));
-        let moving =
-            labelling || listing || badging || self.glowing() || gliding || sliding || zooming;
+        let moving = labelling
+            || listing
+            || badging
+            || self.glowing()
+            || gliding
+            || sliding
+            || zooming
+            || morphing;
         if !moving {
             self.last_frame = None;
         }
@@ -3900,6 +3982,17 @@ pub(crate) unsafe fn appear(window: HWND) {
     }
 }
 
+/// `from` on its way to `to`.
+fn between(from: Rect, to: Rect, part: f32) -> Rect {
+    let mix = |a: f32, b: f32| a + (b - a) * part;
+    Rect::new(
+        mix(from.x, to.x),
+        mix(from.y, to.y),
+        mix(from.w, to.w),
+        mix(from.h, to.h),
+    )
+}
+
 /// A badge's width for its layout's name, in logical units.
 fn badge_width(layout: &str) -> f32 {
     model::layout_name(layout).len() as f32 * 6.5 + 34.0
@@ -4466,6 +4559,7 @@ unsafe fn start(
         glows: Vec::new(),
         fresh: false,
         badges: Default::default(),
+        morph: None,
         closing_menu: None,
         asked: None,
         panel: None,
