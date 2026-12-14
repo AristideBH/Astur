@@ -795,55 +795,43 @@ pub fn arms(rest: &mut Option<(f32, f32)>, at: (f32, f32), far: f32) -> bool {
     true
 }
 
-/// The cards with one grown for its windows to be told apart: it in the middle
-/// of the screen, all of them as a strip of small ones under it, each in its
-/// own slot (the grown one's stays empty). All in the screen's pixels; `pad`
+/// The row with one card grown for its windows to be told apart: still one
+/// row, in order, centred on the screen, the others small on both sides and all
+/// in sight, so that any can be changed to. All in the screen's pixels; `pad`
 /// and `header` are a card's own, which do not grow.
 pub fn zoomed(cards: &[Card], grown: usize, screen: Rect, pad: f32, header: f32) -> Vec<Card> {
     let edge = header + 3.0 * pad;
-    let gap = pad;
-    let card = |x: f32, y: f32, iw: f32, ih: f32| Card {
-        frame: Rect::new(x, y, iw + 2.0 * pad, ih + edge),
-        inner: Rect::new(x + pad, y + header + 2.0 * pad, iw, ih),
-    };
+    let gap = 2.0 * pad;
     let shape = |c: &Card| c.inner.w / c.inner.h.max(1.0);
-    let shapes: f32 = cards.iter().map(shape).sum();
-    let count = cards.len() as f32;
-    // The strip's boxes: 14 % of the screen high, less where they would not fit.
-    let room = screen.w * 0.94 - count * (2.0 * pad + gap);
-    let small = (room / shapes.max(0.01)).min(screen.h * 0.14).max(1.0);
-    let strip = small + edge;
-    let big = &cards[grown];
     let high = (screen.h * 0.62)
-        .min(screen.w * 0.8 / shape(big).max(0.01))
+        .min(screen.w * 0.52 / shape(&cards[grown]).max(0.01))
         .round();
-    let wide = (high * shape(big)).round();
-    let apart = 4.0 * gap;
-    let top = ((screen.h - (high + edge + apart + strip)) / 2.0)
-        .max(0.0)
-        .round();
-    let long: f32 = cards
-        .iter()
-        .map(|c| (small * shape(c)).round() + 2.0 * pad + gap)
-        .sum();
-    let mut x = ((screen.w - (long - gap)) / 2.0).round();
-    cards
+    let wide = (high * shape(&cards[grown])).round();
+    // The others share what is left of the width.
+    let others = cards.len() as f32 - 1.0;
+    let shapes: f32 = cards.iter().map(shape).sum::<f32>() - shape(&cards[grown]);
+    let room = screen.w * 0.96 - wide - 2.0 * pad - others * (2.0 * pad + gap);
+    let small = (room / shapes.max(0.01)).min(high * 0.45).max(1.0).floor();
+    let sizes: Vec<(f32, f32)> = cards
         .iter()
         .enumerate()
-        .map(|(i, c)| {
-            let w = (small * shape(c)).round();
-            let at = x;
+        .map(|(i, c)| match i == grown {
+            true => (wide, high),
+            false => ((small * shape(c)).floor(), small),
+        })
+        .collect();
+    let long: f32 = sizes.iter().map(|(w, _)| w + 2.0 * pad + gap).sum::<f32>() - gap;
+    let mut x = ((screen.w - long) / 2.0).round();
+    sizes
+        .into_iter()
+        .map(|(w, h)| {
+            let y = ((screen.h - h - edge) / 2.0).round();
+            let card = Card {
+                frame: Rect::new(x, y, w + 2.0 * pad, h + edge),
+                inner: Rect::new(x + pad, y + header + 2.0 * pad, w, h),
+            };
             x += w + 2.0 * pad + gap;
-            if i == grown {
-                card(
-                    ((screen.w - wide - 2.0 * pad) / 2.0).round(),
-                    top,
-                    wide,
-                    high,
-                )
-            } else {
-                card(at, top + high + edge + apart, w, small.round())
-            }
+            card
         })
         .collect()
 }
@@ -1039,14 +1027,15 @@ mod tests {
         let cards: Vec<Card> = (0..5).map(|i| one(i as f32 * 218.0)).collect();
         let grown = zoomed(&cards, 3, screen, 6.0, 22.0);
         let big = grown[3].frame;
-        // In the middle, the others under it and apart, all on the screen.
-        assert!((big.x + big.w / 2.0 - 500.0).abs() <= 1.0 && big.w > 600.0);
+        // One row, in order, on the screen, the grown one much the largest.
+        let big = grown[3].frame;
+        assert!(big.w > 450.0 && grown[0].frame.w * 3.0 < big.w);
         for (i, c) in grown.iter().enumerate() {
             let f = c.frame;
-            assert!(f.x >= 0.0 && f.x + f.w <= 1000.0 && f.y >= 0.0 && f.y + f.h <= 800.0);
-            assert!(i == 3 || f.y >= big.y + big.h);
+            assert!(f.x >= 0.0 && f.x + f.w <= 1000.0);
+            assert!((f.y + f.h / 2.0 - 400.0).abs() <= 1.0);
+            assert!(i == 0 || grown[i - 1].frame.x + grown[i - 1].frame.w <= f.x);
         }
-        assert!(grown[0].frame.x + grown[0].frame.w <= grown[1].frame.x);
     }
 
     #[test]

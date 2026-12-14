@@ -1074,7 +1074,8 @@ impl App {
     /// The layout badge at the right of a card's header.
     fn badge(&self, frame: Rect, name: &str, layout: &str) -> Option<Rect> {
         let s = self.scale;
-        if !self.settings.badge || layout.is_empty() {
+        // No room for it on a card made small beside a grown one.
+        if !self.settings.badge || layout.is_empty() || frame.w < 130.0 * s {
             return None;
         }
         let w = self
@@ -1831,7 +1832,11 @@ impl App {
         for (at, (area, space)) in v.spaces.iter().enumerate() {
             let covered = model::covered(&space.windows, *area);
             for (w, window) in space.windows.iter().enumerate() {
-                if !self.shows(v, at, w) || (covered[w] && picked(v, at) != Some(w)) {
+                // A dimmed card wears no ring.
+                if self.lit(at) < 1.0
+                    || !self.shows(v, at, w)
+                    || (covered[w] && picked(v, at) != Some(w))
+                {
                     continue;
                 }
                 let (block, inner) = self.block_of(v, at, w);
@@ -2892,7 +2897,7 @@ impl App {
                     continue;
                 }
                 let visible = block.shared(if small { &low } else { &cut });
-                if p > 0.9 && visible.w > 1.0 {
+                if p > 0.9 && visible.w > 1.0 && lit >= 1.0 {
                     if let Some(ring) = self.ring_of(window.handle, block, low) {
                         let ring = layer::Ring {
                             alpha: ring.alpha * p,
