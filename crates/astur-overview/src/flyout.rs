@@ -47,6 +47,8 @@ pub struct Look {
     pub gap: f32,
     pub thickness: f32,
     pub shadow: bool,
+    /// `flyoutRadius`, logical.
+    pub radius: f32,
     pub open_ms: f32,
     pub close_ms: f32,
 }
@@ -63,6 +65,7 @@ impl Look {
             gap: number("flyoutGap", 0.0, 24.0, 3.0),
             thickness: number("thickness", 16.0, 200.0, 48.0),
             shadow: v["flyoutShadow"] != false,
+            radius: number("flyoutRadius", 0.0, 20.0, 12.0),
             open_ms: if windows {
                 300.0
             } else {

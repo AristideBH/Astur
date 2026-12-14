@@ -66,9 +66,10 @@ const TIMER_HOLD: usize = 6;
 /// Files off a grown card this long put it back.
 const TIMER_BACK: usize = 7;
 const BACK_MS: u32 = 400;
-/// Where the cards not grown wait: off any screen.
-const FAR: f32 = 100_000.0;
-const ZOOM_MS: f32 = 200.0;
+/// How much of a card not grown is taken away.
+const DIMMED: f32 = 0.55;
+/// The bar's `motionTime`.
+const ZOOM_MS: f32 = 160.0;
 /// A button held this long on a badge lists the layouts.
 const HOLD_MS: u32 = 500;
 /// "switch" mode: a Win+Tab let go before this shows no view.
@@ -249,10 +250,15 @@ struct Zoom {
     space: usize,
     /// The cards as they were.
     was: Vec<model::Card>,
-    from: model::Card,
-    to: model::Card,
+    from: Vec<model::Card>,
+    to: Vec<model::Card>,
+    /// How dimmed each card is, and was as the move began.
+    dim: Vec<f32>,
+    dim_from: Vec<f32>,
     since: Instant,
     back: bool,
+    /// Files have been over the grown card: leaving it goes back.
+    entered: bool,
 }
 
 struct View {
@@ -461,6 +467,11 @@ impl App {
             .push(start.elapsed().as_secs_f32() * 1000.0);
         self.keep_cursor = reply.contains("\"--keep-cursor\"");
         self.server = model::server(&reply);
+        self.server.hidden_count = self
+            .settings
+            .hidden_count
+            .unwrap_or(self.server.hidden_count);
+        self.server.minimized = self.settings.minimized.unwrap_or(self.server.minimized);
         let gone: Vec<isize> = self.gone.iter().map(|g| g.0).collect();
         model::spaces(&model::parse(&reply, self.settings.empty, &gone))
     }
@@ -625,11 +636,17 @@ impl App {
         if !self.away && !take_focus(self.hwnd) {
             self.note("Windows refused the focus: the keys go elsewhere");
         }
+        raise_drag_image();
         signals::say(&self.writer, "command swipe_capture on");
         self.phase = Phase::Opening(Instant::now());
         self.last_frame = None;
         self.note_choice("shown");
         true
+    }
+
+    /// The bar's overshoot in pixels, as a share of the way the cards glide.
+    fn over_by(&self) -> f32 {
+        self.settings.spring * self.scale / (self.screen.w * 0.6).max(1.0)
     }
 
     fn away_by(&self) -> f32 {
@@ -1025,7 +1042,7 @@ impl App {
     /// The glide the rest of the way, from `from` of the way in.
     fn glide(&mut self, open: bool, from: f32) {
         let left = if open { 1.0 - from } else { from };
-        let gone = model::time_for(left.clamp(0.0, 1.0), self.settings.spring) * GLIDE_MS;
+        let gone = model::time_for(left.clamp(0.0, 1.0), self.over_by()) * GLIDE_MS;
         let start = Instant::now() - std::time::Duration::from_secs_f32(gone / 1000.0);
         if open {
             self.phase = Phase::Opening(start);
@@ -1177,7 +1194,7 @@ impl App {
 
     fn menu_ms(&self) -> f32 {
         if self.settings.animations {
-            180.0
+            160.0
         } else {
             0.0
         }
@@ -1250,6 +1267,8 @@ impl App {
         let (dwell, v) = (self.dwell.as_ref()?, self.view.as_ref()?);
         let (item, space) = dwell.on;
         let part = (dwell.since.elapsed().as_secs_f32() * 1000.0 / DWELL_MS).min(1.0);
+        // Slow off, quick in the middle, settling into its end.
+        let part = (1.0 - (std::f32::consts::PI * part).cos()) / 2.0;
         let window = item.and_then(|i| v.list[i].window);
         let inner = v.cards[space]
             .inner
@@ -1412,8 +1431,15 @@ impl App {
         self.files = (x, y);
         unsafe { raise_drag_image() };
         let grown = self.zoom.as_ref().filter(|z| !z.back).map(|z| z.space);
+        let card = self.card_at(x, y);
         if let Some(space) = grown {
-            let off = self.card_at(x, y) != Some(space);
+            let on = card == Some(space);
+            // Off every card, once it has been on the grown one: back.
+            let entered = self.zoom.as_mut().is_some_and(|z| {
+                z.entered |= on;
+                z.entered
+            });
+            let off = card.is_none() && entered;
             if off != self.leaving {
                 self.leaving = off;
                 unsafe {
@@ -1429,18 +1455,18 @@ impl App {
             return;
         }
         let zone = match grown {
-            // Grown: its windows alone.
-            Some(space) => self
+            // On the grown card: its windows alone.
+            Some(space) if card == Some(space) => self
                 .item_at(x, y)
                 .filter(|&i| {
                     self.view
                         .as_ref()
-                        .is_some_and(|v| v.list[i].space == space && v.list[i].window.is_some())
+                        .is_some_and(|v| v.list[i].window.is_some())
                 })
                 .map(|i| (Some(i), space)),
             None if self.panel.is_some() => self.zone_at(x, y),
-            // Not grown: cards alone.
-            None => self.card_at(x, y).map(|c| (None, c)),
+            // A whole card: the row's, or a small one to change to.
+            _ => card.map(|c| (None, c)),
         };
         let Some((item, space)) = zone else {
             self.end_dwell();
@@ -1521,91 +1547,88 @@ impl App {
         let screen = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
         let at = self.files;
         let Some(v) = self.view.as_mut() else { return };
-        // A card still on its way back is taken from its place.
-        let was = match self.zoom.take() {
-            Some(z) => z.was,
-            None => v.cards.clone(),
+        // From wherever the cards are; the row they came from is kept.
+        let (was, dim) = match self.zoom.take() {
+            Some(z) => (z.was, z.dim),
+            None => (v.cards.clone(), vec![0.0; v.cards.len()]),
         };
         let (dx, dy) = (v.origin.0 - v.scroll, v.origin.1);
-        let mut shown = was[space];
-        shown.frame = shown.frame.moved(dx, dy);
-        shown.inner = shown.inner.moved(dx, dy);
-        let big = model::zoomed(shown, at, screen, 6.0 * s, 22.0 * s);
-        let to = model::Card {
-            frame: big.frame.moved(-dx, -dy),
-            inner: big.inner.moved(-dx, -dy),
-        };
-        // The others leave the screen: one card to aim in.
-        v.cards = was.clone();
-        for (i, card) in v.cards.iter_mut().enumerate() {
-            if i != space {
-                card.frame = card.frame.moved(0.0, FAR);
-                card.inner = card.inner.moved(0.0, FAR);
-            }
+        let mut to = model::zoomed(&was, space, screen, 6.0 * s, 22.0 * s);
+        for card in &mut to {
+            card.frame = card.frame.moved(-dx, -dy);
+            card.inner = card.inner.moved(-dx, -dy);
         }
         if let Some(i) = v.list.iter().position(|i| i.space == space) {
             v.chosen = i;
             v.whole = false;
         }
         self.wanted = Some(v.scroll);
-        let from = was[space];
         self.zoom = Some(Zoom {
             space,
             was,
-            from,
+            from: v.cards.clone(),
             to,
+            dim_from: dim.clone(),
+            dim,
             since: Instant::now(),
             back: false,
+            entered: false,
         });
-        // The window now under the pointer must not open by resting.
+        // What is now under the pointer must not open by resting.
         self.rest = Some(at);
         self.last_frame = None;
         self.note(&format!("card {space} grown"));
-        unsafe { raise_drag_image() };
     }
 
     fn zoom_back(&mut self) {
         if !self.zoom.as_ref().is_some_and(|z| !z.back) {
             return;
         }
-        let (Some(mut z), Some(v)) = (self.zoom.take(), self.view.as_mut()) else {
+        let (Some(z), Some(v)) = (self.zoom.as_mut(), self.view.as_ref()) else {
             return;
         };
-        let from = v.cards[z.space];
-        v.cards = z.was.clone();
-        v.cards[z.space] = from;
-        z.from = from;
-        z.to = z.was[z.space];
+        z.from = v.cards.clone();
+        z.to = z.was.clone();
+        z.dim_from = z.dim.clone();
         z.since = Instant::now();
         z.back = true;
-        self.zoom = Some(z);
         self.rest = Some(self.files);
         self.end_dwell();
         self.last_frame = None;
         self.note("card back");
     }
 
-    /// One frame of a card growing or going back. True while it moves.
+    /// One frame of the cards growing or going back. True while they move.
     fn zoom_step(&mut self) -> bool {
-        let (Some(z), Some(v)) = (&self.zoom, self.view.as_mut()) else {
-            return false;
-        };
         let whole = if self.settings.animations {
             ZOOM_MS
         } else {
             1.0
         };
+        let (Some(z), Some(v)) = (self.zoom.as_mut(), self.view.as_mut()) else {
+            return false;
+        };
         let t = (z.since.elapsed().as_secs_f32() * 1000.0 / whole).min(1.0);
         let e = 1.0 - (1.0 - t).powi(3);
-        v.cards[z.space] = model::Card {
-            frame: Rect::lerp(z.from.frame, z.to.frame, e),
-            inner: Rect::lerp(z.from.inner, z.to.inner, e),
-        };
+        for (i, card) in v.cards.iter_mut().enumerate() {
+            *card = model::Card {
+                frame: Rect::lerp(z.from[i].frame, z.to[i].frame, e),
+                inner: Rect::lerp(z.from[i].inner, z.to[i].inner, e),
+            };
+            let aim = if z.back || i == z.space { 0.0 } else { 1.0 };
+            z.dim[i] = z.dim_from[i] + (aim - z.dim_from[i]) * e;
+        }
         let done = t >= 1.0;
         if done && z.back {
             self.zoom = None;
         }
         !done
+    }
+
+    /// How strongly a card is seen.
+    fn lit(&self, space: usize) -> f32 {
+        let dim = self.zoom.as_ref().and_then(|z| z.dim.get(space).copied());
+        1.0 - DIMMED * dim.unwrap_or(0.0)
     }
 
     fn go_space(&mut self, space: usize) {
@@ -1687,6 +1710,9 @@ impl App {
             for (w, window) in space.windows.iter().enumerate() {
                 let on = picked(v, at) == Some(w);
                 if window.rect.is_none() || v.live[at][w].is_none() || (covered[w] && !on) {
+                    continue;
+                }
+                if self.lit(at) < 1.0 {
                     continue;
                 }
                 let (block, inner) = self.block_of(v, at, w);
@@ -1889,6 +1915,9 @@ impl App {
             for (w, window) in space.windows.iter().enumerate() {
                 let on = picked(v, at) == Some(w);
                 if window.rect.is_none() || v.live[at][w].is_none() || (covered[w] && !on) {
+                    continue;
+                }
+                if self.lit(at) < 1.0 {
                     continue;
                 }
                 let (block, inner) = self.block_of(v, at, w);
@@ -2675,7 +2704,7 @@ impl App {
             }
             let (r, g, b) = flyout::glass(dark);
             fill(seen, radius, rgb(r, g, b, self.settings.look.tint));
-            line(seen, radius, s, white(0.07));
+            line(seen, radius, s, white(if dark { 0.07 } else { 0.059 }));
         } else {
             // Gone to another workspace: its picture, the screen not being it yet.
             let landing = match &self.phase {
@@ -2720,7 +2749,8 @@ impl App {
         let over = drag.and_then(|g| self.drop_at(g.at.0, g.at.1));
         for (at, (_, space)) in v.spaces.iter().enumerate() {
             let side = (at as isize - v.anchor as isize).signum() as f32;
-            let alpha = if side == 0.0 { p } else { (p * 3.0).min(1.0) };
+            let lit = self.lit(at);
+            let alpha = lit * if side == 0.0 { p } else { (p * 3.0).min(1.0) };
             let dx = side * (1.0 - p) * span;
             let card = v.cards[at];
             let frame = card.frame.moved(v.origin.0 - v.scroll + dx, v.origin.1);
@@ -2875,7 +2905,7 @@ impl App {
                     Some(live) if !small => {
                         let opacity = match (motion.is_some(), side == 0.0) {
                             (true, _) => strength,
-                            (false, true) => 1.0,
+                            (false, true) => lit,
                             (false, false) => alpha,
                         };
                         if self.render {
@@ -2971,9 +3001,12 @@ impl App {
         if from_row && self.server.drawer {
             let tray = self.tray(v);
             let on = over == Some(model::Drop::Drawer);
-            fill(tray, 9.0 * s, surface(0.94));
-            let edge = if on { accent } else { white(0.09) };
-            line(tray, 9.0 * s, if on { 2.0 * s } else { s }, edge);
+            let outer = self.settings.look.radius;
+            let corner = (outer - 6.0).max(outer.min(4.0)) * s;
+            let (r, g, b) = flyout::glass(dark);
+            fill(tray, corner, rgb(r, g, b, self.settings.look.tint));
+            fill(tray, corner, white(if on { 0.09 } else { 0.03 }));
+            line(tray, corner, s, if on { accent } else { white(0.09) });
             let text = Rect::new(tray.x, tray.y + 13.0 * s, tray.w, 20.0 * s);
             write("Move to drawer", text, &self.centred, ink(0.95));
         }
@@ -3096,6 +3129,7 @@ impl App {
             (None, _) => GLIDE_MS,
         };
         let linear = self.panel.is_some();
+        let over = self.over_by();
         let since = |start: Instant| (now - start).as_secs_f32() * 1000.0 / whole;
         let (raw, gliding, done) = match &self.phase {
             Phase::Opening(start) => {
@@ -3103,7 +3137,7 @@ impl App {
                 let raw = if linear {
                     t.min(1.0)
                 } else {
-                    1.0 - model::left(t, self.settings.spring)
+                    1.0 - model::left(t, over)
                 };
                 (raw, t < 1.0, false)
             }
@@ -3114,7 +3148,7 @@ impl App {
                 let raw = if linear {
                     (1.0 - t).max(0.0)
                 } else {
-                    model::left(t, self.settings.spring)
+                    model::left(t, over)
                 };
                 (raw, t < 1.0, t >= 1.0)
             }
@@ -3716,17 +3750,39 @@ fn carried_at() -> Option<(f32, f32)> {
     }
 }
 
-/// The picture and label of what is dragged are a topmost window of the
-/// source's: a view shown after them lies above, and hides them.
-unsafe fn raise_drag_image() {
+/// The picture and label of what is dragged: a topmost window of the source's.
+unsafe fn drag_image() -> Option<HWND> {
     let mut after = HWND::default();
     while let Ok(found) = FindWindowExW(None, after, w!("SysDragImage"), None) {
         if found.0.is_null() {
             break;
         }
         if IsWindowVisible(found).as_bool() {
+            return Some(found);
+        }
+        after = found;
+    }
+    None
+}
+
+/// Put it back over our windows, only where one of them has got above it:
+/// moving it each time makes it flicker.
+unsafe fn raise_drag_image() {
+    let Some(image) = drag_image() else {
+        return;
+    };
+    let own = std::process::id();
+    let mut above = image;
+    while let Ok(next) = GetWindow(above, GW_HWNDPREV) {
+        if next.0.is_null() {
+            return;
+        }
+        above = next;
+        let mut process = 0;
+        GetWindowThreadProcessId(above, Some(&mut process));
+        if process == own && IsWindowVisible(above).as_bool() {
             let _ = SetWindowPos(
-                found,
+                image,
                 HWND_TOPMOST,
                 0,
                 0,
@@ -3734,8 +3790,24 @@ unsafe fn raise_drag_image() {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
             );
+            return;
         }
-        after = found;
+    }
+}
+
+/// A layer shown for the first time: on top, but under a dragged picture, so
+/// that it never covers it for a frame. One already shown keeps its place.
+pub(crate) unsafe fn appear(window: HWND) {
+    if !IsWindowVisible(window).as_bool() {
+        let _ = SetWindowPos(
+            window,
+            drag_image().unwrap_or(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
 }
 
@@ -3748,7 +3820,7 @@ fn badge_width(layout: &str) -> f32 {
 fn glide_plate(menu: &mut Menu, row: Option<usize>, animations: bool) {
     if let Some(at) = row {
         let ms = if animations && menu.current.is_some() {
-            120.0
+            90.0
         } else {
             0.0
         };
@@ -4374,6 +4446,12 @@ unsafe fn start(
             v.chosen = model::step(v.list.len(), v.chosen, tabs.unwrap_or(0));
         }
         app.reveal_step(true, 0.0);
+        // A card grown, as files resting on it leave it.
+        if let Some(card) = value("--zoom").and_then(|n| n.parse::<usize>().ok()) {
+            app.zoom_in(card);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            app.zoom_step();
+        }
         let at = value("--at").and_then(|a| a.parse::<f32>().ok());
         app.draw(at.unwrap_or(100.0) / 100.0);
         if let Some(picture) = &app.offscreen {

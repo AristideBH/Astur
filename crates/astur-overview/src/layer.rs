@@ -589,15 +589,7 @@ impl Layer {
             Some(&blend(alpha)),
             ULW_ALPHA,
         )?;
-        let _ = SetWindowPos(
-            self.hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        crate::appear(self.hwnd);
         Ok(())
     }
 

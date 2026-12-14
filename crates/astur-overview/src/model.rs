@@ -128,8 +128,11 @@ pub struct Settings {
     pub hotkey: String,
     /// `workspaceNumbers`: a label that is only a number is written.
     pub numbers: bool,
-    /// `flyoutSpring`: how far past its end a glide goes, a share of the way.
+    /// `flyoutSpring`: how far past its end a glide goes, logical pixels.
     pub spring: f32,
+    /// `overviewHiddenCount`, `overviewMinimized`; None: Astur's say.
+    pub hidden_count: Option<bool>,
+    pub minimized: Option<bool>,
     /// The bar's flyouts, for a panel.
     pub look: crate::flyout::Look,
 }
@@ -171,8 +174,9 @@ pub fn settings(text: &str) -> Settings {
         numbers: v["workspaceNumbers"] != false,
         spring: v["flyoutSpring"]
             .as_f64()
-            .map_or(2.0, |n| n.clamp(0.0, 30.0)) as f32
-            / 100.0,
+            .map_or(2.0, |n| n.clamp(0.0, 30.0)) as f32,
+        hidden_count: v["overviewHiddenCount"].as_bool(),
+        minimized: v["overviewMinimized"].as_bool(),
         look: crate::flyout::Look::read(&v),
     }
 }
@@ -791,29 +795,57 @@ pub fn arms(rest: &mut Option<(f32, f32)>, at: (f32, f32), far: f32) -> bool {
     true
 }
 
-/// A card grown for its windows to be told apart: `most` of the screen, about
-/// the pointer so it stays over it, and inside the screen. All in the screen's
-/// pixels; `pad` and `header` are the card's own, which do not grow.
-pub fn zoomed(card: Card, at: (f32, f32), screen: Rect, pad: f32, header: f32) -> Card {
+/// The cards with one grown for its windows to be told apart: it in the middle
+/// of the screen, all of them as a strip of small ones under it, each in its
+/// own slot (the grown one's stays empty). All in the screen's pixels; `pad`
+/// and `header` are a card's own, which do not grow.
+pub fn zoomed(cards: &[Card], grown: usize, screen: Rect, pad: f32, header: f32) -> Vec<Card> {
     let edge = header + 3.0 * pad;
-    let k = ((screen.w * 0.85 - 2.0 * pad) / card.inner.w)
-        .min((screen.h * 0.8 - edge) / card.inner.h)
-        .max(1.0);
-    let (iw, ih) = ((card.inner.w * k).round(), (card.inner.h * k).round());
-    let (w, h) = (iw + 2.0 * pad, ih + edge);
-    let place = |at: f32, from: f32, long: f32, grown: f32, most: f32| {
-        let share = ((at - from) / long.max(1.0)).clamp(0.0, 1.0);
-        (at - share * grown)
-            .min(most - grown - pad)
-            .max(pad)
-            .round()
-    };
-    let x = place(at.0, card.frame.x, card.frame.w, w, screen.w);
-    let y = place(at.1, card.frame.y, card.frame.h, h, screen.h);
-    Card {
-        frame: Rect::new(x, y, w, h),
+    let gap = pad;
+    let card = |x: f32, y: f32, iw: f32, ih: f32| Card {
+        frame: Rect::new(x, y, iw + 2.0 * pad, ih + edge),
         inner: Rect::new(x + pad, y + header + 2.0 * pad, iw, ih),
-    }
+    };
+    let shape = |c: &Card| c.inner.w / c.inner.h.max(1.0);
+    let shapes: f32 = cards.iter().map(shape).sum();
+    let count = cards.len() as f32;
+    // The strip's boxes: 14 % of the screen high, less where they would not fit.
+    let room = screen.w * 0.94 - count * (2.0 * pad + gap);
+    let small = (room / shapes.max(0.01)).min(screen.h * 0.14).max(1.0);
+    let strip = small + edge;
+    let big = &cards[grown];
+    let high = (screen.h * 0.62)
+        .min(screen.w * 0.8 / shape(big).max(0.01))
+        .round();
+    let wide = (high * shape(big)).round();
+    let apart = 4.0 * gap;
+    let top = ((screen.h - (high + edge + apart + strip)) / 2.0)
+        .max(0.0)
+        .round();
+    let long: f32 = cards
+        .iter()
+        .map(|c| (small * shape(c)).round() + 2.0 * pad + gap)
+        .sum();
+    let mut x = ((screen.w - (long - gap)) / 2.0).round();
+    cards
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let w = (small * shape(c)).round();
+            let at = x;
+            x += w + 2.0 * pad + gap;
+            if i == grown {
+                card(
+                    ((screen.w - wide - 2.0 * pad) / 2.0).round(),
+                    top,
+                    wide,
+                    high,
+                )
+            } else {
+                card(at, top + high + edge + apart, w, small.round())
+            }
+        })
+        .collect()
 }
 
 /// What is left of the way `t` (0..1) along, on the bar's spring: past the end
@@ -1000,16 +1032,21 @@ mod tests {
         assert!(!arms(&mut rest, (20.0, 10.0), 24.0));
         assert!(arms(&mut rest, (60.0, 10.0), 24.0) && arms(&mut rest, (10.0, 10.0), 24.0));
         let screen = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let card = Card {
-            frame: Rect::new(700.0, 300.0, 212.0, 156.0),
-            inner: Rect::new(706.0, 334.0, 200.0, 116.0),
+        let one = |x: f32| Card {
+            frame: Rect::new(x, 300.0, 212.0, 156.0),
+            inner: Rect::new(x + 6.0, 334.0, 200.0, 116.0),
         };
-        for at in [(701.0, 301.0), (911.0, 455.0), (800.0, 380.0)] {
-            let big = zoomed(card, at, screen, 6.0, 22.0);
-            assert!(big.frame.has(at.0, at.1) && big.inner.w > 700.0);
-            assert!(big.frame.x >= 0.0 && big.frame.x + big.frame.w <= 1000.0);
-            assert!(big.frame.y >= 0.0 && big.frame.y + big.frame.h <= 800.0);
+        let cards: Vec<Card> = (0..5).map(|i| one(i as f32 * 218.0)).collect();
+        let grown = zoomed(&cards, 3, screen, 6.0, 22.0);
+        let big = grown[3].frame;
+        // In the middle, the others under it and apart, all on the screen.
+        assert!((big.x + big.w / 2.0 - 500.0).abs() <= 1.0 && big.w > 600.0);
+        for (i, c) in grown.iter().enumerate() {
+            let f = c.frame;
+            assert!(f.x >= 0.0 && f.x + f.w <= 1000.0 && f.y >= 0.0 && f.y + f.h <= 800.0);
+            assert!(i == 3 || f.y >= big.y + big.h);
         }
+        assert!(grown[0].frame.x + grown[0].frame.w <= grown[1].frame.x);
     }
 
     #[test]
