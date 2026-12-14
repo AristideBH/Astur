@@ -467,7 +467,11 @@ pub unsafe fn draw(
         let (edge, strength) = if dark { (1.0, 0.07) } else { (0.0, 0.059) };
         brush.SetColor(&color(edge, edge, edge, strength));
         target.DrawRoundedRectangle(&back, &brush, scale, None);
-        let inset = if text.is_some() { pad } else { (r.h - side) / 2.0 };
+        let inset = if text.is_some() {
+            pad
+        } else {
+            (r.h - side) / 2.0
+        };
         if let Some(icon) = chip.icon {
             let picture = picture_on(target, cache, icon)?;
             let top = r.y + (r.h - side) / 2.0;
@@ -560,7 +564,7 @@ impl Layer {
         factory: &ID2D1Factory,
         title: &str,
     ) -> windows::core::Result<Layer> {
-        let class = w!("astur_overview_trial_labels");
+        let class = w!("astur_overview_labels");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(proc),
             hInstance: instance,

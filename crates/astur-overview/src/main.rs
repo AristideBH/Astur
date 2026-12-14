@@ -1,6 +1,7 @@
-//! Throwaway trial: the bar's full screen workspace overview in Rust, to
-//! compare with the QML one. A program of its own; Astur is only asked what is
-//! on which workspace, and told where to go.
+//! The workspace overview: every workspace and its windows, live, full screen
+//! or as a panel by a bar. A program of its own, started by Astur
+//! (`overview_program`); Astur is only asked what is on which workspace, and
+//! told where to go. See the crate's README.
 //!
 //! `astur-overview`            opens once, exits when closed
 //! `astur-overview --resident` stays: Win+Tab (claimed from Astur, given back
@@ -17,6 +18,8 @@
 
 #![windows_subsystem = "windows"]
 
+// The drawer draws the same card over its dim: one source for both.
+#[path = "../../astur/src/drag_card.rs"]
 mod drag_card;
 mod fake;
 mod files;
@@ -117,7 +120,9 @@ fn spring(t: f32) -> f32 {
 /// dim as an alpha, None without the blur.
 fn drawer_glass() -> Option<u32> {
     let text = std::env::var_os("APPDATA")
-        .and_then(|d| std::fs::read_to_string(std::path::Path::new(&d).join("astur/astur.conf")).ok())
+        .and_then(|d| {
+            std::fs::read_to_string(std::path::Path::new(&d).join("astur/astur.conf")).ok()
+        })
         .unwrap_or_default();
     let value = |key: &str| {
         text.lines().rev().find_map(|l| {
@@ -128,7 +133,9 @@ fn drawer_glass() -> Option<u32> {
     if value("drawer_blur").is_some_and(|v| v != "true") {
         return None;
     }
-    let dim: u32 = value("drawer_dim").and_then(|v| v.parse().ok()).unwrap_or(40);
+    let dim: u32 = value("drawer_dim")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40);
     // Darkened by half at most, as Astur does under a blur.
     Some((dim.min(90) * 255 / 100).min(128))
 }
@@ -492,8 +499,6 @@ struct App {
     held_at: Option<(f32, f32)>,
     /// Over the thumbnails too: the layouts' list, the files' ring.
     over: Option<layer::Layer>,
-    /// The first sight of dragged files is written down once per drag.
-    files_seen: bool,
     /// The screen's last row, which the view leaves free.
     edge: Option<layer::Layer>,
     /// A swipe to open an open view: the cards give, then spring back.
@@ -718,9 +723,9 @@ impl App {
             shown += l.iter().flatten().count();
             for window in &space.windows {
                 let source = HWND(window.handle as *mut core::ffi::c_void);
-                self.apps.entry(window.handle).or_insert_with(|| {
-                    window::app_name(source, &window.process, &window.title)
-                });
+                self.apps
+                    .entry(window.handle)
+                    .or_insert_with(|| window::app_name(source, &window.process, &window.title));
                 let icon = self.icon(source);
                 i.push(
                     target
@@ -819,10 +824,6 @@ impl App {
         }
         // Opened under files in hand: where they are does not count yet.
         self.rest = self.held_pointer();
-        if self.rest.is_some() {
-            self.note("opened with a button held");
-            self.files_seen = false;
-        }
         self.zoom = None;
         self.leaving = false;
         // Its first frame is drawn before it is seen.
@@ -1513,11 +1514,9 @@ impl App {
         self.close_menu();
         let Some(v) = self.view.as_ref() else { return };
         let under = self.pointer.and_then(|(x, y)| {
-            v.cards.iter().position(|c| {
-                c.frame
-                    .moved(v.origin.0 - v.scroll, v.origin.1)
-                    .has(x, y)
-            })
+            v.cards
+                .iter()
+                .position(|c| c.frame.moved(v.origin.0 - v.scroll, v.origin.1).has(x, y))
         });
         let space = under.unwrap_or_else(|| v.list[v.chosen].space);
         let command = format!(
@@ -1854,10 +1853,6 @@ impl App {
         self.held = false;
         self.close_menu();
         self.files = (x, y);
-        if !std::mem::replace(&mut self.files_seen, true) {
-            let card = drag_card::up();
-            self.note(&format!("files came over the view, card: {card}"));
-        }
         unsafe { raise_drag_image() };
         let (glyph, text) = self.files_hint(x, y);
         let waiting = glyph != drag_card::Glyph::Refused;
@@ -1957,13 +1952,15 @@ impl App {
         if self.panel.is_none() && self.has_windows(space) {
             (Glyph::Grow, format!("Rester pour agrandir l'espace {name}"))
         } else {
-            (Glyph::Workspace, format!("Rester pour aller \u{e0} l'espace {name}"))
+            (
+                Glyph::Workspace,
+                format!("Rester pour aller \u{e0} l'espace {name}"),
+            )
         }
     }
 
     /// Files gone from the view, or let go.
     fn files_gone(&mut self) {
-        self.files_seen = false;
         self.rest = None;
         self.end_dwell();
         self.stay();
@@ -2563,11 +2560,7 @@ impl App {
                     .chain(v.slides.iter().copied())
                     .chain(self.morph.as_ref().map(|m| m.since.elapsed().as_secs_f32()))
                     // A window in flight, and the ground under a box's corners.
-                    .chain(
-                        self.flight()
-                            .into_iter()
-                            .flat_map(|(_, r)| [r.x, r.y, r.w]),
-                    )
+                    .chain(self.flight().into_iter().flat_map(|(_, r)| [r.x, r.y, r.w]))
                     .chain(self.plate_now().into_iter().flat_map(|r| [r.x, r.w]))
                     // The rings and the cross go with the choice.
                     .chain([v.chosen as f32, f32::from(v.whole)])
@@ -2762,7 +2755,7 @@ impl App {
         let Some(mut px) = grab(self.screen.x as i32, self.screen.y as i32, w, h) else {
             return;
         };
-        for p in px.chunks_exact_mut(4) {
+        for p in px.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
         let picture = |px: &[u8], w: usize, h: usize| {
@@ -2819,7 +2812,7 @@ impl App {
             px.copy_within(from..from + w * 4, y * w * 4);
         }
         let (mut small, sw, sh) = flyout::blurred(&px, w, h, 8);
-        for pixel in small.chunks_exact_mut(4) {
+        for pixel in small.as_chunks_mut::<4>().0 {
             for c in &mut pixel[..3] {
                 let v = u32::from(*c);
                 *c = if self.dark {
@@ -3224,10 +3217,9 @@ impl App {
     fn flying(&self, v: &View, handle: isize) -> bool {
         self.dropped.is_some_and(|d| d.0 == handle)
             || self.morph.as_ref().is_some_and(|m| m.free == Some(handle))
-            || self
-                .grab
-                .as_ref()
-                .is_some_and(|g| g.dragging && v.spaces[g.space].1.windows[g.window].handle == handle)
+            || self.grab.as_ref().is_some_and(|g| {
+                g.dragging && v.spaces[g.space].1.windows[g.window].handle == handle
+            })
     }
 
     /// The window in flight and where it is.
@@ -3369,7 +3361,11 @@ impl App {
         self.update_glows();
         self.update_badges();
         self.update_plate();
-        let held = self.grab.as_ref().filter(|g| g.dragging).zip(self.view.as_ref());
+        let held = self
+            .grab
+            .as_ref()
+            .filter(|g| g.dragging)
+            .zip(self.view.as_ref());
         let from_row = held.is_some_and(|(g, v)| !v.spaces[g.space].1.windows[g.window].drawer);
         let tray_to = f32::from(from_row && self.server.drawer);
         let tray_ms = if self.settings.animations { 160.0 } else { 0.0 };
@@ -3547,10 +3543,7 @@ impl App {
         if let Some(plate) = self.plate_now() {
             let side = (chosen.space as isize - v.anchor as isize).signum() as f32;
             let seen_as = if side == 0.0 { p } else { (p * 3.0).min(1.0) };
-            let frame = plate.moved(
-                v.origin.0 - v.scroll + side * (1.0 - p) * span,
-                v.origin.1,
-            );
+            let frame = plate.moved(v.origin.0 - v.scroll + side * (1.0 - p) * span, v.origin.1);
             let radius = (self.settings.radius - 6.0).max(4.0) * s;
             fill(frame, radius, white(0.07 * seen_as));
             line(frame, radius, s, white(0.09 * seen_as));
@@ -3628,7 +3621,7 @@ impl App {
                 badge_w += width + 4.0 * s;
             }
             write(
-                &name,
+                name,
                 Rect::new(
                     frame.x + 14.0 * s,
                     frame.y + 9.0 * s,
@@ -4222,11 +4215,7 @@ impl App {
     fn tray(&self, v: &View) -> Rect {
         let (w, h) = (240.0 * self.scale, 44.0 * self.scale);
         // Half way down the room over the cards.
-        let top = v
-            .cards
-            .iter()
-            .map(|c| c.frame.y)
-            .fold(f32::MAX, f32::min);
+        let top = v.cards.iter().map(|c| c.frame.y).fold(f32::MAX, f32::min);
         Rect::new(
             (self.screen.w - w) / 2.0,
             match &self.panel {
@@ -5385,7 +5374,7 @@ unsafe fn start(
     // Drag and drop needs OLE, which sets the apartment too.
     OleInitialize(None)?;
     let instance = GetModuleHandleW(None)?;
-    let class = w!("astur_overview_trial");
+    let class = w!("astur_overview");
     let wc = WNDCLASSW {
         lpfnWndProc: Some(wndproc),
         hInstance: instance.into(),
@@ -5398,7 +5387,7 @@ unsafe fn start(
     let hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         class,
-        &HSTRING::from("Workspace overview (trial)"),
+        &HSTRING::from("Workspace overview"),
         WS_POPUP,
         0,
         0,
@@ -5469,7 +5458,6 @@ unsafe fn start(
         layer: labels.ok(),
         over: over.ok(),
         edge: edge.ok(),
-        files_seen: false,
         stretch: None,
         stretched: 0.0,
         ground: None,

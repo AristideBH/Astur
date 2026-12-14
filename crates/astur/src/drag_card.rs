@@ -215,9 +215,8 @@ pub unsafe fn say(glyph: Glyph, text: &str, waiting: bool) {
             c.was = was;
             c.changed = Instant::now();
         }
-        let fits = (NAME_X + card.measure(&name, 12.0))
-            .max(LINE_X + card.measure(text, 11.0))
-            + AFTER;
+        let fits =
+            (NAME_X + card.measure(&name, 12.0)).max(LINE_X + card.measure(text, 11.0)) + AFTER;
         let Some(c) = card.carried.as_mut() else {
             return;
         };
@@ -323,10 +322,8 @@ unsafe fn outline(factory: &ID2D1Factory, text: &str) -> windows::core::Result<I
                     point3: p(x, y),
                 });
             }
-            "Z" => {
-                if std::mem::take(&mut open) {
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                }
+            "Z" if std::mem::take(&mut open) => {
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             }
             _ => {}
         }
@@ -489,9 +486,7 @@ impl Card {
                 px,
                 w!(""),
             )?;
-            let layout = self
-                .write
-                .CreateTextLayout(&wide, &format, 2000.0, 100.0)?;
+            let layout = self.write.CreateTextLayout(&wide, &format, 2000.0, 100.0)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             Ok(metrics.widthIncludingTrailingWhitespace)
@@ -548,10 +543,7 @@ impl Card {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let _ = GetMonitorInfoW(
-            MonitorFromPoint(c.at, MONITOR_DEFAULTTONEAREST),
-            &mut info,
-        );
+        let _ = GetMonitorInfoW(MonitorFromPoint(c.at, MONITOR_DEFAULTTONEAREST), &mut info);
         let (mut x, mut y) = (c.at.x + off, c.at.y + off);
         if x + w > info.rcMonitor.right {
             x = c.at.x - off - w;
@@ -562,7 +554,15 @@ impl Card {
         // The front is owned: it goes wherever the glass goes in the pile.
         let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
         let _ = SetWindowPos(self.back, HWND_TOPMOST, x, y, w, h, flags);
-        let _ = SetWindowPos(self.front, HWND_TOPMOST, x, y, w, h, flags | SWP_NOOWNERZORDER);
+        let _ = SetWindowPos(
+            self.front,
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            flags | SWP_NOOWNERZORDER,
+        );
     }
 
     /// One frame; false once nothing moves.
@@ -622,7 +622,12 @@ impl Card {
         let target: ID2D1RenderTarget = self.target.cast()?;
         let ink = |a: f32| {
             let v = if c.look.dark { 1.0 } else { 0.0 };
-            D2D1_COLOR_F { r: v, g: v, b: v, a }
+            D2D1_COLOR_F {
+                r: v,
+                g: v,
+                b: v,
+                a,
+            }
         };
         let format = |px: f32| -> windows::core::Result<IDWriteTextFormat> {
             let f = self.write.CreateTextFormat(

@@ -182,7 +182,13 @@ unsafe fn description(path: &str) -> Option<String> {
     let mut at = std::ptr::null_mut();
     let mut length = 0;
     let block = data.as_ptr().cast();
-    if !VerQueryValueW(block, w!("\\VarFileInfo\\Translation"), &mut at, &mut length).as_bool()
+    if !VerQueryValueW(
+        block,
+        w!("\\VarFileInfo\\Translation"),
+        &mut at,
+        &mut length,
+    )
+    .as_bool()
         || length < 4
     {
         return None;

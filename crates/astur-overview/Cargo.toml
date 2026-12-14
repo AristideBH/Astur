@@ -2,7 +2,7 @@
 name = "astur-overview"
 version = "0.1.0"
 edition = "2021"
-description = "Throwaway trial: the bar's full screen workspace overview, rebuilt in Rust"
+description = "Astur's workspace overview: the workspaces and their windows, live"
 license = "Apache-2.0"
 publish = false
 

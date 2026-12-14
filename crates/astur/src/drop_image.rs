@@ -5,16 +5,16 @@
 
 use crate::drag_card::{self, Glyph, Look};
 use crate::{log_on, log_push, LOG_ERROR};
-use windows::core::implement;
 use std::sync::atomic::Ordering;
+use windows::core::implement;
 use windows::Win32::Foundation::{HWND, POINT, POINTL};
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::System::Com::{CoCreateInstance, IDataObject, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Ole::{
     IDropTarget, IDropTarget_Impl, OleInitialize, RegisterDragDrop, DROPEFFECT, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDropTargetHelper};
 
 #[implement(IDropTarget)]

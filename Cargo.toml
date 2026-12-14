@@ -4,7 +4,7 @@ members = [
     "crates/astur",          # the window manager (the binary users run)
     "crates/astur-config",   # shared config parsing (WM + settings GUI)
     "crates/astur-settings", # settings GUI (egui) — WIP
-    "crates/astur-overview", # throwaway trial of the full screen overview
+    "crates/astur-overview", # the workspace overview (overview_program)
 ]
 
 # Release profile applies workspace-wide. The WM still ships tiny: LTO, strip,

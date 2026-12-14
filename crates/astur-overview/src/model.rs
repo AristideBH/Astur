@@ -914,10 +914,22 @@ mod tests {
     fn the_bars_strip_is_left_out_on_any_edge() {
         let screen = Rect::new(100.0, 0.0, 1000.0, 800.0);
         for (bar, left) in [
-            (Rect::new(100.0, 0.0, 1000.0, 40.0), Rect::new(100.0, 40.0, 1000.0, 760.0)),
-            (Rect::new(100.0, 760.0, 1000.0, 40.0), Rect::new(100.0, 0.0, 1000.0, 760.0)),
-            (Rect::new(100.0, 0.0, 40.0, 800.0), Rect::new(140.0, 0.0, 960.0, 800.0)),
-            (Rect::new(1060.0, 0.0, 40.0, 800.0), Rect::new(100.0, 0.0, 960.0, 800.0)),
+            (
+                Rect::new(100.0, 0.0, 1000.0, 40.0),
+                Rect::new(100.0, 40.0, 1000.0, 760.0),
+            ),
+            (
+                Rect::new(100.0, 760.0, 1000.0, 40.0),
+                Rect::new(100.0, 0.0, 1000.0, 760.0),
+            ),
+            (
+                Rect::new(100.0, 0.0, 40.0, 800.0),
+                Rect::new(140.0, 0.0, 960.0, 800.0),
+            ),
+            (
+                Rect::new(1060.0, 0.0, 40.0, 800.0),
+                Rect::new(100.0, 0.0, 960.0, 800.0),
+            ),
             // Another screen's bar.
             (Rect::new(1100.0, 0.0, 1000.0, 40.0), screen),
         ] {
@@ -1075,7 +1087,7 @@ mod tests {
         };
         let cards: Vec<Card> = (0..5).map(|i| one(i as f32 * 218.0)).collect();
         let grown = zoomed(&cards, 3, screen, 6.0, 22.0);
-        let big = grown[3].frame;
+        let _big = grown[3].frame;
         // One row, in order, on the screen, the grown one much the largest.
         let big = grown[3].frame;
         assert!(big.w > 450.0 && grown[0].frame.w * 3.0 < big.w);
