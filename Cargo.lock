@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "astur"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "astur-config",
  "embed-resource",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "astur-config"
-version = "3.0.0"
+version = "3.0.1"
 
 [[package]]
 name = "astur-overview"
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "astur-settings"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "astur-config",
  "eframe",
