@@ -40,6 +40,8 @@ pub struct Window {
     pub handle: isize,
     pub title: String,
     pub focused: bool,
+    /// Put away in the drawer.
+    pub drawer: bool,
     /// 0 = used last.
     pub recent: Option<i64>,
     /// On its screen, in pixels; None = minimised.
@@ -84,6 +86,7 @@ fn windows_of(node: &Value, out: &mut Vec<Window>) {
                 title
             },
             focused: child["hasFocus"] == true,
+            drawer: child["drawer"] == true,
             recent: child["focusOrder"].as_i64(),
             rect: (rect.w > 0.0 && rect.h > 0.0).then_some(rect),
         });
@@ -97,6 +100,22 @@ pub struct Settings {
     pub release: String,
     /// `overviewScope` "all": workspaces with no window too.
     pub empty: bool,
+    /// `themeMode`; None: as Windows is.
+    pub dark: Option<bool>,
+    /// `accentCustom`; None: Windows' colour.
+    pub accent: Option<(f32, f32, f32)>,
+    /// How strong the tint over the wallpaper is.
+    pub backdrop: f32,
+    pub animations: bool,
+    /// The layout badge on each card.
+    pub badge: bool,
+    /// The badge's list has every layout, not only the server's cycle.
+    pub every_layout: bool,
+    /// The bar stays where it is, the view beside it.
+    pub keep_bar: bool,
+    /// Four fingers up or down open and close the view.
+    pub swipe: bool,
+    pub swipe_down: bool,
 }
 
 /// The bar's defaults for what the file does not say.
@@ -108,7 +127,98 @@ pub fn settings(text: &str) -> Settings {
             _ => "hybrid".into(),
         },
         empty: v["overviewScope"] == "all",
+        dark: match v["themeMode"].as_str() {
+            Some("dark") => Some(true),
+            Some("light") => Some(false),
+            _ => None,
+        },
+        accent: v["accentCustom"].as_str().and_then(colour),
+        backdrop: v["overviewBackdrop"]
+            .as_f64()
+            .map_or(0.7, |b| b as f32)
+            .clamp(0.0, 1.0),
+        animations: v["animations"] != false,
+        badge: v["workspaceLayoutBadge"] != false,
+        every_layout: v["overviewLayouts"] == "all",
+        keep_bar: v["overviewFullBar"] == true,
+        swipe: v["overviewSwipe"] != false,
+        swipe_down: v["overviewSwipeDirection"] != "up",
     }
+}
+
+/// "#rrggbb".
+fn colour(text: &str) -> Option<(f32, f32, f32)> {
+    let hex = text.strip_prefix('#').filter(|h| h.len() == 6)?;
+    let n = u32::from_str_radix(hex, 16).ok()?;
+    let part = |shift: u32| ((n >> shift) & 0xff) as f32 / 255.0;
+    Some((part(16), part(8), part(0)))
+}
+
+const LAYOUTS: [&str; 10] = [
+    "dwindle",
+    "master",
+    "columns",
+    "rows",
+    "grid",
+    "monocle",
+    "scrolling",
+    "scrolling_vertical",
+    "mosaic",
+    "floating",
+];
+
+/// A badge's list: the server's cycle or every layout, the workspace's own
+/// first, under the badge.
+pub fn layouts(cycle: &[String], every: bool, own: &str) -> Vec<String> {
+    let mut list: Vec<String> = if every || cycle.is_empty() {
+        LAYOUTS.iter().map(|l| l.to_string()).collect()
+    } else {
+        cycle.to_vec()
+    };
+    if let Some(at) = list.iter().position(|l| l == own) {
+        list.rotate_left(at);
+    }
+    list
+}
+
+pub fn layout_name(layout: &str) -> String {
+    let mut name = layout.replace('_', " ");
+    if let Some(first) = name.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    name
+}
+
+/// What the server's reply says it can do, beside the workspaces.
+#[derive(Clone, Debug, Default)]
+pub struct Server {
+    pub drawer: bool,
+    pub cycle: Vec<String>,
+    /// Four fingers up or down go to the claimant of Win+Tab alone.
+    pub claim_swipes: bool,
+}
+
+pub fn server(text: &str) -> Server {
+    let v = serde_json::from_str::<Value>(text).unwrap_or_default();
+    let data = &v["data"];
+    Server {
+        drawer: data["drawer"] == true,
+        claim_swipes: data["claim_swipes"] == true,
+        cycle: data["layout_cycle"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str().map(String::from))
+            .collect(),
+    }
+}
+
+/// When along the spring only `y` of the way is left, first.
+pub fn time_for(y: f32) -> f32 {
+    (0..=200)
+        .map(|i| i as f32 / 200.0)
+        .find(|t| left(*t) <= y)
+        .unwrap_or(1.0)
 }
 
 /// Whether letting go goes to the choice, after `presses` of Tab.
@@ -230,11 +340,6 @@ pub fn space_step(spaces: &[(Rect, Workspace)], list: &[Item], at: usize, by: is
                 .unwrap_or(i64::MAX)
         })
         .map_or(at, |(i, _)| i)
-}
-
-/// Whether the server has a drawer a window can be dropped into.
-pub fn has_drawer(text: &str) -> bool {
-    serde_json::from_str::<Value>(text).is_ok_and(|v| v["data"]["drawer"] == true)
 }
 
 /// Where a dragged window lands.
@@ -457,7 +562,26 @@ mod tests {
             drop_command(&s, 0, 1, Drop::Drawer).as_deref(),
             Some("command drawer add --container-id window-2")
         );
-        assert!(has_drawer(r#"{"data":{"drawer":true}}"#) && !has_drawer(REPLY));
+        assert!(server(r#"{"data":{"drawer":true}}"#).drawer && !server(REPLY).drawer);
+    }
+
+    #[test]
+    fn the_look_and_the_layouts_follow_the_bars_settings() {
+        let s = settings(
+            r##"{"themeMode":"light","accentCustom":"#ff0000","overviewBackdrop":1,
+            "animations":false,"overviewSwipeDirection":"up"}"##,
+        );
+        assert_eq!((s.dark, s.accent), (Some(false), Some((1.0, 0.0, 0.0))));
+        assert!(s.backdrop == 1.0 && !s.animations && !s.swipe_down && s.swipe && s.badge);
+        assert_eq!(settings("{}").dark, None);
+        let cycle = ["dwindle".to_string(), "scrolling".to_string()];
+        assert_eq!(
+            layouts(&cycle, false, "scrolling"),
+            ["scrolling", "dwindle"]
+        );
+        assert_eq!(layouts(&cycle, true, "floating")[0], "floating");
+        assert_eq!(layout_name("scrolling_vertical"), "Scrolling vertical");
+        assert!(left(time_for(0.5)) <= 0.5 && time_for(1.0) == 0.0);
     }
 
     #[test]

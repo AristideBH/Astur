@@ -221,7 +221,7 @@ fn monitors(plan: &[(usize, i32, i32, i32, i32)], handles: &[isize]) -> Value {
                     json!({
                         "type": "window", "id": format!("window-{handle}"), "handle": handle,
                         "title": format!("Test window {}", n + 1), "hasFocus": n == 0,
-                        "focusOrder": n,
+                        "focusOrder": n, "drawer": n == 3,
                         "rect": if w == 0 { Value::Null }
                             else { json!({"x": x, "y": y, "width": w, "height": h}) },
                     })
@@ -234,7 +234,7 @@ fn monitors(plan: &[(usize, i32, i32, i32, i32)], handles: &[isize]) -> Value {
             })
         })
         .collect();
-    json!({"messageType": "client_response", "success": true, "data": {"drawer": true, "monitors": [
+    json!({"messageType": "client_response", "success": true, "data": {"drawer": true, "claim_swipes": true, "layout_cycle": ["dwindle", "scrolling", "columns"], "monitors": [
         {"x": 0, "y": 0, "width": 3120, "height": 2080, "children": spaces}
     ]}})
 }

@@ -17,6 +17,7 @@
 #![windows_subsystem = "windows"]
 
 mod fake;
+mod files;
 mod layer;
 mod model;
 mod signals;
@@ -40,7 +41,9 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::ProcessStatus::*;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -48,8 +51,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The bar's glide time.
 const GLIDE_MS: f32 = 340.0;
-/// The glass tint over the wallpaper (the bar's `overviewBackdrop`).
-const BACKDROP: f32 = 0.7;
 const HOTKEY: i32 = 1;
 /// "switch" mode: a Win+Tab let go before this shows no view.
 const QUICK_TAP_MS: u32 = 250;
@@ -59,6 +60,11 @@ const TIMER_SHOW: usize = 1;
 const TIMER_RETURN: usize = 2;
 /// The view made again once the server has moved a window.
 const TIMER_MOVED: usize = 3;
+const TIMER_DWELL: usize = 4;
+/// Files resting this long on a window or a card open it.
+const DWELL_MS: f32 = 600.0;
+/// A swipe that says nothing more for this long closes the view.
+const STALE_S: u64 = 5;
 /// How far off the desktop `--away` puts the view.
 const AWAY: f32 = -30000.0;
 
@@ -74,6 +80,9 @@ enum Event {
     Hotkey,
     Signals,
     Timer(usize),
+    /// Files held over the view.
+    Files(f32, f32),
+    FilesGone,
 }
 
 thread_local! {
@@ -98,6 +107,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_ACTIVATE if w.0 & 0xffff == 0 => push(Event::Inactive),
         WM_HOTKEY => push(Event::Hotkey),
         signals::WM_SIGNAL => push(Event::Signals),
+        files::WM_FILES => push(if w.0 != 0 {
+            Event::Files(x, y)
+        } else {
+            Event::FilesGone
+        }),
         WM_TIMER => push(Event::Timer(w.0)),
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
@@ -165,6 +179,21 @@ struct Grab {
     dragging: bool,
 }
 
+/// A card's list of layouts.
+struct Menu {
+    space: usize,
+    rows: Vec<String>,
+    current: Option<usize>,
+}
+
+/// Files resting on something that will open.
+struct Dwell {
+    /// The item under them, if any, and the card.
+    on: (Option<usize>, usize),
+    at: (f32, f32),
+    since: Instant,
+}
+
 struct View {
     spaces: Vec<(Rect, Workspace)>,
     list: Vec<Item>,
@@ -187,6 +216,8 @@ struct View {
 enum Phase {
     Opening(Instant),
     Open,
+    /// Four fingers have it this far in, since they last said so.
+    Held(f32, Instant),
     /// Sent once the windows have landed.
     Closing(Instant, Option<String>),
 }
@@ -250,8 +281,15 @@ struct App {
     /// The pointer made the choice.
     leading: bool,
     grab: Option<Grab>,
-    /// The server has a drawer to drop a window into.
-    drawer: bool,
+    server: model::Server,
+    menu: Option<Menu>,
+    dwell: Option<Dwell>,
+    /// Over the thumbnails too: the layouts' list, the files' ring.
+    over: Option<layer::Layer>,
+    /// The bar as it was as the view opened, and its height.
+    bar: Option<(ID2D1Bitmap, f32)>,
+    bar_height: f32,
+    dark: bool,
     /// Where the row was left by the wheel or the pointer; None: it follows the choice.
     wanted: Option<f32>,
     /// Windows asked to close, and when to show them again if still there.
@@ -305,6 +343,7 @@ impl App {
     /// What the bar's settings say now.
     fn read_settings(&mut self) {
         self.settings = model::settings(&std::fs::read_to_string(&self.dock).unwrap_or_default());
+        self.dark = self.settings.dark.unwrap_or_else(windows_dark);
     }
 
     /// The workspaces as the server has them now.
@@ -315,7 +354,7 @@ impl App {
             .query_ms
             .push(start.elapsed().as_secs_f32() * 1000.0);
         self.keep_cursor = reply.contains("\"--keep-cursor\"");
-        self.drawer = model::has_drawer(&reply);
+        self.server = model::server(&reply);
         let gone: Vec<isize> = self.gone.iter().map(|g| g.0).collect();
         model::spaces(&model::parse(&reply, self.settings.empty, &gone))
     }
@@ -413,10 +452,16 @@ impl App {
         view.chosen = model::step(len, view.chosen, steps);
         self.view = Some(view);
         self.grab = None;
+        self.menu = None;
+        self.dwell = None;
         self.wanted = None;
         self.rest_pointer = None;
         self.leading = false;
         self.reveal_step(true, 0.0);
+        self.bar = None;
+        if !self.render && !self.away && !self.settings.keep_bar {
+            self.shoot_bar();
+        }
         // Its first frame is drawn before it is seen.
         cloak(self.hwnd, true);
         let quiet = if self.away {
@@ -495,6 +540,8 @@ impl App {
             .collect();
         let (scroll, at) = (old.scroll, old.chosen);
         self.drop_grab();
+        self.close_menu();
+        self.end_dwell();
         let Some(mut v) = self.gather(false) else {
             return;
         };
@@ -666,6 +713,9 @@ impl App {
                     self.note_choice("swiped");
                 }
             }
+            Signal::Vertical(dir) => self.swiped_vertically(dir),
+            Signal::Progress(dir, value) => self.swipe_progress(dir, value),
+            Signal::SwipeCancel(dir) => self.swipe_cancel(dir),
             Signal::Cancel => {
                 if std::mem::take(&mut self.held) {
                     self.drop_pending();
@@ -676,6 +726,344 @@ impl App {
                 self.held = false;
                 self.drop_pending();
             }
+        }
+    }
+
+    fn accent(&self) -> D2D1_COLOR_F {
+        match self.settings.accent {
+            Some((r, g, b)) => rgb(r, g, b, 1.0),
+            None => accent(),
+        }
+    }
+
+    /// Whether a swipe that way opens the view; None: swipes are turned off.
+    fn opens(&mut self, dir: isize) -> Option<bool> {
+        self.read_settings();
+        self.settings
+            .swipe
+            .then_some((dir > 0) == self.settings.swipe_down)
+    }
+
+    /// Opening by swipe is ours only where the server keeps the bar out of it.
+    unsafe fn swipe_open(&mut self) -> bool {
+        if self.view.is_some() {
+            return true;
+        }
+        if let Some(reply) = self.ask("query monitors") {
+            self.server = model::server(&reply);
+        }
+        self.server.claim_swipes && self.open(1, 0)
+    }
+
+    unsafe fn swiped_vertically(&mut self, dir: isize) {
+        let Some(opens) = self.opens(dir) else { return };
+        let held = match self.phase {
+            Phase::Held(v, _) => Some(v),
+            _ => None,
+        };
+        if opens {
+            let fresh = self.view.is_none();
+            if self.swipe_open() && (fresh || held.is_some()) {
+                self.glide(true, held.unwrap_or(0.0));
+            }
+        } else if let Some(v) = held {
+            self.glide(false, v);
+        } else if self.shown() {
+            self.send_away(None, None);
+        }
+    }
+
+    unsafe fn swipe_progress(&mut self, dir: isize, value: f32) {
+        let Some(opens) = self.opens(dir) else { return };
+        let held = matches!(self.phase, Phase::Held(..));
+        if opens && !held {
+            // Fingers on an open view change nothing.
+            if self.view.is_some() || !self.swipe_open() {
+                return;
+            }
+        } else if !opens && !self.shown() {
+            return;
+        }
+        let at = if opens { value } else { 1.0 - value };
+        self.close_menu();
+        self.label(false);
+        self.phase = Phase::Held(at, Instant::now());
+        self.last_frame = None;
+    }
+
+    unsafe fn swipe_cancel(&mut self, dir: isize) {
+        let Some(opens) = self.opens(dir) else { return };
+        if let Phase::Held(v, _) = self.phase {
+            self.glide(!opens, v);
+        }
+    }
+
+    /// The glide the rest of the way, from `from` of the way in.
+    fn glide(&mut self, open: bool, from: f32) {
+        let left = if open { 1.0 - from } else { from };
+        let gone = model::time_for(left.clamp(0.0, 1.0)) * GLIDE_MS;
+        let start = Instant::now() - std::time::Duration::from_secs_f32(gone / 1000.0);
+        if open {
+            self.phase = Phase::Opening(start);
+        } else {
+            self.send_away(None, None);
+            self.phase = Phase::Closing(start, None);
+        }
+        self.last_frame = None;
+    }
+
+    /// The layout badge at the right of a card's header.
+    fn badge(&self, frame: Rect, layout: &str) -> Option<Rect> {
+        let s = self.scale;
+        if !self.settings.badge || layout.is_empty() {
+            return None;
+        }
+        let w = (model::layout_name(layout).len() as f32 * 6.5 + 20.0) * s;
+        Some(Rect::new(
+            frame.x + frame.w - w - 6.0 * s,
+            frame.y + 6.0 * s,
+            w,
+            22.0 * s,
+        ))
+    }
+
+    fn badge_at(&self, x: f32, y: f32) -> Option<usize> {
+        let v = self.view.as_ref()?;
+        (0..v.spaces.len()).find(|&i| {
+            let frame = v.cards[i].frame.moved(v.origin.0 - v.scroll, v.origin.1);
+            self.badge(frame, &v.spaces[i].1.layout)
+                .is_some_and(|b| b.has(x, y))
+        })
+    }
+
+    /// Where the list is: under the badge, their right edges together.
+    fn menu_rect(&self, menu: &Menu) -> Option<Rect> {
+        let v = self.view.as_ref()?;
+        let frame = v.cards[menu.space]
+            .frame
+            .moved(v.origin.0 - v.scroll, v.origin.1);
+        let badge = self.badge(frame, &v.spaces[menu.space].1.layout)?;
+        let w = (150.0 * self.scale).max(badge.w);
+        let h = (8.0 + 22.0 * menu.rows.len() as f32) * self.scale;
+        Some(Rect::new((badge.x + badge.w - w).max(0.0), badge.y, w, h))
+    }
+
+    fn row_at(&self, x: f32, y: f32) -> Option<usize> {
+        let menu = self.menu.as_ref()?;
+        let r = self.menu_rect(menu)?;
+        let at = ((y - r.y) / self.scale - 4.0) / 22.0;
+        (r.has(x, y) && at >= 0.0 && (at as usize) < menu.rows.len()).then_some(at as usize)
+    }
+
+    fn open_menu(&mut self, space: usize) {
+        let Some(v) = self.view.as_ref() else { return };
+        let (name, own) = (
+            v.spaces[space].1.name.clone(),
+            v.spaces[space].1.layout.clone(),
+        );
+        let rows = model::layouts(&self.server.cycle, self.settings.every_layout, &own);
+        self.note(&format!("layouts of {name}: {}", rows.len()));
+        self.menu = Some(Menu {
+            space,
+            rows,
+            current: None,
+        });
+        // Letting go of Win over an open list goes nowhere.
+        self.held = false;
+        self.wanted = self.view.as_ref().map(|v| v.scroll);
+        self.show_over();
+    }
+
+    fn close_menu(&mut self) {
+        if self.menu.take().is_some() {
+            self.show_over();
+        }
+    }
+
+    fn pick_layout(&mut self, row: usize) {
+        let Some(menu) = self.menu.take() else { return };
+        self.show_over();
+        let Some(v) = self.view.as_ref() else { return };
+        let command = format!(
+            "command layout {} --workspace {}",
+            menu.rows[row], v.spaces[menu.space].1.name
+        );
+        self.note(&format!("sent: {command}"));
+        let _ = self.ask(&command);
+        unsafe {
+            SetTimer(self.hwnd, TIMER_MOVED, 300, None);
+        }
+    }
+
+    /// What lies over the thumbnails: the list of layouts, or the files' ring.
+    fn show_over(&mut self) {
+        let Some(mut over) = self.over.take() else {
+            return;
+        };
+        let s = self.scale;
+        let at = (self.screen.x + self.away_by(), self.screen.y);
+        let dark = self.dark;
+        let tone = move |d: f32, l: f32, a: f32| {
+            let v = if dark { d } else { l };
+            rgb(v, v, v, a)
+        };
+        let mark = self.accent();
+        let menu = self
+            .menu
+            .as_ref()
+            .and_then(|m| Some((m, self.menu_rect(m)?)));
+        if let Some((menu, r)) = menu {
+            let own = self
+                .view
+                .as_ref()
+                .map(|v| v.spaces[menu.space].1.layout.clone())
+                .unwrap_or_default();
+            let text = &self.text;
+            let _ = unsafe {
+                over.paint(r, at, 1.0, |target, origin| {
+                    let r = r.moved(-origin.0, -origin.1);
+                    let brush = target.CreateSolidColorBrush(&tone(0.17, 0.976, 1.0), None)?;
+                    target.FillRoundedRectangle(&rounded(r, 11.0 * s), &brush);
+                    for (i, name) in menu.rows.iter().enumerate() {
+                        let row = Rect::new(
+                            r.x + 4.0 * s,
+                            r.y + (4.0 + 22.0 * i as f32) * s,
+                            r.w - 8.0 * s,
+                            22.0 * s,
+                        );
+                        if menu.current == Some(i) {
+                            brush.SetColor(&tone(1.0, 0.0, 0.1));
+                            target.FillRoundedRectangle(&rounded(row, 7.0 * s), &brush);
+                        }
+                        brush.SetColor(&if *name == own {
+                            mark
+                        } else {
+                            tone(1.0, 0.11, 0.95)
+                        });
+                        let wide: Vec<u16> = model::layout_name(name).encode_utf16().collect();
+                        let room = Rect::new(row.x + 10.0 * s, row.y + 3.0 * s, row.w, 18.0 * s);
+                        target.DrawText(
+                            &wide,
+                            text,
+                            &d2d(room),
+                            &brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                    Ok(())
+                })
+            };
+        } else if let Some(dwell) = self.dwell.as_ref() {
+            let part = (dwell.since.elapsed().as_secs_f32() * 1000.0 / DWELL_MS).min(1.0);
+            let r = Rect::new(
+                dwell.at.0 - 22.0 * s,
+                dwell.at.1 - 22.0 * s,
+                44.0 * s,
+                44.0 * s,
+            );
+            let factory = &self.factory;
+            let _ = unsafe {
+                over.paint(r, at, 1.0, |target, origin| {
+                    let r = r.moved(-origin.0, -origin.1);
+                    let (cx, cy, rad) = (r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0);
+                    let brush = target.CreateSolidColorBrush(&tone(0.1, 0.95, 0.85), None)?;
+                    target.FillRoundedRectangle(&rounded(r, rad), &brush);
+                    let inner = rad - 7.0 * s;
+                    let point = |turn: f32| {
+                        let a = turn * std::f32::consts::TAU;
+                        D2D_POINT_2F {
+                            x: cx + inner * a.sin(),
+                            y: cy - inner * a.cos(),
+                        }
+                    };
+                    let path = factory.CreatePathGeometry()?;
+                    let sink = path.Open()?;
+                    sink.BeginFigure(point(0.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                    for i in 1..=60 {
+                        sink.AddLine(point(part * i as f32 / 60.0));
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                    brush.SetColor(&mark);
+                    target.DrawGeometry(&path, &brush, 4.0 * s, None);
+                    Ok(())
+                })
+            };
+        } else {
+            unsafe { over.hide() };
+        }
+        self.over = Some(over);
+    }
+
+    fn end_dwell(&mut self) {
+        if self.dwell.take().is_some() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_DWELL);
+            }
+            self.show_over();
+        }
+    }
+
+    /// Files over the view: what they rest on opens.
+    fn files_at(&mut self, x: f32, y: f32) {
+        // Letting go of Win with files in hand goes nowhere.
+        self.held = false;
+        self.close_menu();
+        let item = self.item_at(x, y);
+        let Some(space) = self.card_at(x, y) else {
+            self.end_dwell();
+            return;
+        };
+        if self.dwell.as_ref().is_some_and(|d| d.on == (item, space)) {
+            return;
+        }
+        if let (Some(i), Some(v)) = (item, self.view.as_mut()) {
+            v.chosen = i;
+            self.wanted = Some(v.scroll);
+            self.last_frame = None;
+        }
+        self.note(&format!("files over card {space}, item {item:?}"));
+        self.dwell = Some(Dwell {
+            on: (item, space),
+            at: (x, y),
+            since: Instant::now(),
+        });
+        unsafe {
+            SetTimer(self.hwnd, TIMER_DWELL, 30, None);
+        }
+        self.show_over();
+    }
+
+    fn dwelt(&mut self) {
+        let Some(dwell) = self.dwell.as_ref() else {
+            return;
+        };
+        if dwell.since.elapsed().as_secs_f32() * 1000.0 < DWELL_MS {
+            self.show_over();
+            return;
+        }
+        let (item, space) = dwell.on;
+        self.end_dwell();
+        match item {
+            Some(i) => {
+                if let Some(v) = self.view.as_mut() {
+                    v.chosen = i;
+                }
+                self.leading = true;
+                self.go();
+            }
+            None => self.go_space(space),
+        }
+    }
+
+    fn go_space(&mut self, space: usize) {
+        let name = self.view.as_ref().map(|v| v.spaces[space].1.name.clone());
+        if let Some(name) = name {
+            self.send_away(
+                Some(format!("command focus --workspace {name}")),
+                Some(space),
+            );
         }
     }
 
@@ -748,6 +1136,7 @@ impl App {
                         (self.screen.x + self.away_by(), self.screen.y),
                         self.scale,
                         if seen { 1.0 } else { 0.0 },
+                        self.dark,
                     );
                     let ms = drawing.elapsed().as_secs_f32() * 1000.0;
                     self.timing.labels_ms.push(ms);
@@ -794,7 +1183,64 @@ impl App {
                 bar = height;
             }
         }
-        self.screen = Rect::new(monitor.x, monitor.y + bar, monitor.w, monitor.h - bar - 1.0);
+        self.bar_height = bar;
+        // Over the bar unless it is to stay; its picture slides away.
+        let kept = if self.settings.keep_bar { bar } else { 0.0 };
+        self.screen = Rect::new(
+            monitor.x,
+            monitor.y + kept,
+            monitor.w,
+            monitor.h - kept - 1.0,
+        );
+    }
+
+    unsafe fn shoot_bar(&mut self) {
+        let (w, h) = (self.screen.w as i32, self.bar_height as i32);
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        if h <= 0 || w <= 0 {
+            return;
+        }
+        let from = GetDC(None);
+        let to = CreateCompatibleDC(from);
+        let bitmap = CreateCompatibleBitmap(from, w, h);
+        let old = SelectObject(to, bitmap);
+        let taken = BitBlt(
+            to,
+            0,
+            0,
+            w,
+            h,
+            from,
+            self.screen.x as i32,
+            self.screen.y as i32,
+            SRCCOPY | CAPTUREBLT,
+        );
+        SelectObject(to, old);
+        let picture = || -> Option<ID2D1Bitmap> {
+            taken.ok()?;
+            let copy = self
+                .wic
+                .CreateBitmapFromHBITMAP(bitmap, HPALETTE::default(), WICBitmapIgnoreAlpha)
+                .ok()?;
+            let converter = self.wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &copy,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+            target.CreateBitmapFromWicBitmap(&converter, None).ok()
+        };
+        self.bar = picture().map(|p| (p, h as f32));
+        let _ = DeleteObject(bitmap);
+        let _ = DeleteDC(to);
+        ReleaseDC(None, from);
     }
 
     unsafe fn render_target(&mut self) -> Option<ID2D1RenderTarget> {
@@ -1031,7 +1477,22 @@ impl App {
         let drawing = Instant::now();
         target.BeginDraw();
         target.SetTransform(&Matrix3x2::identity());
-        target.Clear(Some(&rgb(0.06, 0.06, 0.06, 1.0)));
+        let dark = self.dark;
+        let tone = |d: f32, l: f32| if dark { d } else { l };
+        let white = |a: f32| {
+            let v = tone(1.0, 0.0);
+            rgb(v, v, v, a)
+        };
+        let ink = |a: f32| {
+            let v = tone(1.0, 0.11);
+            rgb(v, v, v, a)
+        };
+        let surface = |a: f32| {
+            let v = tone(0.17, 0.976);
+            rgb(v, v, v, a)
+        };
+        let base = tone(0.125, 0.953);
+        target.Clear(Some(&rgb(base, base, base, 1.0)));
         if let Some(picture) = &self.wallpaper {
             let size = picture.GetSize();
             let place = Rect::new(
@@ -1071,10 +1532,10 @@ impl App {
         fill(
             Rect::new(0.0, 0.0, screen_w, screen_h),
             0.0,
-            rgb(0.063, 0.063, 0.063, BACKDROP * p),
+            rgb(base, base, base, self.settings.backdrop * p),
         );
         let chosen = v.list[v.chosen];
-        let accent = accent();
+        let accent = self.accent();
         let span = screen_w * 0.6;
         let drag = self.grab.as_ref().filter(|g| g.dragging);
         let over = drag.and_then(|g| self.drop_at(g.at.0, g.at.1));
@@ -1105,19 +1566,30 @@ impl App {
                 Some(w) if at == chosen.space => {
                     format!("{}  ·  {}", space.name, space.windows[w].title)
                 }
-                _ => format!("{}  ·  {}", space.name, space.layout),
+                _ => space.name.clone(),
             };
+            let badge = self.badge(frame, &space.layout);
+            let badge_w = badge.map_or(0.0, |b| b.w + 6.0 * s);
             write(
                 &title,
                 Rect::new(
                     frame.x + 14.0 * s,
                     frame.y + 9.0 * s,
-                    frame.w - 28.0 * s,
+                    (frame.w - 58.0 * s - badge_w).max(0.0),
                     20.0 * s,
                 ),
                 &self.text,
-                white(0.95 * alpha),
+                ink(0.95 * alpha),
             );
+            if let Some(b) = badge {
+                fill(b, 11.0 * s, white(0.08 * alpha));
+                write(
+                    &model::layout_name(&space.layout),
+                    Rect::new(b.x, b.y + 3.0 * s, b.w, 18.0 * s),
+                    &self.centred,
+                    ink(0.95 * alpha),
+                );
+            }
             let unseen = space
                 .windows
                 .iter()
@@ -1130,13 +1602,13 @@ impl App {
                 write(
                     &format!("+{unseen}"),
                     Rect::new(
-                        frame.x + frame.w - 30.0 * s,
+                        frame.x + frame.w - 30.0 * s - badge_w,
                         frame.y + 9.0 * s,
                         24.0 * s,
                         20.0 * s,
                     ),
                     &self.text,
-                    white(0.8 * alpha),
+                    ink(0.8 * alpha),
                 );
             }
             fill(inner, 11.0 * s, white(0.03 * alpha));
@@ -1170,7 +1642,9 @@ impl App {
                         block = Rect::lerp(real, block, raw);
                     }
                 }
-                let on = chosen.space == at && chosen.window == Some(w);
+                // One of the drawer is marked, chosen or not.
+                let on = (chosen.space == at && chosen.window == Some(w))
+                    || (window.drawer && window.rect.is_some());
                 let small = window.rect.is_none();
                 let carried = drag.filter(|g| g.space == at && g.window == w);
                 if let (Some(g), false, Some(live)) = (carried, small, &v.live[at][w]) {
@@ -1216,7 +1690,7 @@ impl App {
                         if visible.w <= 1.0 || visible.h <= 1.0 {
                             continue;
                         }
-                        fill(visible, 9.0 * s, rgb(0.17, 0.17, 0.17, 0.88 * alpha));
+                        fill(visible, 9.0 * s, surface(0.88 * alpha));
                         let side = (32.0 * s)
                             .min(visible.w - 6.0)
                             .min(visible.h - 6.0)
@@ -1246,25 +1720,47 @@ impl App {
                                     18.0 * s,
                                 ),
                                 &self.centred,
-                                white(0.9 * alpha),
+                                ink(0.9 * alpha),
                             );
                         }
                     }
                 }
             }
         }
-        if drag.is_some() && self.drawer {
+        if let Some((picture, h)) = &self.bar {
+            if p < 1.0 {
+                let place = Rect::new(0.0, -p * h, screen_w, *h);
+                target.DrawBitmap(
+                    picture,
+                    Some(&d2d(place)),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+            }
+        }
+        let from_row = drag.is_some_and(|g| !v.spaces[g.space].1.windows[g.window].drawer);
+        if from_row && self.server.drawer {
             let tray = self.tray(v);
             let on = over == Some(model::Drop::Drawer);
-            fill(tray, 9.0 * s, rgb(0.17, 0.17, 0.17, 0.94));
+            fill(tray, 9.0 * s, surface(0.94));
             let edge = if on { accent } else { white(0.09) };
             line(tray, 9.0 * s, if on { 2.0 * s } else { s }, edge);
             let text = Rect::new(tray.x, tray.y + 13.0 * s, tray.w, 20.0 * s);
-            write("Move to drawer", text, &self.centred, white(0.95));
+            write("Move to drawer", text, &self.centred, ink(0.95));
         }
         if self.render && p >= 1.0 {
             let chips = self.chips(v);
-            let _ = layer::draw(&target, &self.write, &self.text, &chips, (0.0, 0.0), s, 1.0);
+            let _ = layer::draw(
+                &target,
+                &self.write,
+                &self.text,
+                &chips,
+                (0.0, 0.0),
+                s,
+                1.0,
+                dark,
+            );
         }
         let drawn = drawing.elapsed().as_secs_f32() * 1000.0;
         let present = Instant::now();
@@ -1290,6 +1786,8 @@ impl App {
             }
         }
         self.drop_grab();
+        self.close_menu();
+        self.end_dwell();
         self.phase = Phase::Closing(Instant::now(), command);
         self.last_frame = None;
         self.held = false;
@@ -1333,15 +1831,24 @@ impl App {
         if self.view.is_none() {
             return false;
         }
+        if matches!(self.phase, Phase::Held(_, at) if at.elapsed().as_secs() >= STALE_S) {
+            self.send_away(None, None);
+        }
         let now = Instant::now();
         let step = self.last_frame.map_or(0.0, |l| (now - l).as_secs_f32());
-        let since = |start: Instant| (now - start).as_secs_f32() * 1000.0 / GLIDE_MS;
+        let whole = if self.settings.animations {
+            GLIDE_MS
+        } else {
+            1.0
+        };
+        let since = |start: Instant| (now - start).as_secs_f32() * 1000.0 / whole;
         let (raw, gliding, done) = match &self.phase {
             Phase::Opening(start) => {
                 let t = since(*start);
                 (1.0 - model::left(t), t < 1.0, false)
             }
             Phase::Open => (1.0, false, false),
+            Phase::Held(v, _) => (*v, true, false),
             Phase::Closing(start, _) => {
                 let t = since(*start);
                 (model::left(t), t < 1.0, t >= 1.0)
@@ -1413,7 +1920,7 @@ impl App {
 
     fn drop_at(&self, x: f32, y: f32) -> Option<model::Drop> {
         let v = self.view.as_ref()?;
-        if self.drawer && self.tray(v).has(x, y) {
+        if self.server.drawer && self.tray(v).has(x, y) {
             return Some(model::Drop::Drawer);
         }
         self.card_at(x, y).map(model::Drop::Space)
@@ -1486,7 +1993,7 @@ impl App {
     fn drop_window(&mut self, grab: Grab) {
         let to = self.drop_at(grab.at.0, grab.at.1);
         let command = self.view.as_ref().zip(to).and_then(|(v, to)| {
-            let from_drawer = to == model::Drop::Drawer && !self.drawer;
+            let from_drawer = to == model::Drop::Drawer && !self.server.drawer;
             (!from_drawer)
                 .then(|| model::drop_command(&v.spaces, grab.space, grab.window, to))
                 .flatten()
@@ -1549,6 +2056,14 @@ impl App {
                 }
                 return;
             }
+            Event::Timer(TIMER_DWELL) => {
+                self.dwelt();
+                return;
+            }
+            Event::FilesGone => {
+                self.end_dwell();
+                return;
+            }
             _ => {}
         }
         if self.view.is_none() || matches!(self.phase, Phase::Closing(..)) {
@@ -1556,13 +2071,19 @@ impl App {
         }
         match e {
             Event::Key(key) => self.key(key),
-            Event::Down(x, y) => self.press(x, y),
+            Event::Files(x, y) => self.files_at(x, y),
+            Event::Down(x, y) => {
+                if self.menu.is_none() && self.badge_at(x, y).is_none() {
+                    self.press(x, y);
+                }
+            }
             Event::Lost => {
                 if self.grab.take().is_some() {
                     self.last_frame = None;
                 }
             }
             Event::Middle(x, y) => {
+                self.close_menu();
                 if let Some(i) = self.item_at(x, y) {
                     if let Some(v) = self.view.as_mut() {
                         v.chosen = i;
@@ -1572,6 +2093,16 @@ impl App {
                 }
             }
             Event::Move(x, y) => {
+                if self.menu.is_some() {
+                    let row = self.row_at(x, y);
+                    if let Some(menu) = self.menu.as_mut() {
+                        if menu.current != row {
+                            menu.current = row;
+                            self.show_over();
+                        }
+                    }
+                    return;
+                }
                 if self.drag(x, y) {
                     return;
                 }
@@ -1587,6 +2118,19 @@ impl App {
                 }
             }
             Event::Click(x, y) => {
+                if self.menu.is_some() {
+                    match self.row_at(x, y) {
+                        Some(row) => self.pick_layout(row),
+                        None => self.close_menu(),
+                    }
+                    return;
+                }
+                if self.grab.is_none() {
+                    if let Some(space) = self.badge_at(x, y) {
+                        self.open_menu(space);
+                        return;
+                    }
+                }
                 self.drag(x, y);
                 let grab = self.grab.take();
                 if grab.is_some() {
@@ -1605,18 +2149,13 @@ impl App {
                     self.leading = true;
                     self.go();
                 } else if let Some(card) = self.card_at(x, y) {
-                    let name = self.view.as_ref().map(|v| v.spaces[card].1.name.clone());
-                    if let Some(name) = name {
-                        self.send_away(
-                            Some(format!("command focus --workspace {name}")),
-                            Some(card),
-                        );
-                    }
+                    self.go_space(card);
                 } else {
                     self.send_away(None, None);
                 }
             }
             Event::Wheel(steps) => {
+                self.close_menu();
                 // A notch moves the row by one card.
                 let view_w = self.screen.w - 48.0 * self.scale;
                 if let Some(v) = self.view.as_ref() {
@@ -1634,6 +2173,31 @@ impl App {
 
     fn key(&mut self, key: u16) {
         let key = VIRTUAL_KEY(key);
+        if let Some(menu) = self.menu.as_mut() {
+            let len = menu.rows.len() as isize;
+            let step = |from: Option<usize>, by: isize| {
+                let start = if by > 0 { -1 } else { 0 };
+                Some((from.map_or(start, |f| f as isize) + by).rem_euclid(len) as usize)
+            };
+            let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            let mut picked = None;
+            match key {
+                VK_ESCAPE => {
+                    self.close_menu();
+                    return;
+                }
+                VK_DOWN => menu.current = step(menu.current, 1),
+                VK_UP => menu.current = step(menu.current, -1),
+                VK_TAB => menu.current = step(menu.current, if back { -1 } else { 1 }),
+                VK_RETURN | VK_SPACE => picked = menu.current,
+                _ => {}
+            }
+            match picked {
+                Some(row) => self.pick_layout(row),
+                None => self.show_over(),
+            }
+            return;
+        }
         if key == VK_ESCAPE && self.grab.as_ref().is_some_and(|g| g.dragging) {
             self.drop_grab();
             return;
@@ -1841,6 +2405,23 @@ fn connect(url: &str) -> Option<WebSocket<TcpStream>> {
     tungstenite::client(url, stream).ok().map(|(s, _)| s)
 }
 
+/// Windows' own light or dark mode for apps.
+fn windows_dark() -> bool {
+    let (mut value, mut size) = (0u32, 4u32);
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(std::ptr::addr_of_mut!(value).cast()),
+            Some(&mut size),
+        )
+    };
+    read.is_err() || value == 0
+}
+
 /// (private bytes, working set), in MB.
 fn memory() -> (f32, f32) {
     let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
@@ -1976,7 +2557,8 @@ unsafe fn start(
     value: &dyn Fn(&str) -> Option<String>,
     flag: &dyn Fn(&str) -> bool,
 ) -> windows::core::Result<()> {
-    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    // Drag and drop needs OLE, which sets the apartment too.
+    OleInitialize(None)?;
     let instance = GetModuleHandleW(None)?;
     let class = w!("astur_overview_trial");
     let wc = WNDCLASSW {
@@ -2034,6 +2616,8 @@ unsafe fn start(
         let _ = SetWindowTextW(hwnd, w!("astur-overview-away"));
     }
     let labels = layer::Layer::new(hwnd, instance.into(), &factory, "Workspace overview labels");
+    let over = layer::Layer::new(hwnd, instance.into(), &factory, "Workspace overview list");
+    let dropping = files::register(hwnd);
     let mut app = App {
         hwnd,
         url: value("--url").unwrap_or_else(|| "ws://127.0.0.1:6123".into()),
@@ -2056,6 +2640,7 @@ unsafe fn start(
         timing: Timing::default(),
         log: value("--log"),
         layer: labels.ok(),
+        over: over.ok(),
         write,
         away,
         dock,
@@ -2068,12 +2653,20 @@ unsafe fn start(
         pending: None,
         leading: false,
         grab: None,
-        drawer: false,
+        server: model::Server::default(),
+        menu: None,
+        dwell: None,
+        bar: None,
+        bar_height: 0.0,
+        dark: true,
         wanted: None,
         gone: Vec::new(),
         labelled: None,
         generation: 0,
     };
+    if let Err(e) = &dropping {
+        app.note(&format!("files cannot be dragged over the view: {e}"));
+    }
     let keep = flag("--keep");
     if let Some(path) = value("--render") {
         // Nothing on screen, and no focus taken.

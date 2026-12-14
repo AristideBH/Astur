@@ -43,6 +43,7 @@ pub unsafe fn draw(
     origin: (f32, f32),
     scale: f32,
     alpha: f32,
+    dark: bool,
 ) -> windows::core::Result<()> {
     let color = |r: f32, g: f32, b: f32, a: f32| D2D1_COLOR_F {
         r,
@@ -87,7 +88,8 @@ pub unsafe fn draw(
             radiusX: 7.0 * scale,
             radiusY: 7.0 * scale,
         };
-        brush.SetColor(&color(0.08, 0.08, 0.08, 0.82));
+        let tone = if dark { 0.08 } else { 0.97 };
+        brush.SetColor(&color(tone, tone, tone, 0.86));
         target.FillRoundedRectangle(&back, &brush);
         if let Some(icon) = chip.icon {
             let picture = target.CreateBitmapFromWicBitmap(icon, None)?;
@@ -106,7 +108,8 @@ pub unsafe fn draw(
             );
         }
         if let Some(layout) = text {
-            brush.SetColor(&color(1.0, 1.0, 1.0, 0.95));
+            let ink = if dark { 1.0 } else { 0.1 };
+            brush.SetColor(&color(ink, ink, ink, 0.95));
             target.DrawTextLayout(
                 D2D_POINT_2F {
                     x: r.x + side + 2.0 * pad,
@@ -178,6 +181,7 @@ impl Layer {
 
     /// Draw `chips` (in the view's pixels) and show them, at `alpha`. `at`:
     /// where the view's left and top are on the desktop.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn show(
         &mut self,
         write: &IDWriteFactory,
@@ -186,6 +190,7 @@ impl Layer {
         at: (f32, f32),
         scale: f32,
         alpha: f32,
+        dark: bool,
     ) -> windows::core::Result<()> {
         let Some(first) = chips.first() else {
             self.hide();
@@ -198,10 +203,26 @@ impl Layer {
             r = r.max(c.rect.x + c.rect.w);
             b = b.max(c.rect.y + c.rect.h);
         }
-        let (l, t) = (l.floor(), t.floor());
+        self.paint(
+            Rect::new(l, t, r - l, b - t),
+            at,
+            alpha,
+            |target, origin| draw(target, write, format, chips, origin, scale, 1.0, dark),
+        )
+    }
+
+    /// Show what `with` draws in `area` (in the view's pixels), over everything.
+    pub unsafe fn paint(
+        &mut self,
+        area: Rect,
+        at: (f32, f32),
+        alpha: f32,
+        with: impl FnOnce(&ID2D1RenderTarget, (f32, f32)) -> windows::core::Result<()>,
+    ) -> windows::core::Result<()> {
+        let (l, t) = (area.x.floor(), area.y.floor());
         let size = SIZE {
-            cx: (r - l).ceil().max(1.0) as i32,
-            cy: (b - t).ceil().max(1.0) as i32,
+            cx: (area.x + area.w - l).ceil().max(1.0) as i32,
+            cy: (area.y + area.h - t).ceil().max(1.0) as i32,
         };
         if self
             .bitmap
@@ -235,7 +256,7 @@ impl Layer {
         let target: ID2D1RenderTarget = self.target.cast()?;
         target.BeginDraw();
         target.Clear(Some(&D2D1_COLOR_F::default()));
-        draw(&target, write, format, chips, (l, t), scale, 1.0)?;
+        with(&target, (l, t))?;
         target.EndDraw(None, None)?;
         let to = POINT {
             x: (at.0 + l) as i32,
@@ -253,7 +274,15 @@ impl Layer {
             Some(&blend(alpha)),
             ULW_ALPHA,
         )?;
-        let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+        let _ = SetWindowPos(
+            self.hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
         Ok(())
     }
 

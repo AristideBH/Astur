@@ -25,6 +25,10 @@ pub enum Signal {
     Release,
     /// Four fingers left or right: +1 next workspace, -1 previous.
     Swipe(isize),
+    /// Four fingers down (1) or up (-1): done, on the way, or let go short.
+    Vertical(isize),
+    Progress(isize, f32),
+    SwipeCancel(isize),
     Close,
     Cancel,
     /// The server went away: whatever it was holding is let go.
@@ -58,6 +62,21 @@ fn signal(text: &str) -> Option<Signal> {
         "swipe" => Some(Signal::Swipe(data["direction"].as_i64()?.signum() as isize)),
         "close" => Some(Signal::Close),
         "cancel" => Some(Signal::Cancel),
+        "swipe_down" => Some(Signal::Vertical(1)),
+        "swipe_up" => Some(Signal::Vertical(-1)),
+        "swipe_progress" => Some(Signal::Progress(
+            way(data)?,
+            data["progress"].as_f64()?.clamp(0.0, 1.0) as f32,
+        )),
+        "swipe_cancel" => Some(Signal::SwipeCancel(way(data)?)),
+        _ => None,
+    }
+}
+
+fn way(data: &Value) -> Option<isize> {
+    match data["direction"].as_str()? {
+        "down" => Some(1),
+        "up" => Some(-1),
         _ => None,
     }
 }
@@ -161,7 +180,13 @@ mod tests {
             signal(&event(
                 r#"{"eventType":"task_switcher","action":"swipe_down"}"#
             )),
-            None
+            Some(Signal::Vertical(1))
+        );
+        assert_eq!(
+            signal(&event(
+                r#"{"eventType":"task_switcher","action":"swipe_progress","direction":"up","progress":0.5}"#
+            )),
+            Some(Signal::Progress(-1, 0.5))
         );
         assert_eq!(signal(&event(r#"{"eventType":"workspace_updated"}"#)), None);
     }
