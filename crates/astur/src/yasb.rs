@@ -632,6 +632,8 @@ pub(super) enum Switcher {
     /// The layout shortcut with the view up: `next`, `previous` or a name,
     /// for the workspace the view has in hand.
     Layout(&'static str),
+    /// The drawer's shortcut with the view up: the view leaves, then asks.
+    Drawer,
 }
 
 /// A client's view is on screen: Astur's own strip scroll, active border and
@@ -779,6 +781,7 @@ fn switcher_message(key: Switcher) -> Message {
             json!({"eventType": "task_switcher", "action": "swipe_progress",
                 "direction": vertical_name(dir), "progress": f64::from(percent) / 100.0})
         }
+        Switcher::Drawer => json!({"eventType": "task_switcher", "action": "drawer"}),
         Switcher::Layout(layout) => {
             json!({"eventType": "task_switcher", "action": "layout", "layout": layout})
         }

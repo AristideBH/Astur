@@ -1217,6 +1217,8 @@ pub(super) unsafe fn dismiss(mgr: &mut Manager) {
 pub(super) unsafe fn toggle(mgr: &mut Manager) {
     if OPEN.load(Ordering::Relaxed) {
         close(mgr, true);
+    } else if yasb::overview_open() {
+        yasb::switcher_key(yasb::Switcher::Drawer);
     } else {
         open(mgr);
     }
@@ -1545,7 +1547,8 @@ pub(super) unsafe fn put_in(mgr: &mut Manager, h: isize) {
             retile_monitor(mgr, mi);
         }
         let next = mgr.focused().2;
-        if next != 0 {
+        // The keyboard stays with a client's view: Escape still closes it.
+        if next != 0 && !yasb::overview_open() {
             focus_window(next);
         }
     }
