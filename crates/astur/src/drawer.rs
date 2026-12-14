@@ -59,6 +59,8 @@ struct Shown {
     rects: Vec<(isize, RECT)>,
     /// From its place to just off the screen; negative comes from the top.
     travel: i32,
+    /// Where the way out is short, the windows fade over it too.
+    fade: Vec<Faded>,
     dim: u8,
     /// How far out it is drawn, 0 = away, 1 = in place.
     at: f64,
@@ -66,6 +68,48 @@ struct Shown {
     previous: isize,
 }
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+
+/// A window's own opacity, to be given back once it is away or in place.
+#[derive(Clone, Copy)]
+struct Faded {
+    window: isize,
+    alpha: u8,
+    /// It was not layered: the style goes again.
+    added: bool,
+}
+
+/// None for a window that draws its own transparency: it is left as it is.
+unsafe fn faded(h: isize) -> Option<Faded> {
+    let hwnd = hwnd_from(h);
+    let added = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0;
+    let (mut alpha, mut flags) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    if !added {
+        GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).ok()?;
+        if flags.0 & LWA_ALPHA.0 == 0 {
+            return None;
+        }
+    }
+    Some(Faded {
+        window: h,
+        alpha,
+        added,
+    })
+}
+
+/// `share` of the window's own opacity; 1 puts it back as it was.
+unsafe fn fade_to(f: Faded, share: f64) {
+    let hwnd = hwnd_from(f.window);
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let whole = share >= 1.0;
+    if f.added && !whole && ex & WS_EX_LAYERED.0 == 0 {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as i32);
+    }
+    let alpha = (f64::from(f.alpha) * share.clamp(0.0, 1.0)).round() as u8;
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    if f.added && whole && ex & WS_EX_LAYERED.0 != 0 {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as i32);
+    }
+}
 
 /// What the drawer keeps between two openings, as a workspace does. Lives in
 /// the Manager.
@@ -634,6 +678,11 @@ unsafe fn place(shown: &Shown, at: f64, park: bool) {
     }
     SUPPRESS.store(false, Ordering::Relaxed);
     let fade = at.clamp(0.0, 1.0);
+    for &f in &shown.fade {
+        if is_member(f.window) {
+            fade_to(f, fade);
+        }
+    }
     let alpha = (f64::from(shown.dim) * fade).round() as u8;
     // Blurred, the picture is darkened already and the window only fades.
     // The row under the edge window is darkened like the picture.
@@ -924,6 +973,13 @@ unsafe fn prepare(mgr: &mut Manager) -> bool {
     }
     collect(mgr);
     let previous = mgr.focused().2;
+    // A file in hand: the screen it is over, whatever has the focus.
+    let carried = (vk_down(VK_LBUTTON) || vk_down(VK_RBUTTON))
+        && !ANY_DRAG.load(Ordering::Relaxed)
+        && NATIVE_DRAG.load(Ordering::Relaxed) == 0;
+    if let Some(under) = carried.then(|| mgr.mon_by_hmon(cursor_hmon())).flatten() {
+        mgr.focused_mon = under;
+    }
     let mi = mgr.focused_mon.min(mgr.monitors.len() - 1);
     let wi = mgr.monitors[mi].active;
     let list: Vec<isize> = members()
@@ -977,6 +1033,11 @@ unsafe fn prepare(mgr: &mut Manager) -> bool {
         others,
         strip: config::is_strip(layout_name(mgr)),
         travel,
+        fade: if beyond {
+            rects.iter().filter_map(|&(h, _)| faded(h)).collect()
+        } else {
+            Vec::new()
+        },
         dim: (mgr.cfg.drawer_dim.clamp(0, 90) * 255 / 100) as u8,
         rects,
         at: 0.0,
@@ -1068,6 +1129,9 @@ unsafe fn gone(mgr: &mut Manager, restore_focus: bool) {
         if is_member(h) {
             put_away(h);
         }
+    }
+    for &f in &shown.fade {
+        fade_to(f, 1.0);
     }
     let _ = ShowWindow(hwnd_from(DIM.load(Ordering::Relaxed)), SW_HIDE);
     let _ = ShowWindow(hwnd_from(DIM_EDGE.load(Ordering::Relaxed)), SW_HIDE);
