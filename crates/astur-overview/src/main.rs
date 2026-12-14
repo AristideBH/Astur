@@ -7,6 +7,7 @@
 //! on exit) or Ctrl+Alt+O opens; Delete or Win+Q closes the window chosen
 //! The pointer: click goes, middle click closes, a window dragged onto another
 //! card (or "Move to drawer") moves there, the wheel scrolls the row.
+//! `--held <x>,<y>` as if files were held there as it opens, for tests
 //! `--dock <file>` the bar's settings  `--away` off screen, takes no focus, for tests
 //! `--url ws://…`  another server    `--fake-server <port>`  test windows
 //! `--bench <n>`   n openings, timings to `--out <file>`
@@ -68,7 +69,7 @@ const TIMER_RETURN: usize = 2;
 const TIMER_MOVED: usize = 3;
 const TIMER_DWELL: usize = 4;
 /// Files resting this long on a window or a card open it.
-const DWELL_MS: f32 = 600.0;
+const DWELL_MS: f32 = 800.0;
 /// A swipe that says nothing more for this long closes the view.
 const STALE_S: u64 = 5;
 /// How far off the desktop `--away` puts the view.
@@ -307,6 +308,10 @@ struct App {
     /// The badge the button is held on; `Err`: its list is already open.
     badge_held: Option<Result<usize, ()>>,
     dwell: Option<Dwell>,
+    /// The zone under a held button as the view opened.
+    blocked: Option<model::Zone>,
+    /// `--held`: stands for the pointer and its button.
+    held_at: Option<(f32, f32)>,
     /// Over the thumbnails too: the layouts' list, the files' ring.
     over: Option<layer::Layer>,
     /// The bar as it was as the view opened, and its height.
@@ -498,6 +503,8 @@ impl App {
         if (self.bar_wanted || (!self.render && !self.away)) && !self.settings.keep_bar {
             self.shoot_bar();
         }
+        // Opened under files in hand: where they are does not count yet.
+        self.blocked = self.held_pointer().and_then(|(x, y)| self.zone_at(x, y));
         // Its first frame is drawn before it is seen.
         cloak(self.hwnd, true);
         let quiet = if self.away {
@@ -1092,13 +1099,38 @@ impl App {
         }
     }
 
+    /// Where the pointer is in the view while a button is held.
+    fn held_pointer(&self) -> Option<(f32, f32)> {
+        if self.held_at.is_some() {
+            return self.held_at;
+        }
+        if self.away {
+            return None;
+        }
+        let mut p = POINT::default();
+        unsafe {
+            let down = |key: VIRTUAL_KEY| GetAsyncKeyState(i32::from(key.0)) < 0;
+            // Either button: they may be swapped.
+            if !(down(VK_LBUTTON) || down(VK_RBUTTON)) || GetCursorPos(&mut p).is_err() {
+                return None;
+            }
+        }
+        Some((p.x as f32 - self.screen.x, p.y as f32 - self.screen.y))
+    }
+
+    fn zone_at(&self, x: f32, y: f32) -> Option<model::Zone> {
+        let card = self.card_at(x, y)?;
+        Some((self.item_at(x, y), card))
+    }
+
     /// Files over the view: what they rest on opens.
     fn files_at(&mut self, x: f32, y: f32) {
         // Letting go of Win with files in hand goes nowhere.
         self.held = false;
         self.close_menu();
-        let item = self.item_at(x, y);
-        let Some(space) = self.card_at(x, y) else {
+        let zone = self.zone_at(x, y);
+        let armed = model::arms(&mut self.blocked, zone);
+        let Some((item, space)) = zone.filter(|_| armed) else {
             self.end_dwell();
             return;
         };
@@ -2390,6 +2422,7 @@ impl App {
                 return;
             }
             Event::FilesGone => {
+                self.blocked = None;
                 self.end_dwell();
                 return;
             }
@@ -3124,6 +3157,11 @@ unsafe fn start(
         menu: None,
         badge_held: None,
         dwell: None,
+        blocked: None,
+        held_at: value("--held").and_then(|at| {
+            let (x, y) = at.split_once(',')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        }),
         bar: None,
         bar_height: 0.0,
         dark: true,

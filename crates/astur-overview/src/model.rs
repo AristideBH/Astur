@@ -611,6 +611,19 @@ pub fn plan(pointed: Option<f32>, led: bool, chosen: Option<f32>, now: f32) -> f
     }
 }
 
+/// What files can rest on: the item under them, if any, and its card.
+pub type Zone = (Option<usize>, usize);
+
+/// Whether the zone under files may start its wait. `blocked`: the one that was
+/// under the pointer as the view opened, until it has been left once.
+pub fn arms(blocked: &mut Option<Zone>, zone: Option<Zone>) -> bool {
+    if zone.is_some() && *blocked == zone {
+        return false;
+    }
+    *blocked = None;
+    zone.is_some()
+}
+
 /// What is left of the way `t` (0..1) along, on the bar's spring: past the end
 /// by a share of the way, then back.
 pub fn left(t: f32) -> f32 {
@@ -783,6 +796,18 @@ mod tests {
         assert_eq!(next_layout(&list, "dwindle"), Some("scrolling"));
         assert_eq!(next_layout(&list, "grid"), Some("scrolling"));
         assert_eq!(next_layout(&[], "grid"), None);
+    }
+
+    #[test]
+    fn the_zone_the_view_opened_under_waits_until_it_has_been_left() {
+        let (a, b) = (Some((Some(1), 0)), Some((None, 1)));
+        let mut blocked = a;
+        assert!(!arms(&mut blocked, a) && !arms(&mut blocked, a));
+        assert!(arms(&mut blocked, b) && arms(&mut blocked, a));
+        // Left for no zone at all counts too.
+        let mut blocked = a;
+        assert!(!arms(&mut blocked, None));
+        assert!(arms(&mut blocked, a));
     }
 
     #[test]
