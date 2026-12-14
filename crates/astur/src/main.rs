@@ -11197,14 +11197,112 @@ fn glide_still(old: &RECT, new: &RECT) -> bool {
         && (old.bottom - new.bottom).abs() <= GLIDE_STILL_PX
 }
 
-/// Reach (logical px) of the shadow the motion draws past an item's frame.
-/// The damage box grows by this much (cut tighter, a moved window's shadow
-/// would be cut at the overlay's edge).
-const GLIDE_SHADOW_PX: i32 = 32;
+/// Reach (logical px) of the shadow the motion draws past an item's frame, at
+/// most (below it). The damage box grows by this much (cut tighter, a moved
+/// window's shadow would be cut at the overlay's edge).
+const GLIDE_SHADOW_PX: i32 = 64;
 
-/// Opacity of the drawn shadow right at an item's edge; it eases to nothing
-/// at GLIDE_SHADOW_PX. Close to a Windows 11 window shadow, not measured.
-const SHADOW_ALPHA: f64 = 80.0;
+/// The DWM shadow of a Windows 11 window, measured over white on build 26300
+/// at 175%: (physical px out from the frame, opacity 0..255) per side. It is
+/// longer below than above, and stronger on the active window.
+struct ShadowLook {
+    top: &'static [(f64, f64)],
+    side: &'static [(f64, f64)],
+    bottom: &'static [(f64, f64)],
+    /// Where two sides meet in full: the opacity just inside the frame.
+    full: f64,
+}
+
+/// The dpi the tables were measured at.
+const SHADOW_DPI: f64 = 168.0;
+
+const SHADOW_ACTIVE: ShadowLook = ShadowLook {
+    top: &[
+        (0.0, 27.0),
+        (2.0, 26.0),
+        (4.0, 23.0),
+        (8.0, 19.0),
+        (12.0, 16.0),
+        (16.0, 13.0),
+        (24.0, 8.0),
+        (32.0, 4.0),
+        (40.0, 2.0),
+        (56.0, 0.0),
+    ],
+    side: &[
+        (0.0, 40.0),
+        (2.0, 39.0),
+        (4.0, 38.0),
+        (8.0, 33.0),
+        (12.0, 28.0),
+        (16.0, 24.0),
+        (24.0, 17.0),
+        (32.0, 11.0),
+        (40.0, 8.0),
+        (48.0, 4.0),
+        (64.0, 0.0),
+    ],
+    bottom: &[
+        (0.0, 76.0),
+        (2.0, 75.0),
+        (4.0, 74.0),
+        (8.0, 72.0),
+        (12.0, 68.0),
+        (16.0, 64.0),
+        (24.0, 57.0),
+        (32.0, 51.0),
+        (40.0, 44.0),
+        (48.0, 37.0),
+        (56.0, 31.0),
+        (64.0, 25.0),
+        (80.0, 16.0),
+        (96.0, 8.0),
+        (112.0, 0.0),
+    ],
+    full: 78.0,
+};
+
+const SHADOW_INACTIVE: ShadowLook = ShadowLook {
+    top: &[
+        (0.0, 16.0),
+        (2.0, 16.0),
+        (4.0, 13.0),
+        (8.0, 10.0),
+        (12.0, 6.0),
+        (16.0, 3.0),
+        (24.0, 0.0),
+    ],
+    side: &[
+        (0.0, 28.0),
+        (2.0, 27.0),
+        (4.0, 24.0),
+        (8.0, 19.0),
+        (12.0, 15.0),
+        (16.0, 11.0),
+        (24.0, 7.0),
+        (32.0, 4.0),
+        (48.0, 2.0),
+        (64.0, 0.0),
+    ],
+    bottom: &[
+        (0.0, 56.0),
+        (2.0, 54.0),
+        (4.0, 52.0),
+        (8.0, 48.0),
+        (12.0, 44.0),
+        (16.0, 41.0),
+        (24.0, 35.0),
+        (32.0, 31.0),
+        (40.0, 28.0),
+        (48.0, 24.0),
+        (56.0, 21.0),
+        (64.0, 17.0),
+        (80.0, 11.0),
+        (96.0, 5.0),
+        (112.0, 0.0),
+    ],
+    full: 58.0,
+};
 
 /// Damage covering at least this share (percent) of the work area animates
 /// the whole work area: a near-full box saves nothing, and the full path has
@@ -11607,53 +11705,146 @@ fn motion_alphas(
     (a0 != 0 || a1 != 0).then_some((a0, a1))
 }
 
-/// Shadow opacity `d` px out from an item's edge for reach `r`: SHADOW_ALPHA
-/// at the edge, easing (quadratic) to 0 at `r`.
-fn shadow_alpha(d: f64, r: i32) -> u8 {
-    if r <= 0 || d >= r as f64 {
-        return 0;
+/// A measured side `d` physical px (at SHADOW_DPI) out from the frame; inside
+/// it (negative) it mirrors up to `full`, as a blurred edge does.
+fn shadow_side(table: &[(f64, f64)], full: f64, d: f64) -> f64 {
+    let at = |d: f64| {
+        let mut last = table[0];
+        for &(x, v) in table {
+            if d <= x {
+                let span = x - last.0;
+                return if span > 0.0 {
+                    last.1 + (v - last.1) * (d - last.0) / span
+                } else {
+                    v
+                };
+            }
+            last = (x, v);
+        }
+        0.0
+    };
+    if d >= 0.0 {
+        at(d)
+    } else {
+        (2.0 * at(0.0) - at(-d)).min(full)
     }
-    let u = 1.0 - d.max(0.0) / r as f64;
-    (SHADOW_ALPHA * u * u).round() as u8
 }
 
-/// The shadow 9-slice for reach `r`: (2r+1)^2 premultiplied ARGB pixels
-/// (black, so only the alpha byte is set), row-major top-down. Each pixel's
-/// alpha falls off with its distance from the centre pixel: the corners come
-/// out round, the 1 px centre row and column are the edges' profile.
-fn shadow_pixels(r: i32) -> Vec<u32> {
-    let n = 2 * r + 1;
-    (0..n * n)
+/// The 9-slice's measures in px: how far the shadow reaches out on each side,
+/// and how far in (under the round corners).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShadowBox {
+    side: i32,
+    top: i32,
+    bottom: i32,
+    inner: i32,
+}
+
+impl ShadowBox {
+    fn new(look: &ShadowLook, dpi: u32) -> ShadowBox {
+        let px = |t: &[(f64, f64)]| (t[t.len() - 1].0 * f64::from(dpi) / SHADOW_DPI).ceil() as i32;
+        ShadowBox {
+            side: px(look.side),
+            top: px(look.top),
+            bottom: px(look.bottom),
+            inner: (f64::from(WINDOW_RADIUS_PX) * f64::from(dpi) / 96.0).round() as i32,
+        }
+    }
+
+    fn width(&self) -> i32 {
+        2 * (self.side + self.inner) + 1
+    }
+
+    fn height(&self) -> i32 {
+        self.top + self.bottom + 2 * self.inner + 1
+    }
+}
+
+/// The shadow 9-slice: premultiplied ARGB pixels (black, so only the alpha
+/// byte is set), row-major top-down. It holds the corners with what a round
+/// corner leaves bare inside the frame, and a 1 px middle row and column that
+/// are the edges' profile.
+fn shadow_pixels(look: &ShadowLook, b: ShadowBox, dpi: u32) -> Vec<u32> {
+    let phys = SHADOW_DPI / f64::from(dpi.max(1));
+    // Signed distance out from the nearer edge along one axis.
+    let out = |i: i32, near: i32| {
+        let mid = near + b.inner;
+        if i < mid {
+            f64::from(near - i) - 0.5
+        } else if i == mid {
+            -f64::from(b.inner + near)
+        } else {
+            f64::from(i - mid - 1 - b.inner) + 0.5
+        }
+    };
+    let (w, h) = (b.width(), b.height());
+    (0..w * h)
         .map(|i| {
-            let (x, y) = (i % n - r, i / n - r);
-            let d = ((x * x + y * y) as f64).sqrt();
-            (shadow_alpha(d, r) as u32) << 24
+            let (x, y) = (i % w, i / w);
+            let fx = shadow_side(look.side, look.full, out(x, b.side) * phys);
+            let table = if y <= b.top + b.inner {
+                look.top
+            } else {
+                look.bottom
+            };
+            let fy = shadow_side(table, look.full, out(y, b.top) * phys);
+            let a = (fx * fy / look.full).round().clamp(0.0, 255.0) as u32;
+            a << 24
         })
         .collect()
 }
 
-/// Where the shadow's eight pieces go around `rc` (overlay coordinates) for
-/// reach `r`, as (destination, source) pairs, the source inside the
-/// (2r+1)-square 9-slice: the corners 1:1, the edges stretched along `rc`
-/// from the 1 px centre row / column. No centre: the item covers it.
-fn shadow_slices(rc: RECT, r: i32) -> [(RECT, RECT); 8] {
+/// Where the shadow's eight pieces go around `rc` (overlay coordinates), as
+/// (destination, source) pairs: the corners 1:1, each reaching `inner` px into
+/// the frame, the edges stretched along `rc` from the middle row / column. No
+/// centre: the item covers it.
+fn shadow_slices(rc: RECT, b: ShadowBox) -> [(RECT, RECT); 8] {
     let at = |x: i32, y: i32, w: i32, h: i32| RECT {
         left: x,
         top: y,
         right: x + w,
         bottom: y + h,
     };
-    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-    let far = r + 1; // where the right/bottom pieces start in the source
+    let ShadowBox {
+        side,
+        top,
+        bottom,
+        inner: r,
+    } = b;
+    let (w, h) = (rc.right - rc.left - 2 * r, rc.bottom - rc.top - 2 * r);
+    let (cw, ch_top, ch_bottom) = (side + r, top + r, bottom + r);
+    let (mid_x, mid_y) = (side + r, top + r);
+    let (far_x, far_y) = (mid_x + 1, mid_y + 1);
     [
-        (at(rc.left - r, rc.top - r, r, r), at(0, 0, r, r)),
-        (at(rc.right, rc.top - r, r, r), at(far, 0, r, r)),
-        (at(rc.left - r, rc.bottom, r, r), at(0, far, r, r)),
-        (at(rc.right, rc.bottom, r, r), at(far, far, r, r)),
-        (at(rc.left, rc.top - r, w, r), at(r, 0, 1, r)),
-        (at(rc.left, rc.bottom, w, r), at(r, far, 1, r)),
-        (at(rc.left - r, rc.top, r, h), at(0, r, r, 1)),
-        (at(rc.right, rc.top, r, h), at(far, r, r, 1)),
+        (
+            at(rc.left - side, rc.top - top, cw, ch_top),
+            at(0, 0, cw, ch_top),
+        ),
+        (
+            at(rc.right - r, rc.top - top, cw, ch_top),
+            at(far_x, 0, cw, ch_top),
+        ),
+        (
+            at(rc.left - side, rc.bottom - r, cw, ch_bottom),
+            at(0, far_y, cw, ch_bottom),
+        ),
+        (
+            at(rc.right - r, rc.bottom - r, cw, ch_bottom),
+            at(far_x, far_y, cw, ch_bottom),
+        ),
+        (at(rc.left + r, rc.top - top, w, top), at(mid_x, 0, 1, top)),
+        (
+            at(rc.left + r, rc.bottom, w, bottom),
+            at(mid_x, far_y + r, 1, bottom),
+        ),
+        (
+            at(rc.left - side, rc.top + r, side, h),
+            at(0, mid_y, side, 1),
+        ),
+        (
+            at(rc.right, rc.top + r, side, h),
+            at(far_x + r, mid_y, side, 1),
+        ),
     ]
 }
 
@@ -12081,28 +12272,39 @@ impl LiveItem {
 
 /// The soft shadow drawn under every item but a tab bar (which has none):
 /// thumbnails carry no DWM shadow, and without one the reveal would pop
-/// shadows in. One premultiplied ARGB 9-slice per motion (shadow_pixels),
-/// selected into its own DC. Glide worker only; freed with the motion.
+/// shadows in. One premultiplied ARGB 9-slice per look (shadow_pixels), each
+/// selected into its own DC. Glide and slide workers only; freed with the
+/// motion.
 struct Shadow {
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    r: i32,
+    /// Inactive, then active.
+    looks: [(HDC, HBITMAP, HGDIOBJ, ShadowBox); 2],
 }
 
 impl Shadow {
-    /// The 9-slice for reach `r` px, from a DIB section (AlphaBlend's
+    /// The 9-slices for a monitor's dpi, from DIB sections (AlphaBlend's
     /// per-pixel alpha wants 32 bpp). None on a GDI failure: no shadows.
-    unsafe fn new(like: HDC, r: i32) -> Option<Shadow> {
-        if r <= 0 {
+    unsafe fn new(like: HDC, dpi: u32) -> Option<Shadow> {
+        let inactive = Self::slice(like, &SHADOW_INACTIVE, dpi)?;
+        let Some(active) = Self::slice(like, &SHADOW_ACTIVE, dpi) else {
+            Self::drop_slice(inactive);
             return None;
-        }
-        let n = 2 * r + 1;
+        };
+        Some(Shadow {
+            looks: [inactive, active],
+        })
+    }
+
+    unsafe fn slice(
+        like: HDC,
+        look: &ShadowLook,
+        dpi: u32,
+    ) -> Option<(HDC, HBITMAP, HGDIOBJ, ShadowBox)> {
+        let b = ShadowBox::new(look, dpi);
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: n,
-                biHeight: -n, // top-down, as shadow_pixels lays it out
+                biWidth: b.width(),
+                biHeight: -b.height(), // top-down, as shadow_pixels lays it out
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -12118,17 +12320,17 @@ impl Shadow {
             return None;
         }
         // Written before any GDI call touches the bitmap, so no GdiFlush.
-        let px = shadow_pixels(r);
+        let px = shadow_pixels(look, b, dpi);
         core::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
         let dc = CreateCompatibleDC(like);
         let old = SelectObject(dc, HGDIOBJ(bmp.0));
-        Some(Shadow { dc, bmp, old, r })
+        Some((dc, bmp, old, b))
     }
 
-    /// Blend the shadow around `rc` (overlay coordinates) into `dst`, scaled
-    /// by `alpha` (a fading item's shadow fades with it). Pieces outside the
-    /// `w` x `h` buffer are skipped.
-    unsafe fn draw(&self, dst: HDC, rc: RECT, alpha: u8, w: i32, h: i32) {
+    /// Blend the shadow around `rc` (overlay coordinates) into `dst`, the
+    /// `active` window's or another's, scaled by `alpha` (a fading item's
+    /// shadow fades with it). Pieces outside the `w` x `h` buffer are skipped.
+    unsafe fn draw(&self, dst: HDC, rc: RECT, active: bool, alpha: u8, w: i32, h: i32) {
         // BlendOp 0 == AC_SRC_OVER; AlphaFormat 1 == AC_SRC_ALPHA (per-pixel,
         // premultiplied), times SourceConstantAlpha.
         let blend = BLENDFUNCTION {
@@ -12137,7 +12339,8 @@ impl Shadow {
             SourceConstantAlpha: alpha,
             AlphaFormat: 1,
         };
-        for (d, s) in shadow_slices(rc, self.r) {
+        let (dc, _, _, b) = self.looks[usize::from(active)];
+        for (d, s) in shadow_slices(rc, b) {
             let (dw, dh) = (d.right - d.left, d.bottom - d.top);
             if dw <= 0 || dh <= 0 || d.right <= 0 || d.bottom <= 0 || d.left >= w || d.top >= h {
                 continue;
@@ -12148,7 +12351,7 @@ impl Shadow {
                 d.top,
                 dw,
                 dh,
-                self.dc,
+                dc,
                 s.left,
                 s.top,
                 s.right - s.left,
@@ -12158,27 +12361,14 @@ impl Shadow {
         }
     }
 
-    /// The shadow at an item's edge, in the four `side` px squares inside
-    /// `rc`: what a round corner leaves bare.
-    unsafe fn under_corners(&self, dst: HDC, rc: RECT, side: i32) {
-        let blend = BLENDFUNCTION {
-            BlendOp: 0,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: 1,
-        };
-        for x in [rc.left, rc.right - side] {
-            for y in [rc.top, rc.bottom - side] {
-                // The 9-slice's centre is the edge's own opacity.
-                let _ = AlphaBlend(dst, x, y, side, side, self.dc, self.r, self.r, 1, 1, blend);
-            }
-        }
+    unsafe fn drop_slice((dc, bmp, old, _): (HDC, HBITMAP, HGDIOBJ, ShadowBox)) {
+        SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
     }
 
     unsafe fn free(self) {
-        SelectObject(self.dc, self.old);
-        let _ = DeleteDC(self.dc);
-        let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+        self.looks.into_iter().for_each(|l| Self::drop_slice(l));
     }
 }
 
@@ -12424,7 +12614,7 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
     let wpdc = CreateCompatibleDC(odc); // wallpaper backdrop
     let ob = SelectObject(backdc, HGDIOBJ(back.0));
     let owp = SelectObject(wpdc, HGDIOBJ(wp as *mut c_void));
-    let shadow = Shadow::new(odc, dpi_px(GLIDE_SHADOW_PX, req.dpi));
+    let shadow = Shadow::new(odc, req.dpi);
     // Cold snapshots are selected here one at a time, only while drawn.
     let snapdc = CreateCompatibleDC(odc);
     // Stacked as the screen is (thumbnails stack in registration order),
@@ -12448,10 +12638,17 @@ unsafe fn run_window_glide(mut req: GlideReq, wpc: &mut WpCache) {
         for it in items.iter().filter(|it| it.live() && it.opacity() > 0) {
             let rc = rect_offset(it.at, -origin.0, -origin.1);
             if let Some(s) = shadow.as_ref().filter(|_| it.seg.role != MotionRole::Bar) {
-                s.draw(backdc, rc, it.opacity(), w, h);
+                let active = it.seg.role == MotionRole::Focus;
+                s.draw(backdc, rc, active, it.opacity(), w, h);
             }
             if let Some(c) = &it.snap {
+                // A snapshot is square: cut it to the window's round corners.
+                let d = 2 * dpi_px(WINDOW_RADIUS_PX, req.dpi);
+                let round = CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, d, d);
+                let _ = SelectClipRgn(backdc, round);
                 cold_draw(backdc, snapdc, c, rc, it.opacity());
+                let _ = SelectClipRgn(backdc, None);
+                let _ = DeleteObject(HGDIOBJ(round.0));
             }
         }
     };
@@ -13399,7 +13596,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
     // Windows moving over a wallpaper keep their shadow and round corners.
     let dpi = GetDpiForWindow(overlay).max(96);
     let shadow = if walls.is_some() || wp != 0 {
-        Shadow::new(odc, dpi_px(GLIDE_SHADOW_PX, dpi))
+        Shadow::new(odc, dpi)
     } else {
         None
     };
@@ -13413,8 +13610,7 @@ unsafe fn run_transition(req: SlideReq, wpc: &mut WpCache) {
         .collect();
     let shade = |r: RECT| {
         if let Some(s) = shadow.as_ref().filter(|_| r.right - r.left < w) {
-            s.draw(backdc, r, 255, w, h);
-            s.under_corners(backdc, r, radius);
+            s.draw(backdc, r, false, 255, w, h);
         }
     };
     let windows = |rects: &[RECT], dc: HDC, at: i32| {
@@ -30099,33 +30295,45 @@ mod tests {
 
     #[test]
     fn shadow_nine_slice_fades_out_and_frames_the_item() {
-        let r = 4;
-        assert_eq!(shadow_alpha(0.0, r), SHADOW_ALPHA as u8);
-        assert_eq!(shadow_alpha(4.0, r), 0);
-        assert_eq!(shadow_alpha(9.0, r), 0);
-        assert_eq!(shadow_alpha(1.0, 0), 0);
-        assert!(shadow_alpha(1.0, r) > shadow_alpha(2.0, r));
-        let px = shadow_pixels(r);
-        let n = (2 * r + 1) as usize;
-        assert_eq!(px.len(), n * n);
-        // Premultiplied black: only alpha. Peak at the centre, none in the
-        // far corners (distance r*sqrt(2) > r).
-        assert!(px.iter().all(|p| p & 0x00FF_FFFF == 0));
-        assert_eq!(px[n * (r as usize) + r as usize] >> 24, SHADOW_ALPHA as u32);
-        assert_eq!(px[0], 0);
-        assert_eq!(px[n * n - 1], 0);
-        // The pieces hug the item: corners outside its corners, edges along
-        // its sides; every source inside the (2r+1)-square bitmap.
-        let item_rc = rc(10, 20, 110, 70);
-        let s = shadow_slices(item_rc, r);
-        assert_eq!(s[0].0, rc(6, 16, 10, 20));
-        assert_eq!(s[3].0, rc(110, 70, 114, 74));
-        assert_eq!(s[4].0, rc(10, 16, 110, 20));
-        assert_eq!(s[7].0, rc(110, 20, 114, 70));
-        let side = 2 * r + 1;
-        for (_, src) in s {
-            assert!(src.left >= 0 && src.top >= 0 && src.right <= side && src.bottom <= side);
-            assert!(src.right > src.left && src.bottom > src.top);
+        let look = &SHADOW_ACTIVE;
+        // Out it fades to nothing, in it rises to the full shade.
+        assert_eq!(shadow_side(look.bottom, look.full, 0.0), 76.0);
+        assert_eq!(shadow_side(look.bottom, look.full, 500.0), 0.0);
+        assert_eq!(
+            shadow_side(look.side, look.full, -500.0),
+            look.full.min(80.0)
+        );
+        assert!(shadow_side(look.side, look.full, 4.0) > shadow_side(look.side, look.full, 8.0));
+        let b = ShadowBox::new(look, 168);
+        assert_eq!((b.side, b.top, b.bottom, b.inner), (64, 56, 112, 28));
+        assert!(
+            b.bottom <= dpi_px(GLIDE_SHADOW_PX, 168),
+            "the damage box holds it"
+        );
+        let px = shadow_pixels(look, b, 168);
+        assert_eq!(px.len(), (b.width() * b.height()) as usize);
+        assert!(
+            px.iter().all(|p| p & 0x00ff_ffff == 0),
+            "premultiplied black"
+        );
+        let at = |x: i32, y: i32| px[(y * b.width() + x) as usize] >> 24;
+        // Under a round corner the shadow goes on, never weaker than outside.
+        assert!(at(b.side + 2, b.height() / 2) >= at(b.side - 2, b.height() / 2));
+        assert_eq!(at(0, 0), 0);
+        let rc = RECT {
+            left: 200,
+            top: 200,
+            right: 600,
+            bottom: 500,
+        };
+        let s = shadow_slices(rc, b);
+        // The corners reach `inner` px into the frame, with the edges between.
+        assert_eq!((s[0].0.right, s[0].0.bottom), (228, 228));
+        assert_eq!((s[3].0.left, s[3].0.top), (572, 472));
+        assert_eq!((s[5].0.top, s[5].0.bottom), (500, 612));
+        for (d, src) in s {
+            assert!(src.right <= b.width() && src.bottom <= b.height());
+            assert!(d.right > d.left && d.bottom > d.top);
         }
     }
 
