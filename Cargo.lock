@@ -226,6 +226,15 @@ name = "astur-config"
 version = "3.0.0"
 
 [[package]]
+name = "astur-overview"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tungstenite",
+ "windows",
+]
+
+[[package]]
 name = "astur-settings"
 version = "3.0.0"
 dependencies = [

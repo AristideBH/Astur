@@ -1,0 +1,1432 @@
+//! Throwaway trial: the bar's full screen workspace overview in Rust, to
+//! compare with the QML one. A program of its own; Astur is only asked what is
+//! on which workspace, and told where to go.
+//!
+//! `astur-overview`            opens once, exits when closed
+//! `astur-overview --resident` stays, Ctrl+Alt+O opens
+//! `--url ws://…`  another server    `--fake-server <port>`  test windows
+//! `--bench <n>`   n openings, timings to `--out <file>`
+//! `--shot <file>` a picture of the view `--at <ms>` after opening, then exits
+//! `--render <png>` draws the view off screen (`--at <percent>` of the way in,
+//! `--tab <n>` presses), thumbnails as flat blocks: for a locked screen
+
+#![windows_subsystem = "windows"]
+
+mod fake;
+mod model;
+
+use model::{Item, Rect, Workspace};
+use std::cell::RefCell;
+use std::io::Write;
+use std::net::TcpStream;
+use std::time::Instant;
+use tungstenite::{Message, WebSocket};
+use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::*;
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// The bar's glide time.
+const GLIDE_MS: f32 = 340.0;
+/// The glass tint over the wallpaper (the bar's `overviewBackdrop`).
+const BACKDROP: f32 = 0.7;
+const HOTKEY: i32 = 1;
+
+enum Event {
+    Key(u16),
+    Move(f32, f32),
+    Click(f32, f32),
+    Wheel(f32),
+    Inactive,
+    Hotkey,
+}
+
+thread_local! {
+    static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+}
+
+fn push(e: Event) {
+    EVENTS.with(|q| q.borrow_mut().push(e));
+}
+
+unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let x = (l.0 & 0xffff) as u16 as i16 as f32;
+    let y = ((l.0 >> 16) & 0xffff) as u16 as i16 as f32;
+    match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => push(Event::Key(w.0 as u16)),
+        WM_MOUSEMOVE => push(Event::Move(x, y)),
+        WM_LBUTTONUP => push(Event::Click(x, y)),
+        WM_MOUSEWHEEL => push(Event::Wheel(((w.0 >> 16) as u16 as i16) as f32 / 120.0)),
+        WM_ACTIVATE if w.0 & 0xffff == 0 => push(Event::Inactive),
+        WM_HOTKEY => push(Event::Hotkey),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(h, None);
+            return LRESULT(0);
+        }
+        _ => return DefWindowProcW(h, msg, w, l),
+    }
+    LRESULT(0)
+}
+
+fn rgb(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+fn white(a: f32) -> D2D1_COLOR_F {
+    rgb(1.0, 1.0, 1.0, a)
+}
+
+fn d2d(r: Rect) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.x,
+        top: r.y,
+        right: r.x + r.w,
+        bottom: r.y + r.h,
+    }
+}
+
+fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: d2d(r),
+        radiusX: radius,
+        radiusY: radius,
+    }
+}
+
+fn win_rect(r: Rect) -> RECT {
+    RECT {
+        left: r.x.round() as i32,
+        top: r.y.round() as i32,
+        right: (r.x + r.w).round() as i32,
+        bottom: (r.y + r.h).round() as i32,
+    }
+}
+
+struct Live {
+    thumb: isize,
+    size: SIZE,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DwmUnregisterThumbnail(self.thumb);
+        }
+    }
+}
+
+struct View {
+    spaces: Vec<(Rect, Workspace)>,
+    list: Vec<Item>,
+    cards: Vec<model::Card>,
+    row_w: f32,
+    /// Where the row's left and top are in the window, before scrolling.
+    origin: (f32, f32),
+    /// Per window of each space.
+    live: Vec<Vec<Option<Live>>>,
+    icons: Vec<Vec<Option<ID2D1Bitmap>>>,
+    chosen: usize,
+    scroll: f32,
+    slides: Vec<f32>,
+    /// The workspace whose windows glide between the screen and its card.
+    anchor: usize,
+}
+
+enum Phase {
+    Opening(Instant),
+    Open,
+    /// Sent once the windows have landed.
+    Closing(Instant, Option<String>),
+}
+
+#[derive(Default)]
+struct Timing {
+    open_ms: Vec<f32>,
+    query_ms: Vec<f32>,
+    frames_ms: Vec<f32>,
+    /// Drawing commands and thumbnail updates, then the present (which waits
+    /// for the screen).
+    draw_ms: Vec<f32>,
+    present_ms: Vec<f32>,
+    thumbs: (usize, usize),
+}
+
+struct App {
+    hwnd: HWND,
+    url: String,
+    socket: Option<WebSocket<TcpStream>>,
+    factory: ID2D1Factory,
+    target: Option<ID2D1RenderTarget>,
+    /// Off screen drawing goes into this picture instead of the window.
+    offscreen: Option<IWICBitmap>,
+    render: bool,
+    brush: Option<ID2D1SolidColorBrush>,
+    text: IDWriteTextFormat,
+    centred: IDWriteTextFormat,
+    wic: IWICImagingFactory,
+    wallpaper: Option<ID2D1Bitmap>,
+    /// The window's place on the desktop.
+    screen: Rect,
+    scale: f32,
+    view: Option<View>,
+    phase: Phase,
+    last_frame: Option<Instant>,
+    rest_pointer: Option<(f32, f32)>,
+    timing: Timing,
+    log: Option<String>,
+}
+
+impl App {
+    fn note(&self, line: &str) {
+        if let Some(path) = &self.log {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    fn ask(&mut self, command: &str) -> Option<String> {
+        for _ in 0..2 {
+            if self.socket.is_none() {
+                self.socket = connect(&self.url);
+            }
+            let socket = self.socket.as_mut()?;
+            if socket.send(Message::Text(command.into())).is_ok() {
+                loop {
+                    match socket.read() {
+                        Ok(Message::Text(t)) => {
+                            let t = t.to_string();
+                            if t.contains("client_response") {
+                                return Some(t);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+            // The server restarted: once more on a new connection.
+            self.socket = None;
+        }
+        None
+    }
+
+    unsafe fn open(&mut self) {
+        if self.view.is_some() {
+            return;
+        }
+        let start = Instant::now();
+        let reply = self.ask("query monitors").unwrap_or_default();
+        self.timing
+            .query_ms
+            .push(start.elapsed().as_secs_f32() * 1000.0);
+        let monitors = model::parse(&reply);
+        let spaces = model::spaces(&monitors);
+        if spaces.is_empty() {
+            self.note("nothing to show: no server, or no window");
+            return;
+        }
+        let anchor = spaces
+            .iter()
+            .position(|(_, s)| s.focused)
+            .or_else(|| spaces.iter().position(|(_, s)| s.displayed))
+            .unwrap_or(0);
+        self.place(spaces[anchor].0);
+        let local = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
+        let (cards, row_w, row_h) = model::row(&spaces, local, self.scale);
+        let origin = (
+            ((self.screen.w - row_w) / 2.0)
+                .max(24.0 * self.scale)
+                .round(),
+            ((self.screen.h - row_h) / 2.0).round(),
+        );
+        let target = self.render_target();
+        let mut live = Vec::new();
+        let mut icons = Vec::new();
+        let (mut shown, mut total) = (0, 0);
+        for (_, space) in &spaces {
+            let mut l = Vec::new();
+            let mut i = Vec::new();
+            for window in &space.windows {
+                let source = HWND(window.handle as *mut core::ffi::c_void);
+                let thumb = DwmRegisterThumbnail(self.hwnd, source)
+                    .ok()
+                    .and_then(|thumb| {
+                        let size = DwmQueryThumbnailSourceSize(thumb).unwrap_or_default();
+                        let entry = Live { thumb, size };
+                        (size.cx > 0 && size.cy > 0).then_some(entry)
+                    });
+                total += 1;
+                shown += usize::from(thumb.is_some());
+                l.push(thumb);
+                i.push(target.as_ref().and_then(|t| self.icon(t, source)));
+            }
+            live.push(l);
+            icons.push(i);
+        }
+        self.timing.thumbs = (shown, total);
+        let list = model::items(&spaces);
+        let chosen = model::initial(&spaces, &list);
+        let slides = vec![0.0; spaces.len()];
+        self.view = Some(View {
+            spaces,
+            list,
+            cards,
+            row_w,
+            origin,
+            live,
+            icons,
+            chosen,
+            scroll: 0.0,
+            slides,
+            anchor,
+        });
+        self.rest_pointer = None;
+        self.reveal_step(true, 0.0);
+        // Its first frame is drawn before it is seen.
+        cloak(self.hwnd, true);
+        let _ = SetWindowPos(
+            self.hwnd,
+            HWND_TOPMOST,
+            self.screen.x as i32,
+            self.screen.y as i32,
+            self.screen.w as i32,
+            self.screen.h as i32,
+            SWP_SHOWWINDOW,
+        );
+        self.phase = Phase::Opening(Instant::now());
+        self.draw(0.0);
+        let _ = DwmFlush();
+        cloak(self.hwnd, false);
+        self.timing
+            .open_ms
+            .push(start.elapsed().as_secs_f32() * 1000.0);
+        let _ = SetForegroundWindow(self.hwnd);
+        let _ = SetFocus(self.hwnd);
+        self.phase = Phase::Opening(Instant::now());
+        self.last_frame = None;
+    }
+
+    /// The monitor less the bar's strip, and less one row (a window over the
+    /// whole monitor is a game to Windows, and the bar hides).
+    unsafe fn place(&mut self, monitor: Rect) {
+        let mut at = POINT {
+            x: (monitor.x + monitor.w / 2.0) as i32,
+            y: (monitor.y + monitor.h / 2.0) as i32,
+        };
+        let h = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        self.scale = dx as f32 / 96.0;
+        // The bar: a wide, short window at the top that lies over everything.
+        let mut bar = 0.0f32;
+        at.y = monitor.y as i32 + 2;
+        at.x = monitor.x as i32 + 4;
+        let top = GetAncestor(WindowFromPoint(at), GA_ROOT);
+        let mut r = RECT::default();
+        if !top.0.is_null() && GetWindowRect(top, &mut r).is_ok() {
+            let height = (r.bottom - monitor.y as i32) as f32;
+            let topmost = GetWindowLongW(top, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            if topmost && height > 0.0 && height < 100.0 * self.scale {
+                bar = height;
+            }
+        }
+        self.screen = Rect::new(monitor.x, monitor.y + bar, monitor.w, monitor.h - bar - 1.0);
+    }
+
+    unsafe fn render_target(&mut self) -> Option<ID2D1RenderTarget> {
+        let size = D2D_SIZE_U {
+            width: self.screen.w as u32,
+            height: self.screen.h as u32,
+        };
+        if let Some(t) = &self.target {
+            let now = t.GetPixelSize();
+            if now.width == size.width && now.height == size.height {
+                return Some(t.clone());
+            }
+        }
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            // Units are the screen's pixels.
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let target: ID2D1RenderTarget = if self.render {
+            let picture = self
+                .wic
+                .CreateBitmap(
+                    size.width,
+                    size.height,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnDemand,
+                )
+                .ok()?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                ..props
+            };
+            let target = self
+                .factory
+                .CreateWicBitmapRenderTarget(&picture, &props)
+                .ok()?;
+            self.offscreen = Some(picture);
+            target
+        } else {
+            let window = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: self.hwnd,
+                pixelSize: size,
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            self.factory
+                .CreateHwndRenderTarget(&props, &window)
+                .ok()?
+                .cast()
+                .ok()?
+        };
+        self.brush = target.CreateSolidColorBrush(&white(1.0), None).ok();
+        self.wallpaper = self.load_wallpaper(&target);
+        self.target = Some(target.clone());
+        Some(target)
+    }
+
+    /// The desktop's picture, scaled to cover the screen.
+    unsafe fn load_wallpaper(&self, target: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
+        let mut path = [0u16; 520];
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            path.len() as u32,
+            Some(path.as_mut_ptr().cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .ok()?;
+        let frame = self
+            .wic
+            .CreateDecoderFromFilename(
+                PCWSTR(path.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?
+            .GetFrame(0)
+            .ok()?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        let cover = (self.screen.w / w as f32).max(self.screen.h / h as f32);
+        let scaler = self.wic.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(
+                &frame,
+                (w as f32 * cover).ceil() as u32,
+                (h as f32 * cover).ceil() as u32,
+                WICBitmapInterpolationModeFant,
+            )
+            .ok()?;
+        let converter = self.wic.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        target.CreateBitmapFromWicBitmap(&converter, None).ok()
+    }
+
+    unsafe fn icon(&self, target: &ID2D1RenderTarget, window: HWND) -> Option<ID2D1Bitmap> {
+        let mut found = 0usize;
+        let _ = SendMessageTimeoutW(
+            window,
+            WM_GETICON,
+            WPARAM(ICON_BIG as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            20,
+            Some(&mut found),
+        );
+        if found == 0 {
+            found = GetClassLongPtrW(window, GCLP_HICON);
+        }
+        if found == 0 {
+            found = LoadIconW(None, IDI_APPLICATION).ok()?.0 as usize;
+        }
+        let bitmap = self
+            .wic
+            .CreateBitmapFromHICON(HICON(found as *mut core::ffi::c_void))
+            .ok()?;
+        let converter = self.wic.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &bitmap,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        target.CreateBitmapFromWicBitmap(&converter, None).ok()
+    }
+
+    /// Where a window's block is in the window now, and its card's box.
+    fn block_of(&self, v: &View, space: usize, window: usize) -> (Rect, Rect) {
+        let card = v.cards[space];
+        let (area, s) = &v.spaces[space];
+        let inner = card.inner.moved(v.origin.0 - v.scroll, v.origin.1);
+        let w = &s.windows[window];
+        let block = match model::block(w, *area, inner, self.scale) {
+            Some(b) => b.moved(-v.slides[space], 0.0),
+            None => {
+                // Minimised: a small square in the row at the foot of the box.
+                let side = 22.0 * self.scale;
+                let at = s.windows[..window]
+                    .iter()
+                    .filter(|w| w.rect.is_none())
+                    .count() as f32;
+                Rect::new(
+                    inner.x + 4.0 * self.scale + at * (side + 2.0 * self.scale),
+                    inner.y + inner.h - side - 4.0 * self.scale,
+                    side,
+                    side,
+                )
+            }
+        };
+        (block, inner)
+    }
+
+    /// The slides and the row's scroll that show the choice, at once or a
+    /// step towards them. True while still on the way.
+    fn reveal_step(&mut self, at_once: bool, seconds: f32) -> bool {
+        let scale = self.scale;
+        let view_w = self.screen.w - 48.0 * scale;
+        let Some(v) = self.view.as_mut() else {
+            return false;
+        };
+        let item = v.list[v.chosen];
+        let card = v.cards[item.space];
+        let most = (v.row_w - view_w).max(0.0);
+        let mut scroll = v.scroll.min(most);
+        let peek = 48.0 * scale;
+        if card.frame.x - peek < scroll {
+            scroll = (card.frame.x - peek).max(0.0);
+        } else if card.frame.x + card.frame.w + peek > scroll + view_w {
+            scroll = (card.frame.x + card.frame.w + peek - view_w).min(most);
+        }
+        let mut slides = vec![0.0; v.spaces.len()];
+        if let Some(w) = item.window {
+            let (area, s) = &v.spaces[item.space];
+            if s.layout == "scrolling" {
+                if let Some(b) = model::block(&s.windows[w], *area, card.inner, scale) {
+                    slides[item.space] = model::slide(b, card.inner);
+                }
+            }
+        }
+        let k = if at_once {
+            1.0
+        } else {
+            1.0 - (-seconds / 0.06).exp()
+        };
+        let mut moving = false;
+        let mut towards = |from: &mut f32, to: f32| {
+            *from += (to - *from) * k;
+            if (to - *from).abs() < 0.5 {
+                *from = to;
+            } else {
+                moving = true;
+            }
+        };
+        towards(&mut v.scroll, scroll);
+        for (from, to) in v.slides.iter_mut().zip(slides) {
+            towards(from, to);
+        }
+        moving
+    }
+
+    /// `raw`: 0 as the screen was, 1 in place, past either end as it bounces.
+    unsafe fn draw(&mut self, raw: f32) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let (Some(v), Some(brush)) = (self.view.as_ref(), self.brush.clone()) else {
+            return;
+        };
+        let p = raw.clamp(0.0, 1.0);
+        let s = self.scale;
+        let (screen_w, screen_h) = (self.screen.w, self.screen.h);
+        let drawing = Instant::now();
+        target.BeginDraw();
+        target.SetTransform(&Matrix3x2::identity());
+        target.Clear(Some(&rgb(0.06, 0.06, 0.06, 1.0)));
+        if let Some(picture) = &self.wallpaper {
+            let size = picture.GetSize();
+            let place = Rect::new(
+                (screen_w - size.width) / 2.0,
+                (screen_h - size.height) / 2.0,
+                size.width,
+                size.height,
+            );
+            target.DrawBitmap(
+                picture,
+                Some(&d2d(place)),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+            );
+        }
+        let fill = |r: Rect, radius: f32, color: D2D1_COLOR_F| {
+            brush.SetColor(&color);
+            target.FillRoundedRectangle(&rounded(r, radius), &brush);
+        };
+        let line = |r: Rect, radius: f32, width: f32, color: D2D1_COLOR_F| {
+            brush.SetColor(&color);
+            target.DrawRoundedRectangle(&rounded(r, radius), &brush, width, None);
+        };
+        let write = |text: &str, r: Rect, format: &IDWriteTextFormat, color: D2D1_COLOR_F| {
+            brush.SetColor(&color);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            target.DrawText(
+                &wide,
+                format,
+                &d2d(r),
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        };
+        fill(
+            Rect::new(0.0, 0.0, screen_w, screen_h),
+            0.0,
+            rgb(0.063, 0.063, 0.063, BACKDROP * p),
+        );
+        let chosen = v.list[v.chosen];
+        let accent = accent();
+        let span = screen_w * 0.6;
+        for (at, (_, space)) in v.spaces.iter().enumerate() {
+            let side = (at as isize - v.anchor as isize).signum() as f32;
+            let alpha = if side == 0.0 { p } else { (p * 3.0).min(1.0) };
+            let dx = side * (1.0 - p) * span;
+            let card = v.cards[at];
+            let frame = card.frame.moved(v.origin.0 - v.scroll + dx, v.origin.1);
+            let inner = card.inner.moved(v.origin.0 - v.scroll + dx, v.origin.1);
+            let inner_still = card.inner.moved(v.origin.0 - v.scroll, v.origin.1);
+            if side != 0.0 && (frame.x > screen_w || frame.x + frame.w < 0.0) {
+                for live in v.live[at].iter().flatten() {
+                    hide(live);
+                }
+                continue;
+            }
+            let radius = 17.0 * s;
+            if at == chosen.space {
+                fill(frame, radius, white(0.07 * alpha));
+                line(frame, radius, s, white(0.09 * alpha));
+            }
+            let title = match chosen.window {
+                Some(w) if at == chosen.space => {
+                    format!("{}  ·  {}", space.name, space.windows[w].title)
+                }
+                _ => format!("{}  ·  {}", space.name, space.layout),
+            };
+            write(
+                &title,
+                Rect::new(
+                    frame.x + 14.0 * s,
+                    frame.y + 9.0 * s,
+                    frame.w - 28.0 * s,
+                    20.0 * s,
+                ),
+                &self.text,
+                white(0.95 * alpha),
+            );
+            let unseen = space
+                .windows
+                .iter()
+                .enumerate()
+                .filter(|(w, window)| {
+                    window.rect.is_some() && self.block_of(v, at, *w).0.shared(&inner_still).w < 1.0
+                })
+                .count();
+            if unseen > 0 {
+                write(
+                    &format!("+{unseen}"),
+                    Rect::new(
+                        frame.x + frame.w - 30.0 * s,
+                        frame.y + 9.0 * s,
+                        24.0 * s,
+                        20.0 * s,
+                    ),
+                    &self.text,
+                    white(0.8 * alpha),
+                );
+            }
+            fill(inner, 11.0 * s, white(0.03 * alpha));
+            line(inner, 11.0 * s, s, white(0.07 * alpha));
+            if space.focused {
+                fill(
+                    Rect::new(
+                        frame.x + frame.w / 2.0 - 8.0 * s,
+                        frame.y + frame.h - 4.5 * s,
+                        16.0 * s,
+                        3.0 * s,
+                    ),
+                    1.5 * s,
+                    D2D1_COLOR_F { a: alpha, ..accent },
+                );
+            }
+            // What the windows are cut to: their card's box, opening out to the
+            // screen for the ones gliding.
+            let cut = if side == 0.0 {
+                Rect::lerp(Rect::new(0.0, 0.0, screen_w, screen_h), inner, p)
+            } else {
+                inner
+            };
+            for (w, window) in space.windows.iter().enumerate() {
+                let (block, _) = self.block_of(v, at, w);
+                let mut block = block.moved(dx, 0.0);
+                // The gliding card's windows go from where they are on screen.
+                if side == 0.0 {
+                    if let Some(real) = window.rect {
+                        let real = real.moved(-self.screen.x, -self.screen.y);
+                        block = Rect::lerp(real, block, raw);
+                    }
+                }
+                let on = chosen.space == at && chosen.window == Some(w);
+                let visible = block.shared(&cut);
+                let small = window.rect.is_none();
+                if on && p > 0.9 && visible.w > 1.0 {
+                    line(
+                        Rect::new(
+                            visible.x - 2.0 * s,
+                            visible.y - 2.0 * s,
+                            visible.w + 4.0 * s,
+                            visible.h + 4.0 * s,
+                        ),
+                        4.0 * s,
+                        2.5 * s,
+                        D2D1_COLOR_F { a: p, ..accent },
+                    );
+                }
+                match &v.live[at][w] {
+                    Some(live) if !small => {
+                        let opacity = if side == 0.0 { 1.0 } else { alpha };
+                        if self.render {
+                            if visible.w > 1.0 && visible.h > 1.0 {
+                                let tone = 0.25 + 0.12 * ((at + w) % 5) as f32;
+                                fill(visible, 0.0, rgb(0.15, tone, 0.45, opacity));
+                            }
+                        } else {
+                            show(live, block, visible, opacity);
+                        }
+                    }
+                    live => {
+                        if let Some(live) = live {
+                            hide(live);
+                        }
+                        if visible.w <= 1.0 || visible.h <= 1.0 {
+                            continue;
+                        }
+                        fill(visible, 9.0 * s, rgb(0.17, 0.17, 0.17, 0.88 * alpha));
+                        let side = (32.0 * s)
+                            .min(visible.w - 6.0)
+                            .min(visible.h - 6.0)
+                            .max(10.0);
+                        if let Some(icon) = &v.icons[at][w] {
+                            let spot = Rect::new(
+                                visible.x + (visible.w - side) / 2.0,
+                                visible.y + (visible.h - side) / 2.0,
+                                side,
+                                side,
+                            );
+                            target.DrawBitmap(
+                                icon,
+                                Some(&d2d(spot)),
+                                alpha,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        }
+                        if !small && visible.h > 80.0 * s {
+                            write(
+                                &window.title,
+                                Rect::new(
+                                    visible.x + 4.0 * s,
+                                    visible.y + visible.h / 2.0 + side / 2.0 + 4.0 * s,
+                                    visible.w - 8.0 * s,
+                                    18.0 * s,
+                                ),
+                                &self.centred,
+                                white(0.9 * alpha),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let drawn = drawing.elapsed().as_secs_f32() * 1000.0;
+        let present = Instant::now();
+        let lost = target.EndDraw(None, None).is_err();
+        self.timing.draw_ms.push(drawn);
+        self.timing
+            .present_ms
+            .push(present.elapsed().as_secs_f32() * 1000.0);
+        if lost {
+            // The device was lost: built anew at the next opening.
+            self.target = None;
+        }
+    }
+
+    /// Back to the screen, `anchor`'s windows gliding to their places.
+    fn send_away(&mut self, command: Option<String>, anchor: Option<usize>) {
+        if matches!(self.phase, Phase::Closing(..)) {
+            return;
+        }
+        if let Some(v) = self.view.as_mut() {
+            if let Some(a) = anchor {
+                v.anchor = a;
+            }
+        }
+        self.phase = Phase::Closing(Instant::now(), command);
+        self.last_frame = None;
+    }
+
+    fn go(&mut self) {
+        let Some(v) = self.view.as_ref() else { return };
+        let item = v.list[v.chosen];
+        let space = &v.spaces[item.space].1;
+        let command = match item.window {
+            Some(w) => format!("command focus --container-id {}", space.windows[w].id),
+            None => format!("command focus --workspace {}", space.name),
+        };
+        self.send_away(Some(command), Some(item.space));
+    }
+
+    unsafe fn finish(&mut self, command: Option<String>) {
+        if let Some(command) = command {
+            self.note(&format!("sent: {command}"));
+            let _ = self.ask(&command);
+            // Astur moves under the last picture, unseen.
+            std::thread::sleep(std::time::Duration::from_millis(90));
+        }
+        let _ = ShowWindow(self.hwnd, SW_HIDE);
+        self.view = None;
+        self.phase = Phase::Open;
+    }
+
+    /// One frame of whatever moves. False once all is still.
+    unsafe fn tick(&mut self) -> bool {
+        if self.view.is_none() {
+            return false;
+        }
+        let now = Instant::now();
+        let step = self.last_frame.map_or(0.0, |l| (now - l).as_secs_f32());
+        let since = |start: Instant| (now - start).as_secs_f32() * 1000.0 / GLIDE_MS;
+        let (raw, gliding, done) = match &self.phase {
+            Phase::Opening(start) => {
+                let t = since(*start);
+                (1.0 - model::left(t), t < 1.0, false)
+            }
+            Phase::Open => (1.0, false, false),
+            Phase::Closing(start, _) => {
+                let t = since(*start);
+                (model::left(t), t < 1.0, t >= 1.0)
+            }
+        };
+        if gliding && step > 0.0 {
+            self.timing.frames_ms.push(step * 1000.0);
+        }
+        let sliding = self.reveal_step(false, if step > 0.0 { step.min(0.05) } else { 0.008 });
+        self.draw(raw);
+        self.last_frame = Some(now);
+        if done {
+            if let Phase::Closing(_, command) = std::mem::replace(&mut self.phase, Phase::Open) {
+                self.finish(command);
+            }
+            return false;
+        }
+        if !gliding && matches!(self.phase, Phase::Opening(_)) {
+            self.phase = Phase::Open;
+        }
+        let moving = gliding || sliding;
+        if !moving {
+            self.last_frame = None;
+        }
+        moving
+    }
+
+    fn item_at(&self, x: f32, y: f32) -> Option<usize> {
+        let v = self.view.as_ref()?;
+        let mut empty = None;
+        for (i, item) in v.list.iter().enumerate() {
+            let card = v.cards[item.space]
+                .frame
+                .moved(v.origin.0 - v.scroll, v.origin.1);
+            if !card.has(x, y) {
+                continue;
+            }
+            match item.window {
+                Some(w) => {
+                    let (block, inner) = self.block_of(v, item.space, w);
+                    if block.shared(&inner).has(x, y) {
+                        return Some(i);
+                    }
+                }
+                None => empty = Some(i),
+            }
+        }
+        empty
+    }
+
+    fn card_at(&self, x: f32, y: f32) -> Option<usize> {
+        let v = self.view.as_ref()?;
+        v.cards
+            .iter()
+            .position(|c| c.frame.moved(v.origin.0 - v.scroll, v.origin.1).has(x, y))
+    }
+
+    fn event(&mut self, e: Event, keep: bool) {
+        if matches!(e, Event::Hotkey) {
+            if self.view.is_none() {
+                unsafe { self.open() }
+            } else {
+                self.send_away(None, None);
+            }
+            return;
+        }
+        if self.view.is_none() || matches!(self.phase, Phase::Closing(..)) {
+            return;
+        }
+        match e {
+            Event::Key(key) => self.key(key),
+            Event::Move(x, y) => {
+                // A pointer lying still takes nothing from the keys.
+                let rest = *self.rest_pointer.get_or_insert((x, y));
+                if (x - rest.0).abs() + (y - rest.1).abs() > 3.0 {
+                    if let (Some(i), Some(v)) = (self.item_at(x, y), self.view.as_mut()) {
+                        v.chosen = i;
+                        self.rest_pointer = Some((x, y));
+                    }
+                }
+            }
+            Event::Click(x, y) => {
+                if let Some(i) = self.item_at(x, y) {
+                    if let Some(v) = self.view.as_mut() {
+                        v.chosen = i;
+                    }
+                    self.go();
+                } else if let Some(card) = self.card_at(x, y) {
+                    let name = self.view.as_ref().map(|v| v.spaces[card].1.name.clone());
+                    if let Some(name) = name {
+                        self.send_away(
+                            Some(format!("command focus --workspace {name}")),
+                            Some(card),
+                        );
+                    }
+                } else {
+                    self.send_away(None, None);
+                }
+            }
+            Event::Wheel(steps) => {
+                if let Some(v) = self.view.as_mut() {
+                    v.chosen = model::step(v.list.len(), v.chosen, -steps.signum() as isize);
+                }
+            }
+            Event::Inactive if !keep => self.send_away(None, None),
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, key: u16) {
+        let key = VIRTUAL_KEY(key);
+        if key == VK_ESCAPE {
+            self.send_away(None, None);
+            return;
+        }
+        if key == VK_RETURN || key == VK_SPACE {
+            self.go();
+            return;
+        }
+        let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let blocks: Vec<Rect> = match self.view.as_ref() {
+            Some(v) => v
+                .list
+                .iter()
+                .map(|i| match i.window {
+                    Some(w) => self.block_of(v, i.space, w).0,
+                    None => v.cards[i.space].inner,
+                })
+                .collect(),
+            None => return,
+        };
+        let Some(v) = self.view.as_mut() else { return };
+        let len = v.list.len();
+        v.chosen = match key {
+            VK_RIGHT => model::step(len, v.chosen, 1),
+            VK_LEFT => model::step(len, v.chosen, -1),
+            VK_TAB => model::step(len, v.chosen, if back { -1 } else { 1 }),
+            VK_DOWN => model::vertical(&v.list, &blocks, v.chosen, true),
+            VK_UP => model::vertical(&v.list, &blocks, v.chosen, false),
+            _ => v.chosen,
+        };
+        self.last_frame = None;
+    }
+
+    /// Messages, then frames while something moves. Waits when nothing does.
+    unsafe fn run(&mut self, keep: bool, until_closed: bool) {
+        let mut moving = true;
+        loop {
+            let mut msg = MSG::default();
+            if !moving {
+                if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    return;
+                }
+                dispatch(&msg);
+            }
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                dispatch(&msg);
+            }
+            let events = EVENTS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+            for e in events {
+                self.event(e, keep);
+            }
+            // Drawn vsync by vsync (the render target waits for it).
+            moving = self.tick();
+            if until_closed && self.view.is_none() {
+                return;
+            }
+        }
+    }
+
+    /// Frames for `ms`, taking no input.
+    unsafe fn wait(&mut self, ms: u64) {
+        let end = Instant::now() + std::time::Duration::from_millis(ms);
+        while Instant::now() < end {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            EVENTS.with(|q| q.borrow_mut().clear());
+            if !self.tick() {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        }
+    }
+}
+
+unsafe fn dispatch(msg: &MSG) {
+    // A hotkey may be posted to the thread, not to the window.
+    if msg.message == WM_HOTKEY && msg.hwnd.0.is_null() {
+        push(Event::Hotkey);
+    }
+    let _ = TranslateMessage(msg);
+    DispatchMessageW(msg);
+}
+
+/// The thumbnail drawn at `block`, cut to `visible` by taking less of it.
+unsafe fn show(live: &Live, block: Rect, visible: Rect, alpha: f32) {
+    if visible.w < 1.0 || visible.h < 1.0 || block.w < 1.0 || block.h < 1.0 {
+        hide(live);
+        return;
+    }
+    let (fx, fy) = (live.size.cx as f32 / block.w, live.size.cy as f32 / block.h);
+    let source = Rect::new(
+        (visible.x - block.x) * fx,
+        (visible.y - block.y) * fy,
+        visible.w * fx,
+        visible.h * fy,
+    );
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+        rcDestination: win_rect(visible),
+        rcSource: win_rect(source),
+        opacity: (alpha.clamp(0.0, 1.0) * 255.0) as u8,
+        fVisible: TRUE,
+        ..Default::default()
+    };
+    let _ = DwmUpdateThumbnailProperties(live.thumb, &props);
+}
+
+unsafe fn hide(live: &Live) {
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_VISIBLE,
+        fVisible: FALSE,
+        ..Default::default()
+    };
+    let _ = DwmUpdateThumbnailProperties(live.thumb, &props);
+}
+
+fn accent() -> D2D1_COLOR_F {
+    let (mut argb, mut opaque) = (0u32, BOOL(0));
+    unsafe {
+        if DwmGetColorizationColor(&mut argb, &mut opaque).is_err() {
+            argb = 0x0060_cdff;
+        }
+    }
+    let part = |shift: u32| ((argb >> shift) & 0xff) as f32 / 255.0;
+    let (r, g, b) = (part(16), part(8), part(0));
+    // A dark accent does not read on the dark tint: lifted towards white.
+    let light = 0.3 * r + 0.6 * g + 0.1 * b;
+    let k = ((0.65 - light) / (1.0 - light).max(0.01)).clamp(0.0, 1.0);
+    rgb(r + (1.0 - r) * k, g + (1.0 - g) * k, b + (1.0 - b) * k, 1.0)
+}
+
+unsafe fn cloak(h: HWND, on: bool) {
+    let value = BOOL::from(on);
+    let _ = DwmSetWindowAttribute(
+        h,
+        DWMWA_CLOAK,
+        std::ptr::addr_of!(value).cast(),
+        std::mem::size_of::<BOOL>() as u32,
+    );
+}
+
+fn connect(url: &str) -> Option<WebSocket<TcpStream>> {
+    let address = url.strip_prefix("ws://")?.trim_end_matches('/');
+    let stream = TcpStream::connect(address).ok()?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    tungstenite::client(url, stream).ok().map(|(s, _)| s)
+}
+
+/// (private bytes, working set), in MB.
+fn memory() -> (f32, f32) {
+    let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
+    unsafe {
+        let _ = GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            std::ptr::addr_of_mut!(c).cast(),
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        );
+    }
+    (
+        c.PrivateUsage as f32 / 1_048_576.0,
+        c.WorkingSetSize as f32 / 1_048_576.0,
+    )
+}
+
+fn summary(name: &str, mut values: Vec<f32>) -> String {
+    if values.is_empty() {
+        return format!("{name}: none\n");
+    }
+    values.sort_by(f32::total_cmp);
+    let at = |q: f32| values[((values.len() - 1) as f32 * q) as usize];
+    format!(
+        "{name}: n={} median={:.1} p95={:.1} max={:.1} ms\n",
+        values.len(),
+        at(0.5),
+        at(0.95),
+        at(1.0)
+    )
+}
+
+/// The window's part of the screen, as a BMP.
+unsafe fn shot(screen: Rect, path: &str) -> std::io::Result<()> {
+    let (w, h) = (screen.w as i32, screen.h as i32);
+    let from = GetDC(None);
+    let to = CreateCompatibleDC(from);
+    let bitmap = CreateCompatibleBitmap(from, w, h);
+    let old = SelectObject(to, bitmap);
+    let _ = BitBlt(
+        to,
+        0,
+        0,
+        w,
+        h,
+        from,
+        screen.x as i32,
+        screen.y as i32,
+        SRCCOPY | CAPTUREBLT,
+    );
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    GetDIBits(
+        to,
+        bitmap,
+        0,
+        h as u32,
+        Some(pixels.as_mut_ptr().cast()),
+        &mut info,
+        DIB_RGB_COLORS,
+    );
+    SelectObject(to, old);
+    let _ = DeleteObject(bitmap);
+    let _ = DeleteDC(to);
+    ReleaseDC(None, from);
+    let mut f = std::fs::File::create(path)?;
+    let size = 54 + pixels.len() as u32;
+    f.write_all(b"BM")?;
+    f.write_all(&size.to_le_bytes())?;
+    f.write_all(&0u32.to_le_bytes())?;
+    f.write_all(&54u32.to_le_bytes())?;
+    f.write_all(&40u32.to_le_bytes())?;
+    f.write_all(&w.to_le_bytes())?;
+    f.write_all(&(-h).to_le_bytes())?;
+    f.write_all(&1u16.to_le_bytes())?;
+    f.write_all(&32u16.to_le_bytes())?;
+    f.write_all(&[0u8; 24])?;
+    f.write_all(&pixels)
+}
+
+unsafe fn save_png(
+    wic: &IWICImagingFactory,
+    picture: &IWICBitmap,
+    path: &str,
+) -> windows::core::Result<()> {
+    let stream = wic.CreateStream()?;
+    stream.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)?;
+    let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+    encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+    let mut frame = None;
+    encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+    let Some(frame) = frame else {
+        return Ok(());
+    };
+    frame.Initialize(None)?;
+    frame.WriteSource(picture, std::ptr::null())?;
+    frame.Commit()?;
+    encoder.Commit()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let value = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1).cloned())
+    };
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    if let Some(port) = value("--fake-server").and_then(|p| p.parse().ok()) {
+        fake::run(port, value("--out"), flag("--many"));
+        return;
+    }
+    if let Err(e) = unsafe { start(&value, &flag) } {
+        if let Some(path) = value("--log") {
+            let _ = std::fs::write(path, format!("failed: {e}\n"));
+        }
+    }
+}
+
+unsafe fn start(
+    value: &dyn Fn(&str) -> Option<String>,
+    flag: &dyn Fn(&str) -> bool,
+) -> windows::core::Result<()> {
+    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    let instance = GetModuleHandleW(None)?;
+    let class = w!("astur_overview_trial");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(wndproc),
+        hInstance: instance.into(),
+        lpszClassName: class,
+        hCursor: LoadCursorW(None, IDC_ARROW)?,
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+    // A tool window: Astur and the taskbar leave it alone.
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        class,
+        &HSTRING::from("Workspace overview (trial)"),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        None,
+        None,
+        instance,
+        None,
+    )?;
+    let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+    let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+    let wic: IWICImagingFactory =
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+    let dpi = GetDpiForSystem().max(96) as f32;
+    let format = |centred: bool| -> windows::core::Result<IDWriteTextFormat> {
+        let f = write.CreateTextFormat(
+            w!("Segoe UI"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.0 * dpi / 96.0,
+            w!(""),
+        )?;
+        f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        if centred {
+            f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        }
+        Ok(f)
+    };
+    let mut app = App {
+        hwnd,
+        url: value("--url").unwrap_or_else(|| "ws://127.0.0.1:6123".into()),
+        socket: None,
+        factory,
+        target: None,
+        offscreen: None,
+        render: false,
+        brush: None,
+        text: format(false)?,
+        centred: format(true)?,
+        wic,
+        wallpaper: None,
+        screen: Rect::default(),
+        scale: dpi / 96.0,
+        view: None,
+        phase: Phase::Open,
+        last_frame: None,
+        rest_pointer: None,
+        timing: Timing::default(),
+        log: value("--log"),
+    };
+    let keep = flag("--keep");
+    if let Some(path) = value("--render") {
+        app.render = true;
+        app.open();
+        let tabs = value("--tab").and_then(|n| n.parse::<isize>().ok());
+        if let Some(v) = app.view.as_mut() {
+            v.chosen = model::step(v.list.len(), v.chosen, tabs.unwrap_or(0));
+        }
+        app.reveal_step(true, 0.0);
+        let at = value("--at").and_then(|a| a.parse::<f32>().ok());
+        app.draw(at.unwrap_or(100.0) / 100.0);
+        if let Some(picture) = &app.offscreen {
+            save_png(&app.wic, picture, &path)?;
+        }
+        app.note(&format!(
+            "drawn: {} of {} windows have a thumbnail",
+            app.timing.thumbs.0, app.timing.thumbs.1
+        ));
+        return Ok(());
+    }
+    if let Some(n) = value("--bench").and_then(|n| n.parse::<usize>().ok()) {
+        bench(&mut app, n, value("--out"));
+        return Ok(());
+    }
+    if let Some(path) = value("--shot") {
+        app.open();
+        let at = value("--at").and_then(|a| a.parse::<u64>().ok());
+        app.wait(at.unwrap_or(900));
+        if app.view.is_some() {
+            if let Err(e) = shot(app.screen, &path) {
+                app.note(&format!("no picture: {e}"));
+            }
+        }
+        return Ok(());
+    }
+    if flag("--resident") {
+        RegisterHotKey(
+            hwnd,
+            HOTKEY,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            u32::from(b'O'),
+        )?;
+        if flag("--open") {
+            app.open();
+        } else {
+            // The graphics and the wallpaper ready, so the first press is as
+            // quick as the next ones.
+            app.place(Rect::new(
+                0.0,
+                0.0,
+                GetSystemMetrics(SM_CXSCREEN) as f32,
+                GetSystemMetrics(SM_CYSCREEN) as f32,
+            ));
+            app.render_target();
+        }
+        app.run(keep, false);
+    } else {
+        app.open();
+        app.run(keep, true);
+    }
+    Ok(())
+}
+
+unsafe fn bench(app: &mut App, n: usize, out: Option<String>) {
+    let before = memory();
+    let mut open_memory = (0.0, 0.0);
+    for _ in 0..n {
+        app.open();
+        app.wait(700);
+        open_memory = memory();
+        app.send_away(None, None);
+        app.wait(600);
+    }
+    let after = memory();
+    let mut info = DWM_TIMING_INFO {
+        cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    let refresh = if DwmGetCompositionTimingInfo(None, &mut info).is_ok() {
+        let rate = info.rateRefresh;
+        rate.uiNumerator as f32 / rate.uiDenominator.max(1) as f32
+    } else {
+        0.0
+    };
+    let t = std::mem::take(&mut app.timing);
+    let first = t.open_ms.first().copied().unwrap_or(0.0);
+    let report = format!(
+        "openings: {n}, window {}x{} at {:.0}%, refresh {refresh:.0} Hz\n\
+         live thumbnails: {} of {} windows\n\
+         first opening: {first:.1} ms\n{}{}{}\
+         memory private/working set MB: idle before {:.1}/{:.1}, open {:.1}/{:.1}, closed after {:.1}/{:.1}\n",
+        app.screen.w,
+        app.screen.h,
+        app.scale * 100.0,
+        t.thumbs.0,
+        t.thumbs.1,
+        summary("query", t.query_ms),
+        summary("request to first picture", t.open_ms),
+        summary("time between frames while gliding", t.frames_ms)
+            + &summary("  of which drawing", t.draw_ms)
+            + &summary("  of which present", t.present_ms),
+        before.0,
+        before.1,
+        open_memory.0,
+        open_memory.1,
+        after.0,
+        after.1,
+    );
+    if let Some(path) = out {
+        let _ = std::fs::write(path, report);
+    }
+}
