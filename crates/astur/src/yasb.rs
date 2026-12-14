@@ -99,6 +99,9 @@ impl Held {
     }
 }
 
+/// Whether the view that claimed Win+Tab is on screen.
+static OVERVIEW_OPEN: AtomicBool = AtomicBool::new(false);
+
 /// The bar's button a panel comes out of: rectangles as x, y, w, h in
 /// physical pixels of the desktop, and the screen edge the bar is on.
 #[derive(Clone, Debug, PartialEq)]
@@ -988,6 +991,7 @@ fn dispatch(
             // Whether `command overview` has a view to open, and what that
             // view shows.
             data["overview"] = json!({"ready": claimed, "flyout": true,
+                "open": OVERVIEW_OPEN.load(Ordering::Relaxed),
                 "hidden_count": super::overview::HIDDEN_COUNT.load(Ordering::Relaxed),
                 "minimized": super::overview::MINIMIZED.load(Ordering::Relaxed)});
             let apps = &snapshot.drawer.apps;
@@ -1429,6 +1433,12 @@ impl Server {
         }
         let (held, now) = (&mut self.held, Instant::now());
         let claimed = self.peers.iter().any(|p| p.switcher && p.claim);
+        // A view that claimed the keys takes the swipes while it is on screen.
+        let open = self
+            .peers
+            .iter()
+            .any(|p| p.switcher && p.claim && p.capture);
+        OVERVIEW_OPEN.store(open, Ordering::Relaxed);
         let mut opens = Vec::new();
         self.peers.retain_mut(|p| {
             let alive = p.tick(revision, snapshot, monitors, claimed, &mut |f| match f {
