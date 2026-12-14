@@ -492,6 +492,8 @@ struct App {
     held_at: Option<(f32, f32)>,
     /// Over the thumbnails too: the layouts' list, the files' ring.
     over: Option<layer::Layer>,
+    /// The first sight of dragged files is written down once per drag.
+    files_seen: bool,
     /// The screen's last row, which the view leaves free.
     edge: Option<layer::Layer>,
     /// A swipe to open an open view: the cards give, then spring back.
@@ -817,6 +819,10 @@ impl App {
         }
         // Opened under files in hand: where they are does not count yet.
         self.rest = self.held_pointer();
+        if self.rest.is_some() {
+            self.note("opened with a button held");
+            self.files_seen = false;
+        }
         self.zoom = None;
         self.leaving = false;
         // Its first frame is drawn before it is seen.
@@ -1848,6 +1854,10 @@ impl App {
         self.held = false;
         self.close_menu();
         self.files = (x, y);
+        if !std::mem::replace(&mut self.files_seen, true) {
+            let card = drag_card::up();
+            self.note(&format!("files came over the view, card: {card}"));
+        }
         unsafe { raise_drag_image() };
         let (glyph, text) = self.files_hint(x, y);
         let waiting = glyph != drag_card::Glyph::Refused;
@@ -1953,6 +1963,7 @@ impl App {
 
     /// Files gone from the view, or let go.
     fn files_gone(&mut self) {
+        self.files_seen = false;
         self.rest = None;
         self.end_dwell();
         self.stay();
@@ -5459,6 +5470,7 @@ unsafe fn start(
         layer: labels.ok(),
         over: over.ok(),
         edge: edge.ok(),
+        files_seen: false,
         stretch: None,
         stretched: 0.0,
         ground: None,
