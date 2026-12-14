@@ -154,8 +154,10 @@ pub struct Config {
     /// `match|command|demand|capture|startup` entries, `;;` between them.
     pub drawer_apps: String,
     pub drawer_layout: String,
-    /// Panel size and background dimming, percent.
-    pub drawer_size: i32,
+    /// Space around the drawer's panel, px at 100% scale.
+    pub drawer_padding: i32,
+    /// Blur what shows behind the open drawer.
+    pub drawer_blur: bool,
     pub drawer_dim: i32,
     pub drawer_close_outside: bool,
     /// Horizontal workspace swipes do nothing while the drawer is open.
@@ -1377,7 +1379,8 @@ impl Config {
             drawer_enabled: false,
             drawer_apps: String::new(),
             drawer_layout: "astur".to_string(),
-            drawer_size: 80,
+            drawer_padding: 96,
+            drawer_blur: false,
             drawer_dim: 45,
             drawer_close_outside: false,
             drawer_block_swipe: true,
@@ -2115,10 +2118,13 @@ drawer_enabled = false
 # class. mode: demand (caught, started with the drawer), capture (caught only),
 # startup (also started with Astur).
 drawer_apps =
-# astur (the workspace's own layout), columns, rows, grid, dwindle, mosaic,
-# master_stack or monocle.
+# The layout it starts with: astur (= `layout`), columns, rows, grid, dwindle,
+# mosaic, master, monocle or scrolling. While it is open, the layout shortcuts
+# change its layout; Escape twice closes it.
 drawer_layout = astur
-drawer_size = 80
+# Space around its panel, px at 100% scale.
+drawer_padding = 96
+drawer_blur = false
 drawer_dim = 45
 drawer_close_outside = false
 drawer_block_swipe = true
@@ -3605,11 +3611,12 @@ fn parse_into_from(c: &mut Config, text: &str, source: &str) {
             "drawer_enabled" => c.drawer_enabled = parse_bool(v),
             "drawer_apps" => c.drawer_apps = v.to_string(),
             "drawer_layout" => c.drawer_layout = v.to_ascii_lowercase(),
-            "drawer_size" => {
+            "drawer_padding" => {
                 if let Ok(n) = v.parse::<i32>() {
-                    c.drawer_size = n.clamp(30, 100)
+                    c.drawer_padding = n.clamp(0, 600)
                 }
             }
+            "drawer_blur" => c.drawer_blur = parse_bool(v),
             "drawer_dim" => {
                 if let Ok(n) = v.parse::<i32>() {
                     c.drawer_dim = n.clamp(0, 90)
@@ -4211,7 +4218,8 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
         drawer_enabled,
         drawer_apps,
         drawer_layout,
-        drawer_size,
+        drawer_padding,
+        drawer_blur,
         drawer_dim,
         drawer_close_outside,
         drawer_block_swipe,
@@ -4414,7 +4422,8 @@ pub fn reload_groups(old: &Config, new: &Config) -> ReloadGroups {
     diff!(live: system_menu_enabled, system_menu_width, system_power_items);
     diff!(live: system_setup_items, system_actions, alt_tab_replacement);
     diff!(live: scratchpad_enabled, scratchpad_command, scratchpad_class);
-    diff!(live: drawer_enabled, drawer_apps, drawer_layout, drawer_size, drawer_dim);
+    diff!(live: drawer_enabled, drawer_apps, drawer_layout, drawer_padding, drawer_dim);
+    diff!(live: drawer_blur);
     diff!(live: drawer_close_outside, drawer_block_swipe, drawer_swipe);
     diff!(live: clipboard_history, clipboard_limit, clipboard_prefix, emoji_picker);
     diff!(live: emoji_prefix, wallpaper_dir, workspace_wallpapers, ipc_enabled, ipc_pipe);

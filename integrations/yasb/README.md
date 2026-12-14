@@ -214,7 +214,22 @@ no pointer move. Send it only when `query monitors` has `window_move: true`.
 `query monitors` has `drawer: true` while `drawer_enabled` is on. `command
 drawer add --container-id <id>` puts a window away in the drawer, `command
 drawer remove --container-id <id>` takes it out onto the workspace. A listed window of the drawer (on screen while the
-drawer is open) has `drawer: true`; windows put away are not listed.
+drawer is open) has `drawer: true`; windows put away are not listed under a
+workspace.
+
+`query monitors` also has `drawer_state`, for an indicator or a list:
+
+```json
+{"open": false, "monitor": null, "windows": [
+  {"id": "window-1", "handle": 1, "title": "...", "className": "...",
+   "processName": "...", "focusOrder": null, "auto": true}]}
+```
+
+`windows` holds every window of the drawer, open or not, in the drawer's
+order. `auto` is true for an app named in `drawer_apps`, false for a window
+put there by hand. `monitor` is the handle of the monitor it is shown on.
+A `workspace_updated` event follows each change, so query again. The `drawer`
+commands do not take the id of a window that is put away.
 
 A client says which way its workspace view opens with `command overview_swipe
 up|down|off`; `drawer_swipe = auto` then opens the drawer the other way. The

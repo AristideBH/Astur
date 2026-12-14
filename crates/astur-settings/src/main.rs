@@ -3106,45 +3106,35 @@ impl App {
         toggle(
             ui,
             f,
-            ("Drawer", "Windows kept aside, shown together over the workspace with the rest dimmed. It replaces the scratchpad and takes its shortcut; add an extra hotkey for \"Put the window in the drawer or take it out\".", "drawer_enabled"),
+            ("Drawer", "Windows kept aside, shown together over the workspace with the rest dimmed. It replaces the scratchpad and takes its shortcut; add an extra hotkey for \"Put the window in the drawer or take it out\". While it is open, your layout shortcuts change its layout and Escape twice closes it.", "drawer_enabled"),
             &mut c.drawer_enabled,
             d.drawer_enabled,
         );
         when(ui, f, c.drawer_enabled, |ui, f| {
             drawer_table(ui, f, c, &mut m.rows.drawer, &dm.rows.drawer);
-            pick(
-                ui,
-                f,
-                (
-                    "Layout",
-                    "How its windows share the panel.",
-                    "drawer_layout",
-                ),
-                &mut c.drawer_layout,
-                &d.drawer_layout,
-                &[
-                    ("astur", "Like the workspace"),
-                    ("dwindle", "Spiral"),
-                    ("master_stack", "Main + side"),
-                    ("columns", "Columns"),
-                    ("rows", "Rows"),
-                    ("grid", "Grid"),
-                    ("mosaic", "Mosaic"),
-                    ("monocle", "One at a time"),
-                ],
-            );
             num(
                 ui,
                 f,
                 (
-                    "Panel size",
-                    "How much of the screen the drawer takes.",
-                    "drawer_size",
+                    "Padding",
+                    "Space between the screen's edges and the drawer's windows.",
+                    "drawer_padding",
                 ),
-                &mut c.drawer_size,
-                d.drawer_size,
-                30..=100,
-                " %",
+                &mut c.drawer_padding,
+                d.drawer_padding,
+                0..=600,
+                " px",
+            );
+            toggle(
+                ui,
+                f,
+                (
+                    "Blur the background",
+                    "Blurs the workspace behind the drawer. Lower Dimming to see more of it.",
+                    "drawer_blur",
+                ),
+                &mut c.drawer_blur,
+                d.drawer_blur,
             );
             num(
                 ui,
@@ -4342,7 +4332,7 @@ fn drawer_table(
     if table(
         ui,
         f,
-        ("Apps", "Windows of these apps go to the drawer by themselves. The command starts an app the drawer lacks.", "drawer_apps"),
+        ("Apps", "Windows of these apps go to the drawer by themselves. Start with Astur: already running, hidden, before you first open it. Start with the drawer: started the first time you open it.", "drawer_apps"),
         rows,
         def,
         (
@@ -7256,8 +7246,8 @@ fn conf_pairs(c: &Config) -> (Pairs, Pairs) {
         ("scratchpad_class", c.scratchpad_class.clone()),
         ("drawer_enabled", b(c.drawer_enabled)),
         ("drawer_apps", c.drawer_apps.clone()),
-        ("drawer_layout", c.drawer_layout.clone()),
-        ("drawer_size", c.drawer_size.to_string()),
+        ("drawer_padding", c.drawer_padding.to_string()),
+        ("drawer_blur", b(c.drawer_blur)),
         ("drawer_dim", c.drawer_dim.to_string()),
         ("drawer_close_outside", b(c.drawer_close_outside)),
         ("drawer_block_swipe", b(c.drawer_block_swipe)),

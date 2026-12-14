@@ -148,6 +148,43 @@ struct Snapshot {
     wallpapers: Vec<String>,
     layout_cycle: Vec<String>,
     tiling: bool,
+    drawer: DrawerState,
+}
+
+/// What a bar needs to show the drawer, open or not.
+#[derive(Default, PartialEq)]
+struct DrawerState {
+    /// The monitor it is shown on, 0 while closed.
+    monitor: isize,
+    windows: Vec<isize>,
+    /// `drawer_apps`, to tell which windows went there by themselves.
+    apps: String,
+}
+
+impl DrawerState {
+    fn from_manager(mgr: &Manager) -> Self {
+        Self {
+            monitor: super::drawer::open_on(),
+            windows: super::drawer::contents(mgr),
+            apps: mgr.cfg.drawer_apps.clone(),
+        }
+    }
+
+    fn json(&self) -> Value {
+        let windows: Vec<_> = self
+            .windows
+            .iter()
+            .map(|h| {
+                json!({"type": "window", "id": format!("window-{h}"), "handle": h,
+                    "title": "", "className": "", "processName": "", "auto": false})
+            })
+            .collect();
+        json!({
+            "open": self.monitor != 0,
+            "monitor": (self.monitor != 0).then_some(self.monitor),
+            "windows": windows,
+        })
+    }
 }
 
 struct MonitorState {
@@ -207,6 +244,7 @@ impl Snapshot {
             && self.wallpapers == mgr.cfg.workspace_wallpapers
             && self.layout_cycle == mgr.cfg.layout_cycle
             && self.tiling == mgr.tiling
+            && self.drawer == DrawerState::from_manager(mgr)
             && self.monitors.len() == mgr.monitors.len()
             && self
                 .monitors
@@ -244,6 +282,7 @@ impl Snapshot {
             wallpapers: mgr.cfg.workspace_wallpapers.clone(),
             layout_cycle: mgr.cfg.layout_cycle.clone(),
             tiling: mgr.tiling,
+            drawer: DrawerState::from_manager(mgr),
             monitors: mgr
                 .monitors
                 .iter()
@@ -435,7 +474,7 @@ impl Snapshot {
         // Astur's own fields, like the ones on monitors and workspaces.
         // `focus_flags` and `reserve_edges`: what this build takes, so that a
         // widget sends neither to GlazeWM or to an older Astur, which refuse.
-        json!({"monitors": monitors, "layout_cycle": self.cycle(),
+        json!({"monitors": monitors, "layout_cycle": self.cycle(), "drawer_state": self.drawer.json(),
             "focus_flags": [KEEP_CURSOR], "reserve_edges": EDGES, "reserve_maximized": true, "maximized_events": true, "window_focus": true, "window_move": true})
     }
 }
@@ -460,18 +499,35 @@ fn describe_windows(
                 let Some(h) = window["handle"].as_i64().map(|h| h as isize) else {
                     continue;
                 };
-                let (title, class, process, frame) = describe(h);
+                let frame = label(window, h, recent, &describe);
                 if window["rect"].is_null() {
                     window["rect"] = frame.map(rect_json).unwrap_or(Value::Null);
                 }
-                window["title"] = title.into();
-                window["className"] = class.into();
-                window["processName"] = process.into();
-                window["focusOrder"] = json!(recent.iter().position(|w| *w == h));
             }
         }
     }
+    // Put-away drawer windows are in no workspace, and have no frame to give.
+    for window in each(&mut data["drawer_state"]["windows"]) {
+        if let Some(h) = window["handle"].as_i64().map(|h| h as isize) {
+            label(window, h, recent, &describe);
+        }
+    }
     data
+}
+
+/// Name one window of a reply; returns its frame.
+fn label(
+    window: &mut Value,
+    h: isize,
+    recent: &[isize],
+    describe: &impl Fn(isize) -> (String, String, String, Option<[i32; 4]>),
+) -> Option<[i32; 4]> {
+    let (title, class, process, frame) = describe(h);
+    window["title"] = title.into();
+    window["className"] = class.into();
+    window["processName"] = process.into();
+    window["focusOrder"] = json!(recent.iter().position(|w| *w == h));
+    frame
 }
 
 /// What the keyboard hook saw of Win+Tab, for a bar's own switcher
@@ -791,6 +847,16 @@ fn dispatch(
             data["task_switcher"] = SWITCHER_WANTED.load(Ordering::Relaxed).into();
             data["swipe_capture"] = super::touchpad::enabled().into();
             data["drawer"] = super::drawer::enabled().into();
+            let apps = &snapshot.drawer.apps;
+            for window in data["drawer_state"]["windows"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                if let Some(h) = window["handle"].as_i64() {
+                    window["auto"] = super::drawer::listed(apps, h as isize).into();
+                }
+            }
             data
         }),
         // Other names (YASB 3 adds window_managed, monitor_added and more) are
@@ -1331,6 +1397,7 @@ mod tests {
             pending_launch_mon: 0,
             natural: Default::default(),
             reserved: Vec::new(),
+            drawer: Default::default(),
         };
         mgr.cfg.per_monitor = per_monitor;
         mgr.cfg.workspace_names = vec!["Code \"main\"".into(), "Chat".into()];
@@ -1533,6 +1600,25 @@ mod tests {
         assert_eq!(events[0]["first"], true);
         assert_eq!(events[1]["action"], "release");
         assert_eq!(events[2]["action"], "cancel");
+    }
+
+    #[test]
+    fn the_drawer_is_listed_while_it_is_closed() {
+        let mut state = Snapshot::from_manager(&manager(false));
+        state.drawer = DrawerState {
+            monitor: 0,
+            windows: vec![77],
+            apps: String::new(),
+        };
+        let data = describe_windows(&state.monitors_json(), &[5, 77], |_| {
+            ("Notes".into(), "Edit".into(), "notepad".into(), None)
+        });
+        let drawer = &data["drawer_state"];
+        assert_eq!(drawer["open"], false);
+        assert!(drawer["monitor"].is_null());
+        assert_eq!(drawer["windows"][0]["id"], "window-77");
+        assert_eq!(drawer["windows"][0]["processName"], "notepad");
+        assert_eq!(drawer["windows"][0]["focusOrder"], 1);
     }
 
     #[test]

@@ -1,12 +1,15 @@
 //! The drawer (`drawer_enabled`): a few windows kept aside, shown together over
-//! the active workspace in a centred panel, the rest dimmed.
+//! the active workspace in a padded panel, the rest dimmed.
 //!
 //! A drawer window is an ordinary floating window of some workspace. Put away,
 //! it is hidden like the old scratchpad (`hidden`), so focus picks, the bar,
 //! exit restore and crash rescue already treat it right.
+//!
+//! Open, the drawer behaves as a workspace of its own (`Board`): the same
+//! layouts, focus and move keys, mouse drop and resize, and layout shortcut.
 
 use super::*;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_NOTOPMOST, MA_NOACTIVATE, SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE,
@@ -34,12 +37,25 @@ const NOT_OURS: u8 = 4;
 static VERTICAL: AtomicU8 = AtomicU8::new(UNDECIDED);
 static HORIZONTAL: AtomicBool = AtomicBool::new(false);
 
+static BLUR: AtomicBool = AtomicBool::new(false);
+
+/// The blurred screen the dim paints (`drawer_blur`), 0 = plain black.
+static BACKDROP: Mutex<isize> = Mutex::new(0);
+
 static DIM: AtomicIsize = AtomicIsize::new(0);
+/// The row of pixels the dim leaves free (a window covering the whole monitor
+/// is a fullscreen app to a bar), dimmed by a second window.
+static DIM_EDGE: AtomicIsize = AtomicIsize::new(0);
 static MEMBERS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 /// The drawer on screen. Manager thread only.
 struct Shown {
     monitor: isize,
+    /// This monitor and the others, to park a strip column that is off screen.
+    full: RECT,
+    others: Vec<RECT>,
+    strip: bool,
+    /// Raw layout rects, the focus last on top.
     rects: Vec<(isize, RECT)>,
     /// From its place to just off the screen; negative comes from the top.
     travel: i32,
@@ -51,6 +67,74 @@ struct Shown {
 }
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
+/// What the drawer keeps between two openings, as a workspace does. Lives in
+/// the Manager.
+pub(super) struct Board {
+    /// Order, focus, dwindle splits and scrolling columns of its windows.
+    ws: Workspace,
+    /// Chosen with the layout shortcut; None = `drawer_layout`, else `layout`.
+    pub(super) layout: Option<&'static str>,
+    /// The master layout's own ratio, once resized.
+    ratio: Option<f32>,
+}
+
+impl Default for Board {
+    fn default() -> Self {
+        Board {
+            ws: Workspace::new(),
+            layout: None,
+            ratio: None,
+        }
+    }
+}
+
+/// The state.conf line of the chosen layout (`remember_layouts`).
+pub(super) fn state_line(board: &Board) -> String {
+    board
+        .layout
+        .map_or_else(String::new, |l| format!("drawer_layout={l}\n"))
+}
+
+pub(super) fn restore(board: &mut Board, state: &str) {
+    board.layout = state
+        .lines()
+        .find_map(|l| l.strip_prefix("drawer_layout="))
+        .and_then(|name| known(name.trim()));
+}
+
+fn known(name: &str) -> Option<&'static str> {
+    let name = if name == "master_stack" {
+        "master"
+    } else {
+        name
+    };
+    config::LAYOUTS.iter().copied().find(|l| *l == name)
+}
+
+/// The layout in use: the shortcut's choice, else the configured one. A panel
+/// has no floating layout.
+fn pick_layout(chosen: Option<&'static str>, own: &str, default: &str) -> &'static str {
+    chosen
+        .into_iter()
+        .chain(known(own))
+        .chain(known(default))
+        .find(|&l| l != "floating")
+        .unwrap_or("dwindle")
+}
+
+fn layout_name(mgr: &Manager) -> &'static str {
+    pick_layout(mgr.drawer.layout, &mgr.cfg.drawer_layout, &mgr.cfg.layout)
+}
+
+/// What the layout shortcut steps through: the workspaces' list, no floating.
+fn cycle(list: &[String]) -> Vec<String> {
+    config::cycle_list(list)
+        .into_iter()
+        .filter(|&l| l != "floating")
+        .map(String::from)
+        .collect()
+}
+
 const SLIDE_MS: f64 = 260.0;
 const BOUNCE_PX: f64 = 10.0;
 
@@ -58,6 +142,7 @@ pub(super) fn configure(cfg: &Config) {
     ENABLED.store(cfg.drawer_enabled, Ordering::Relaxed);
     BLOCK_SWIPE.store(cfg.drawer_block_swipe, Ordering::Relaxed);
     CLOSE_OUTSIDE.store(cfg.drawer_close_outside, Ordering::Relaxed);
+    BLUR.store(cfg.drawer_blur, Ordering::Relaxed);
     let dir = match cfg.drawer_swipe.as_str() {
         "down" => 1,
         "up" => -1,
@@ -172,47 +257,201 @@ pub(super) fn wants(cfg: &Config, h: isize) -> bool {
     if is_member(owner) {
         return true;
     }
-    let (exe, class) = exe_and_class(h);
-    apps(&cfg.drawer_apps).iter().any(|a| a.takes(&exe, &class))
+    listed(&cfg.drawer_apps, h)
 }
 
-/// The panel: `percent` of `area`, centred.
-pub(super) fn panel(area: RECT, percent: i32) -> RECT {
-    let percent = percent.clamp(30, 100);
-    let (w, h) = (area.right - area.left, area.bottom - area.top);
-    let (pw, ph) = (w * percent / 100, h * percent / 100);
-    let (left, top) = (area.left + (w - pw) / 2, area.top + (h - ph) / 2);
+/// Is `h` one of the apps `drawer_apps` names.
+pub(super) fn listed(drawer_apps: &str, h: isize) -> bool {
+    let (exe, class) = exe_and_class(h);
+    apps(drawer_apps).iter().any(|a| a.takes(&exe, &class))
+}
+
+/// Every window of the drawer, shown or put away, in its on-screen order;
+/// the ones it has not laid out yet come last.
+pub(super) fn contents(mgr: &Manager) -> Vec<isize> {
+    let mut all: Vec<isize> = mgr.drawer.ws.windows.clone();
+    let members = members();
+    all.retain(|h| members.contains(h));
+    for h in members {
+        if !all.contains(&h) {
+            all.push(h);
+        }
+    }
+    all
+}
+
+/// The monitor the drawer is on, 0 while it is closed.
+pub(super) fn open_on() -> isize {
+    if !OPEN.load(Ordering::Relaxed) {
+        return 0;
+    }
+    SHOWN.lock().unwrap().as_ref().map_or(0, |s| s.monitor)
+}
+
+/// The panel: `area` less `pad` px on every side, never more than a third.
+pub(super) fn panel(area: RECT, pad: i32) -> RECT {
+    let px = pad.clamp(0, (area.right - area.left) / 3);
+    let py = pad.clamp(0, (area.bottom - area.top) / 3);
     RECT {
-        left,
-        top,
-        right: left + pw,
-        bottom: top + ph,
+        left: area.left + px,
+        top: area.top + py,
+        right: area.right - px,
+        bottom: area.bottom - py,
     }
 }
 
-/// `n` windows laid out inside the panel with one of Astur's layouts, `sizes`
-/// being their natural ones (mosaic). Scrolling and floating fall back to
-/// columns.
+/// `n` windows laid out inside the panel with one of the tiled layouts,
+/// `sizes` being their natural ones (mosaic).
 pub(super) fn arrange(
     layout: &str,
     area: RECT,
     n: usize,
     inner: i32,
     sizes: &[(i32, i32)],
+    splits: &[f32],
+    ratio: f32,
 ) -> Vec<RECT> {
     let out = match layout {
         "mosaic" => layout::mosaic_layout(area, sizes, 0, inner),
         "rows" => layout::rows_layout(area, n, 0, inner),
         "grid" => layout::grid_layout(area, n, 0, inner),
         "monocle" => layout::monocle_layout(area, n, 0),
-        "dwindle" => layout::dwindle_layout(area, n, 0, inner, &[]),
-        "master" | "master_stack" => layout::master_stack(area, n, 0.5, 0, inner),
+        "dwindle" => layout::dwindle_layout(area, n, 0, inner, splits),
+        "master" => layout::master_stack(area, n, ratio, 0, inner),
         _ => layout::columns_layout(area, n, 0, inner),
     };
     if out.len() == n {
         out
     } else {
         layout::columns_layout(area, n, 0, inner)
+    }
+}
+
+unsafe fn panel_of(mgr: &Manager, mi: usize) -> RECT {
+    let m = &mgr.monitors[mi];
+    panel(
+        m.work_area,
+        dpi_px(mgr.cfg.drawer_padding, monitor_dpi(m.hmon)),
+    )
+}
+
+/// The strip geometry of the panel: (area, no outer gap, peek).
+unsafe fn strip_area(mgr: &Manager, mi: usize) -> (RECT, i32, i32) {
+    let peek = dpi_px(mgr.cfg.scroll_peek, monitor_dpi(mgr.monitors[mi].hmon));
+    (panel_of(mgr, mi), 0, peek)
+}
+
+fn ratio(mgr: &Manager) -> f32 {
+    mgr.drawer.ratio.unwrap_or(mgr.cfg.master_ratio)
+}
+
+/// Each drawer window and its raw layout rect, in the drawer's order.
+unsafe fn layout_rects(mgr: &Manager, mi: usize) -> Vec<(isize, RECT)> {
+    let ws = &mgr.drawer.ws;
+    let tiled = tiled_windows(ws);
+    if tiled.is_empty() {
+        return Vec::new();
+    }
+    let name = layout_name(mgr);
+    let rects = if config::is_strip(name) {
+        strip_rects(
+            &ws.strip,
+            &tiled,
+            ws.focused,
+            strip_area(mgr, mi),
+            &mgr.cfg,
+            0,
+            config::strip_vertical(name),
+        )
+    } else {
+        let sizes = if name == "mosaic" {
+            mosaic_sizes(mgr, mi, &tiled)
+        } else {
+            Vec::new()
+        };
+        arrange(
+            name,
+            panel_of(mgr, mi),
+            tiled.len(),
+            mgr.cfg.inner_gap,
+            &sizes,
+            &ws.splits,
+            ratio(mgr),
+        )
+    };
+    if rects.len() < tiled.len() {
+        return Vec::new();
+    }
+    tiled.into_iter().zip(rects).collect()
+}
+
+/// Bring the board's windows in line with the members: gone ones out, new ones
+/// in where the layout would put them.
+unsafe fn sync(mgr: &mut Manager, mi: usize) {
+    let list = members();
+    let gone: Vec<isize> = mgr
+        .drawer
+        .ws
+        .windows
+        .iter()
+        .copied()
+        .filter(|h| !list.contains(h))
+        .collect();
+    for h in gone {
+        mgr.drawer.ws.windows.retain(|&w| w != h);
+        mgr.drawer.ws.strip.forget(h);
+    }
+    for h in list {
+        if mgr.drawer.ws.windows.contains(&h) {
+            continue;
+        }
+        natural_note(mgr, h);
+        let name = layout_name(mgr);
+        let tiled = tiled_windows(&mgr.drawer.ws);
+        if config::is_strip(name) {
+            let after = mgr.drawer.ws.focused;
+            mgr.drawer.ws.insert_column(&tiled, after, h);
+        } else if name == "mosaic" {
+            let i = mosaic_insert(
+                panel_of(mgr, mi),
+                &mosaic_sizes(mgr, mi, &tiled),
+                natural_px(mgr, mi, h),
+                0,
+                mgr.cfg.inner_gap,
+            );
+            let at = tiled
+                .get(i)
+                .and_then(|t| mgr.drawer.ws.windows.iter().position(|w| w == t))
+                .unwrap_or(mgr.drawer.ws.windows.len());
+            mgr.drawer.ws.windows.insert(at, h);
+        } else {
+            mgr.drawer.ws.windows.push(h);
+        }
+    }
+    if !tiled_windows(&mgr.drawer.ws).contains(&mgr.drawer.ws.focused) {
+        mgr.drawer.ws.focused = tiled_windows(&mgr.drawer.ws).first().copied().unwrap_or(0);
+    }
+}
+
+/// Scroll the drawer's strip to its focused column, per `scroll_center`.
+unsafe fn scroll(mgr: &mut Manager, mi: usize, snap: bool) {
+    let name = layout_name(mgr);
+    if !config::is_strip(name) {
+        return;
+    }
+    let tiled = tiled_windows(&mgr.drawer.ws);
+    let area = strip_area(mgr, mi);
+    if let Some(offset) = strip_show_offset(
+        &mgr.drawer.ws.strip,
+        &tiled,
+        mgr.drawer.ws.focused,
+        area,
+        &mgr.cfg,
+        center_mode(&mgr.cfg.scroll_center),
+        config::strip_vertical(name),
+        snap,
+    ) {
+        mgr.drawer.ws.strip.offset = offset;
     }
 }
 
@@ -332,29 +571,20 @@ pub(super) unsafe fn launch_missing(cfg: &Config, startup_only: bool) {
     }
 }
 
-fn rects_for(mgr: &Manager, mi: usize, list: &[isize]) -> Vec<(isize, RECT)> {
-    let m = &mgr.monitors[mi];
-    let area = panel(m.work_area, mgr.cfg.drawer_size);
-    // `astur`: the layout of the workspace underneath.
-    let layout = match mgr.cfg.drawer_layout.as_str() {
-        "astur" => mgr.layout(mi, m.active),
-        own => own,
-    };
-    let sizes = if layout == "mosaic" {
-        unsafe { mosaic_sizes(mgr, mi, list) }
-    } else {
-        Vec::new()
-    };
-    let cells = arrange(layout, area, list.len(), mgr.cfg.inner_gap, &sizes);
-    list.iter().copied().zip(cells).collect()
-}
-
 /// Draw it `at` of the way out (1 = in place, a little over = the bounce).
-unsafe fn place(shown: &Shown, at: f64) {
+/// `park` sends a strip column that is off this monitor out of every monitor.
+unsafe fn place(shown: &Shown, at: f64, park: bool) {
     let off = ((1.0 - at) * f64::from(shown.travel)).round() as i32;
+    let mut all = shown.others.clone();
+    all.push(shown.full);
     SUPPRESS.store(true, Ordering::Relaxed);
     for &(h, r) in &shown.rects {
-        let to = adjust_for_border(hwnd_from(h), rect_offset(r, 0, off));
+        let parked = park && shown.strip && classify(r, shown.full, &shown.others) == Vis::Park;
+        let to = if parked {
+            park_rect(adjust_for_border(hwnd_from(h), r), shown.full, &all)
+        } else {
+            adjust_for_border(hwnd_from(h), rect_offset(r, 0, off))
+        };
         let _ = SetWindowPos(
             hwnd_from(h),
             None,
@@ -366,9 +596,200 @@ unsafe fn place(shown: &Shown, at: f64) {
         );
     }
     SUPPRESS.store(false, Ordering::Relaxed);
+    let fade = at.clamp(0.0, 1.0);
+    let alpha = (f64::from(shown.dim) * fade).round() as u8;
+    // Blurred, the picture is darkened already and the window only fades.
+    let main = if *BACKDROP.lock().unwrap() != 0 {
+        (255.0 * fade).round() as u8
+    } else {
+        alpha
+    };
     let dim = hwnd_from(DIM.load(Ordering::Relaxed));
-    let alpha = (f64::from(shown.dim) * at.clamp(0.0, 1.0)).round() as u8;
-    let _ = SetLayeredWindowAttributes(dim, COLORREF(0), alpha, LWA_ALPHA);
+    let _ = SetLayeredWindowAttributes(dim, COLORREF(0), main, LWA_ALPHA);
+    let edge = hwnd_from(DIM_EDGE.load(Ordering::Relaxed));
+    let _ = SetLayeredWindowAttributes(edge, COLORREF(0), alpha, LWA_ALPHA);
+}
+
+/// The dim is shrunk this much before it is blurred: cheaper, and softer.
+const BLUR_SHRINK: usize = 8;
+const BLUR_RADIUS: usize = 3;
+
+/// Soften `px` (`w` x `h`, 0RGB) and keep `keep`/255 of its light: the screen
+/// shrunk, box-blurred three times, and stretched back.
+fn soften(px: &mut [u32], w: usize, h: usize, keep: u32) {
+    if w == 0 || h == 0 || px.len() < w * h {
+        return;
+    }
+    let (sw, sh) = (w.div_ceil(BLUR_SHRINK), h.div_ceil(BLUR_SHRINK));
+    let split = |p: u32| [p & 0xFF, (p >> 8) & 0xFF, (p >> 16) & 0xFF];
+    let mut small = vec![[0u32; 3]; sw * sh];
+    for (i, out) in small.iter_mut().enumerate() {
+        let (x0, y0) = (i % sw * BLUR_SHRINK, i / sw * BLUR_SHRINK);
+        let (mut sum, mut n) = ([0u32; 3], 0);
+        for y in y0..(y0 + BLUR_SHRINK).min(h) {
+            for &p in &px[y * w + x0..y * w + (x0 + BLUR_SHRINK).min(w)] {
+                let c = split(p);
+                sum = [sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]];
+                n += 1;
+            }
+        }
+        *out = sum.map(|v| v / n);
+    }
+    let mut back = small.clone();
+    for _ in 0..3 {
+        box_blur(&small, &mut back, sw, sh, (1, sw));
+        box_blur(&back, &mut small, sh, sw, (sw, 1));
+    }
+    // Bilinear, in 1/256ths, each sample at its block's middle.
+    let at = |v: usize, len: usize| {
+        let f = ((v * 256 + 128) / BLUR_SHRINK).saturating_sub(128);
+        let i = (f / 256).min(len - 1);
+        (i, (i + 1).min(len - 1), (f % 256) as u32)
+    };
+    let mix =
+        |a: [u32; 3], b: [u32; 3], t: u32| [0, 1, 2].map(|c| (a[c] * (256 - t) + b[c] * t) >> 8);
+    let columns: Vec<_> = (0..w).map(|x| at(x, sw)).collect();
+    for y in 0..h {
+        let (y0, y1, ty) = at(y, sh);
+        let row: Vec<[u32; 3]> = (0..sw)
+            .map(|x| mix(small[y0 * sw + x], small[y1 * sw + x], ty))
+            .collect();
+        for (out, &(x0, x1, tx)) in px[y * w..(y + 1) * w].iter_mut().zip(&columns) {
+            let c = mix(row[x0], row[x1], tx).map(|v| v * keep / 255);
+            *out = c[0] | (c[1] << 8) | (c[2] << 16);
+        }
+    }
+}
+
+/// One box-blur pass along `lines` of `len` samples; `step` and `stride` are
+/// the distance between two samples and between two lines.
+fn box_blur(
+    from: &[[u32; 3]],
+    to: &mut [[u32; 3]],
+    len: usize,
+    lines: usize,
+    (step, stride): (usize, usize),
+) {
+    for line in 0..lines {
+        for i in 0..len {
+            let (a, b) = (
+                i.saturating_sub(BLUR_RADIUS),
+                (i + BLUR_RADIUS).min(len - 1),
+            );
+            let mut sum = [0u32; 3];
+            for j in a..=b {
+                let c = from[line * stride + j * step];
+                sum = [sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]];
+            }
+            let n = (b - a + 1) as u32;
+            to[line * stride + i * step] = sum.map(|v| v / n);
+        }
+    }
+}
+
+/// The screen over `area`, blurred and darkened by the dim's `alpha`, as a
+/// bitmap. Taken before the drawer shows anything there.
+unsafe fn blurred(area: RECT, alpha: u8) -> Option<HBITMAP> {
+    let (w, h) = (area.right - area.left, area.bottom - area.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let screen = GetDC(None);
+    let memory = CreateCompatibleDC(screen);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = core::ptr::null_mut::<c_void>();
+    let made = CreateDIBSection(
+        screen,
+        &info,
+        DIB_RGB_COLORS,
+        &mut bits,
+        HANDLE::default(),
+        0,
+    );
+    let mut out = None;
+    if let Ok(bitmap) = made {
+        let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+        let copied = BitBlt(
+            memory,
+            0,
+            0,
+            w,
+            h,
+            screen,
+            area.left,
+            area.top,
+            SRCCOPY | CAPTUREBLT,
+        )
+        .is_ok();
+        SelectObject(memory, old);
+        let _ = GdiFlush();
+        if copied && !bits.is_null() {
+            let (w, h) = (w as usize, h as usize);
+            let px = core::slice::from_raw_parts_mut(bits.cast::<u32>(), w * h);
+            soften(px, w, h, 255 - u32::from(alpha));
+            out = Some(bitmap);
+        } else {
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        }
+    }
+    let _ = DeleteDC(memory);
+    ReleaseDC(None, screen);
+    out
+}
+
+/// Hand the dim its picture (None: plain black again) and free the last one.
+unsafe fn set_backdrop(bitmap: Option<HBITMAP>) {
+    let mut current = BACKDROP.lock().unwrap();
+    let old = std::mem::replace(&mut *current, bitmap.map_or(0, |b| b.0 as isize));
+    if old != 0 {
+        let _ = DeleteObject(HGDIOBJ(old as *mut c_void));
+    }
+}
+
+/// Draw the blurred picture, if the dim has one.
+unsafe fn paint_backdrop(h: HWND, dc: HDC) -> bool {
+    let current = BACKDROP.lock().unwrap();
+    if *current == 0 || h.0 as isize != DIM.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut r = RECT::default();
+    if GetClientRect(h, &mut r).is_err() {
+        return false;
+    }
+    let memory = CreateCompatibleDC(dc);
+    let old = SelectObject(memory, HGDIOBJ(*current as *mut c_void));
+    let _ = BitBlt(dc, 0, 0, r.right, r.bottom, memory, 0, 0, SRCCOPY);
+    SelectObject(memory, old);
+    let _ = DeleteDC(memory);
+    true
+}
+
+/// The part of `all` a dim of `covered` leaves free, if any: one side only.
+fn leftover(all: RECT, covered: RECT) -> Option<RECT> {
+    let mut r = covered;
+    if covered.bottom < all.bottom {
+        (r.top, r.bottom) = (covered.bottom, all.bottom);
+    } else if covered.right < all.right {
+        (r.left, r.right) = (covered.right, all.right);
+    } else if covered.top > all.top {
+        (r.top, r.bottom) = (all.top, covered.top);
+    } else if covered.left > all.left {
+        (r.left, r.right) = (all.left, covered.left);
+    } else {
+        return None;
+    }
+    Some(r)
 }
 
 /// What the dim covers with no bar to go under: the workspace, never the whole
@@ -381,27 +802,39 @@ fn backdrop(work: RECT, full: RECT) -> RECT {
     r
 }
 
-/// Members on top (under the bar when there is one), the dim just under them.
-unsafe fn raise(mgr: &Manager, mi: usize, shown: &Shown) {
+unsafe fn topmost(h: HWND) -> bool {
+    GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
+}
+
+/// Where the dim goes: (the window it goes under, its rect, what it has to
+/// cover with the edge window's help).
+unsafe fn dim_area(mgr: &Manager, mi: usize) -> (HWND, RECT, RECT) {
     let m = &mgr.monitors[mi];
-    let topmost = |h: HWND| GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
     // Under a topmost bar the dim reaches the screen's edges behind it, one
     // pixel short of the monitor (glide_box). A bar that is not topmost would
     // take what goes under it down: then the dim stops at its strip.
     let bar = bar_box(mgr, m).1;
-    let (under_bar, a) = if bar != 0 && topmost(hwnd_from(bar)) {
-        (hwnd_from(bar), glide_box(m.full, m.work_area))
+    if bar != 0 && topmost(hwnd_from(bar)) {
+        (hwnd_from(bar), glide_box(m.full, m.work_area), m.full)
     } else {
-        (HWND_TOPMOST, backdrop(m.work_area, m.full))
-    };
+        (HWND_TOPMOST, backdrop(m.work_area, m.full), m.work_area)
+    }
+}
+
+/// Members on top (under the bar when there is one), the dim just under them.
+unsafe fn raise(mgr: &Manager, mi: usize, shown: &Shown) {
+    let (under_bar, a, all) = dim_area(mgr, mi);
+    let edge = hwnd_from(DIM_EDGE.load(Ordering::Relaxed));
     SUPPRESS.store(true, Ordering::Relaxed);
     let dim = hwnd_from(DIM.load(Ordering::Relaxed));
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
     // Windows ignores "topmost" for this window unless it is told "not
     // topmost" just before.
-    if !topmost(dim) {
-        let _ = SetWindowPos(dim, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-        let _ = SetWindowPos(dim, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    for w in [dim, edge] {
+        if !topmost(w) {
+            let _ = SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        }
     }
     // Shown and placed in one call, so no frame of it lands over the bar.
     let _ = SetWindowPos(
@@ -413,8 +846,25 @@ unsafe fn raise(mgr: &Manager, mi: usize, shown: &Shown) {
         a.bottom - a.top,
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
-    // Each goes right under the bar, so the first of the list ends on top.
-    for &(h, _) in shown.rects.iter().rev() {
+    // The same window keeps its old pixels until told.
+    let _ = InvalidateRect(dim, None, true);
+    let _ = UpdateWindow(dim);
+    if let Some(e) = leftover(all, a) {
+        let _ = SetWindowPos(
+            edge,
+            under_bar,
+            e.left,
+            e.top,
+            e.right - e.left,
+            e.bottom - e.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    // Each goes right under the bar, so the first of the list ends on top,
+    // then the focused one above it (monocle).
+    let focused = mgr.drawer.ws.focused;
+    let top = shown.rects.iter().filter(|e| e.0 == focused);
+    for &(h, _) in shown.rects.iter().rev().chain(top) {
         let _ = SetWindowPos(hwnd_from(h), under_bar, 0, 0, 0, 0, flags);
     }
     SUPPRESS.store(false, Ordering::Relaxed);
@@ -452,24 +902,53 @@ unsafe fn prepare(mgr: &mut Manager) -> bool {
             _ => {}
         }
     }
+    sync(mgr, mi);
+    scroll(mgr, mi, true);
+    let rects = layout_rects(mgr, mi);
+    let area = panel_of(mgr, mi);
     let m = &mgr.monitors[mi];
-    let rects = rects_for(mgr, mi, &list);
-    let area = panel(m.work_area, mgr.cfg.drawer_size);
+    let others: Vec<RECT> = mgr
+        .monitors
+        .iter()
+        .filter(|o| o.hmon != m.hmon)
+        .map(|o| o.full)
+        .collect();
     let from_top = swipe_dir() > 0;
+    // With a screen on that side the windows would slide across it (and be
+    // resized for its scale): a short slide instead.
+    let beyond = others.iter().any(|o| {
+        let side = if from_top {
+            o.bottom <= m.full.top
+        } else {
+            o.top >= m.full.bottom
+        };
+        side && o.left < m.full.right && o.right > m.full.left
+    });
+    let travel = match (beyond, from_top) {
+        (true, true) => -dpi_px(80, monitor_dpi(m.hmon)),
+        (true, false) => dpi_px(80, monitor_dpi(m.hmon)),
+        (false, true) => m.full.top - area.bottom,
+        (false, false) => m.full.bottom - area.top,
+    };
     let shown = Shown {
         monitor: m.hmon,
-        travel: if from_top {
-            m.full.top - area.bottom
-        } else {
-            m.full.bottom - area.top
-        },
+        full: m.full,
+        others,
+        strip: config::is_strip(layout_name(mgr)),
+        travel,
         dim: (mgr.cfg.drawer_dim.clamp(0, 90) * 255 / 100) as u8,
         rects,
         at: 0.0,
         previous,
     };
     OPEN.store(true, Ordering::Relaxed);
-    place(&shown, 0.0);
+    let picture = BLUR.load(Ordering::Relaxed);
+    set_backdrop(
+        picture
+            .then(|| blurred(dim_area(mgr, mi).1, shown.dim))
+            .flatten(),
+    );
+    place(&shown, 0.0, true);
     SUPPRESS.store(true, Ordering::Relaxed);
     for &(h, _) in &shown.rects {
         unmark_hidden_by_us(h);
@@ -479,7 +958,7 @@ unsafe fn prepare(mgr: &mut Manager) -> bool {
     for &(h, _) in &shown.rects {
         unmaximize(h);
     }
-    place(&shown, 0.0);
+    place(&shown, 0.0, true);
     raise(mgr, mi, &shown);
     *SHOWN.lock().unwrap() = Some(shown);
     true
@@ -497,7 +976,7 @@ unsafe fn settle(open: bool) {
     loop {
         let t = (start.elapsed().as_secs_f64() * 1000.0 / SLIDE_MS).min(1.0);
         let at = swipe_settle(from, open, over, t);
-        place(&shown, at);
+        place(&shown, at, true);
         if t >= 1.0 {
             break;
         }
@@ -506,23 +985,36 @@ unsafe fn settle(open: bool) {
         }
     }
     shown.at = if open { 1.0 } else { 0.0 };
+    if open {
+        reassert(&shown);
+    }
     *SHOWN.lock().unwrap() = Some(shown);
+}
+
+/// Some apps put their own size back right after being shown or moved: say it
+/// once more.
+unsafe fn reassert(shown: &Shown) {
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    place(shown, 1.0, true);
 }
 
 /// The slide is over: focus the first window.
 unsafe fn arrived(mgr: &mut Manager) {
-    let first = SHOWN
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|s| s.rects.first().map(|&(h, _)| h));
-    if let Some(h) = first {
-        if let Some((mi, wi)) = mgr.locate(h) {
-            mgr.monitors[mi].workspaces[wi].focused = h;
-            focus_window(h);
-        }
+    let h = mgr.drawer.ws.focused;
+    if h != 0 && is_member(h) {
+        note_focus(mgr, h);
+        focus_window(h);
     }
     launch_missing(&mgr.cfg, false);
+}
+
+/// The workspace underneath holds the window too: keys that read the manager's
+/// focus must find it.
+fn note_focus(mgr: &mut Manager, h: isize) {
+    if let Some((mi, wi)) = mgr.locate(h) {
+        mgr.focused_mon = mi;
+        mgr.monitors[mi].workspaces[wi].focused = h;
+    }
 }
 
 /// The windows leave the screen and the dim with them.
@@ -537,6 +1029,7 @@ unsafe fn gone(mgr: &mut Manager, restore_focus: bool) {
         }
     }
     let _ = ShowWindow(hwnd_from(DIM.load(Ordering::Relaxed)), SW_HIDE);
+    let _ = ShowWindow(hwnd_from(DIM_EDGE.load(Ordering::Relaxed)), SW_HIDE);
     for &(h, _) in &shown.rects {
         if is_member(h) {
             refocus(mgr, h);
@@ -586,7 +1079,7 @@ pub(super) unsafe fn drag(mgr: &mut Manager, opening: bool, percent: u8) {
     if let Some(shown) = SHOWN.lock().unwrap().as_mut() {
         let p = f64::from(percent.min(100)) / 100.0;
         shown.at = if opening { p } else { 1.0 - p };
-        place(shown, shown.at);
+        place(shown, shown.at, true);
     }
 }
 
@@ -609,8 +1102,9 @@ pub(super) unsafe fn release(mgr: &mut Manager, opening: bool, commit: bool) {
     }
 }
 
-/// Lay the open drawer out again after its windows changed.
-unsafe fn relayout(mgr: &mut Manager) {
+/// Lay the open drawer out again after its windows, order or layout changed.
+/// `dragged` glides from where the user left it.
+unsafe fn relayout(mgr: &mut Manager, dragged: Option<isize>) {
     if !OPEN.load(Ordering::Relaxed) {
         return;
     }
@@ -621,28 +1115,32 @@ unsafe fn relayout(mgr: &mut Manager) {
         *SHOWN.lock().unwrap() = Some(shown);
         return;
     };
-    let list: Vec<isize> = members()
-        .into_iter()
-        .filter(|&h| IsWindow(hwnd_from(h)).as_bool() && !IsIconic(hwnd_from(h)).as_bool())
-        .collect();
-    for &h in &list {
+    for h in members() {
         unmaximize(h);
     }
-    let to = rects_for(mgr, mi, &list);
+    sync(mgr, mi);
+    scroll(mgr, mi, false);
+    let to = layout_rects(mgr, mi);
     // Each glides from where it was, like a retile.
     let from: Vec<RECT> = to
         .iter()
         .map(|&(h, r)| {
-            let old = shown.rects.iter().find(|&&(w, _)| w == h).map(|&(_, r)| r);
+            let old = shown
+                .rects
+                .iter()
+                .find(|&&(w, _)| w == h && Some(w) != dragged)
+                .map(|&(_, r)| r);
             old.or_else(|| frame_bounds(hwnd_from(h))).unwrap_or(r)
         })
         .collect();
+    let moved = to.iter().zip(&from).any(|(&(_, a), &b)| a != b);
     shown.at = 1.0;
+    shown.strip = config::is_strip(layout_name(mgr));
     shown.rects = to.clone();
     raise(mgr, mi, &shown);
     let ms = f64::from(mgr.cfg.animation_ms);
     let start = Instant::now();
-    let animate = mgr.cfg.animations && ms > 0.0;
+    let animate = moved && mgr.cfg.animations && ms > 0.0;
     loop {
         let t = start.elapsed().as_secs_f64() * 1000.0 / ms;
         if !animate || t >= 1.0 {
@@ -658,14 +1156,58 @@ unsafe fn relayout(mgr: &mut Manager) {
                 bottom: mix(begin.bottom, end.bottom),
             };
         }
-        place(&shown, 1.0);
+        place(&shown, 1.0, false);
         if DwmFlush().is_err() {
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
     }
     shown.rects = to;
-    place(&shown, 1.0);
+    place(&shown, 1.0, true);
+    if moved {
+        reassert(&shown);
+    }
     *SHOWN.lock().unwrap() = Some(shown);
+}
+
+/// Focus `h` in the open drawer, scrolled to and on top.
+unsafe fn focus(mgr: &mut Manager, h: isize) {
+    mgr.drawer.ws.focused = h;
+    relayout(mgr, None);
+    note_focus(mgr, h);
+    focus_window(h);
+    if mgr.cfg.cursor_follows_focus {
+        center(h);
+    }
+    bump_follow_settle();
+}
+
+unsafe fn center(h: isize) {
+    let at = SHOWN
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|s| s.rects.iter().find(|e| e.0 == h).map(|e| (e.1, s.full)));
+    if let Some((r, full)) = at {
+        let x = ((r.left + r.right) / 2).clamp(full.left, full.right - 1);
+        let y = ((r.top + r.bottom) / 2).clamp(full.top, full.bottom - 1);
+        let _ = SetCursorPos(x, y);
+    }
+}
+
+/// Windows focused one of its windows (a click, Alt+Tab): remember it, and
+/// bring its column in. False when it is not the open drawer's.
+pub(super) unsafe fn focused(mgr: &mut Manager, h: isize) -> bool {
+    if !OPEN.load(Ordering::Relaxed) || !is_member(h) {
+        return false;
+    }
+    let changed = mgr.drawer.ws.focused != h;
+    mgr.drawer.ws.focused = h;
+    note_focus(mgr, h);
+    // Never under a hand that is dragging it.
+    if changed && NATIVE_DRAG.load(Ordering::Relaxed) == 0 && !ANY_DRAG.load(Ordering::Relaxed) {
+        relayout(mgr, None);
+    }
+    true
 }
 
 /// A new window of a drawer app, already tracked on a workspace.
@@ -674,8 +1216,8 @@ pub(super) unsafe fn adopt(mgr: &mut Manager, h: isize) {
     if OPEN.load(Ordering::Relaxed) {
         unmark_hidden_by_us(h);
         let _ = ShowWindow(hwnd_from(h), SW_SHOWNA);
-        relayout(mgr);
-        focus_window(h);
+        relayout(mgr, None);
+        focus(mgr, h);
     } else {
         put_away(h);
         refocus(mgr, h);
@@ -693,8 +1235,32 @@ pub(super) unsafe fn left(mgr: &mut Manager, h: isize) {
     if !is_member(h) {
         return;
     }
+    let next = (mgr.drawer.ws.focused == h).then(|| neighbour(&mgr.drawer.ws, h));
     forget(h);
-    relayout(mgr);
+    mgr.drawer.ws.windows.retain(|&w| w != h);
+    mgr.drawer.ws.strip.forget(h);
+    if let Some(n) = next {
+        mgr.drawer.ws.focused = n;
+    }
+    relayout(mgr, None);
+    // Else Windows picks a window under the dim, and the drawer closes.
+    if OPEN.load(Ordering::Relaxed) {
+        if let Some(n) = next.filter(|&n| n != 0) {
+            focus(mgr, n);
+        }
+    }
+}
+
+/// The window before `h` in the drawer, else the one after it, else none.
+fn neighbour(ws: &Workspace, h: isize) -> isize {
+    let Some(i) = ws.windows.iter().position(|&w| w == h) else {
+        return ws.windows.first().copied().unwrap_or(0);
+    };
+    i.checked_sub(1)
+        .and_then(|j| ws.windows.get(j))
+        .or_else(|| ws.windows.get(i + 1))
+        .copied()
+        .unwrap_or(0)
 }
 
 /// The single shortcut: the focused window into the drawer, or out of it onto
@@ -716,7 +1282,7 @@ pub(super) unsafe fn put_in(mgr: &mut Manager, h: isize) {
     }
     enrol(mgr, h);
     if OPEN.load(Ordering::Relaxed) {
-        relayout(mgr);
+        relayout(mgr, None);
     } else {
         put_away(h);
         refocus(mgr, h);
@@ -781,6 +1347,7 @@ pub(super) unsafe fn focused_elsewhere(mgr: &mut Manager, h: isize) {
 /// Turned off: every window it held is an ordinary one again.
 pub(super) unsafe fn disband(mgr: &mut Manager) {
     close(mgr, false);
+    mgr.drawer.ws = Workspace::new();
     for h in members() {
         forget(h);
         unmark_hidden_by_us(h);
@@ -797,6 +1364,489 @@ pub(super) unsafe fn disband(mgr: &mut Manager) {
     for mi in 0..mgr.monitors.len() {
         retile_monitor(mgr, mi);
     }
+}
+
+/// The open drawer's share of the manager's commands: keys and mouse act on
+/// its windows as on a workspace. True when `cmd` is done with.
+pub(super) unsafe fn command(mgr: &mut Manager, cmd: &Cmd) -> bool {
+    if !OPEN.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(mi) = SHOWN
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|s| mgr.mon_by_hmon(s.monitor))
+    else {
+        return false;
+    };
+    let h = mgr.drawer.ws.focused;
+    match *cmd {
+        Cmd::SetLayout(ref name) => set_layout(mgr, mi, name),
+        Cmd::CycleLayout(d) => set_layout(mgr, mi, if d > 0 { "next" } else { "previous" }),
+        Cmd::DragMoved(w, x, y, r) if is_member(w) => {
+            place_drag(DragFrame {
+                hwnd: w,
+                rect: r,
+                resize: false,
+            });
+            dropped(mgr, mi, w, POINT { x, y }, r);
+        }
+        Cmd::DragResized(w, rect) if is_member(w) => resized(mgr, mi, w, rect),
+        Cmd::RetileFor(w) if is_member(w) => relayout(mgr, None),
+        Cmd::CloseFocused => {
+            if h != 0 {
+                let _ = PostMessageW(hwnd_from(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        // Out of the drawer first; the command then moves it.
+        Cmd::MoveToWs(_) => {
+            take_out(mgr, h);
+            return false;
+        }
+        Cmd::ToggleFloat | Cmd::ToggleTabbed => {}
+        Cmd::FocusGeo(dir) => {
+            let items = layout_rects(mgr, mi);
+            let from = items.iter().position(|e| e.0 == h).unwrap_or(0);
+            if !items.is_empty() {
+                if let Some(t) = pick_directional(&items, from, dir) {
+                    focus(mgr, items[t].0);
+                }
+            }
+        }
+        Cmd::FocusDir(d) => {
+            if let Some(t) = focus_step(&mgr.drawer.ws, d) {
+                focus(mgr, t);
+            }
+        }
+        Cmd::ScrollWheel { steps, carry, .. } => {
+            let step = if carry {
+                Cmd::ScrollMove(steps)
+            } else {
+                Cmd::ScrollFocus(steps)
+            };
+            edit(mgr, mi, &step);
+        }
+        Cmd::MoveGeo(_)
+        | Cmd::SwapDir(_)
+        | Cmd::PromoteMaster
+        | Cmd::MaximizeColumn
+        | Cmd::ResizeMaster(_)
+        | Cmd::ResizeTile(_)
+        | Cmd::ScrollFocus(_)
+        | Cmd::ScrollMove(_)
+        | Cmd::CycleWidth
+        | Cmd::CycleHeight
+        | Cmd::CenterColumn
+        | Cmd::ConsumeOrExpel(_)
+        | Cmd::ColumnEdge { .. } => edit(mgr, mi, cmd),
+        _ => return false,
+    }
+    true
+}
+
+unsafe fn set_layout(mgr: &mut Manager, mi: usize, arg: &str) {
+    let cur = layout_name(mgr);
+    let Some(new) = config::layout_step(&cycle(&mgr.cfg.layout_cycle), cur, arg) else {
+        return;
+    };
+    if new == cur || new == "floating" {
+        return;
+    }
+    mgr.drawer.layout = Some(new);
+    if mgr.cfg.remember_layouts {
+        queue_manager_state(mgr);
+    }
+    scroll(mgr, mi, true);
+    relayout(mgr, None);
+    let h = mgr.drawer.ws.focused;
+    if h != 0 {
+        focus(mgr, h);
+    }
+}
+
+/// A key that moves or resizes the focused window, or moves along a strip.
+unsafe fn edit(mgr: &mut Manager, mi: usize, cmd: &Cmd) {
+    let h = mgr.drawer.ws.focused;
+    if h == 0 {
+        return;
+    }
+    let name = layout_name(mgr);
+    if config::is_strip(name) {
+        strip_edit(mgr, mi, h, cmd, config::strip_vertical(name));
+    } else {
+        tile_edit(mgr, mi, h, cmd, name);
+    }
+    let h = mgr.drawer.ws.focused;
+    focus(mgr, h);
+}
+
+unsafe fn strip_edit(mgr: &mut Manager, mi: usize, h: isize, cmd: &Cmd, vertical: bool) {
+    let turn = |d: Dir| match (vertical, d) {
+        (false, d) => d,
+        (true, Dir::Up) => Dir::Left,
+        (true, Dir::Down) => Dir::Right,
+        (true, Dir::Left) => Dir::Up,
+        (true, Dir::Right) => Dir::Down,
+    };
+    let default = mgr.cfg.scroll_default_width;
+    let stack = mgr.cfg.scroll_move == "stack";
+    let tiled = tiled_windows(&mgr.drawer.ws);
+    let cols = mgr.drawer.ws.strip.columns(&tiled);
+    let at = locate_tile(&cols, h).map(|p| p.0);
+    let ws = &mut mgr.drawer.ws;
+    let column = |ws: &Workspace, c: Option<usize>| c.map(|c| column_entry(&ws.strip, &cols[c]));
+    match *cmd {
+        Cmd::MoveGeo(d) => {
+            match turn(d) {
+                Dir::Left => ws.move_step(&tiled, h, -1, stack),
+                Dir::Right => ws.move_step(&tiled, h, 1, stack),
+                Dir::Up => ws.move_tile(&tiled, h, -1),
+                Dir::Down => ws.move_tile(&tiled, h, 1),
+            };
+        }
+        Cmd::SwapDir(d) => {
+            ws.move_step(&tiled, h, d, stack);
+        }
+        Cmd::ScrollMove(n) => {
+            for _ in 0..n.unsigned_abs() {
+                let tiled = tiled_windows(ws);
+                if !ws.move_step(&tiled, h, n.signum(), stack) {
+                    break;
+                }
+            }
+        }
+        Cmd::ScrollFocus(n) => {
+            if let Some(t) = column(ws, column_target(at, n, cols.len())) {
+                ws.focused = t;
+            }
+        }
+        Cmd::ColumnEdge { last, carry: false } => {
+            let edge = if last {
+                cols.len().checked_sub(1)
+            } else {
+                (!cols.is_empty()).then_some(0)
+            };
+            if let Some(t) = column(ws, edge) {
+                ws.focused = t;
+            }
+        }
+        Cmd::ColumnEdge { last, carry: true } => {
+            ws.move_column_to_edge(&tiled, h, last);
+        }
+        Cmd::ResizeMaster(d) => ws.strip.adjust_width(h, 0.1 * d.signum(), default),
+        Cmd::PromoteMaster | Cmd::MaximizeColumn => ws.strip.toggle_maximize(h, default),
+        Cmd::CycleWidth => ws
+            .strip
+            .cycle_width(h, &mgr.cfg.scroll_width_presets, default),
+        Cmd::CycleHeight => {
+            ws.strip
+                .cycle_tile_height(&tiled, h, &mgr.cfg.scroll_height_presets);
+        }
+        Cmd::ResizeTile(d) => {
+            ws.strip.adjust_tile_height(&tiled, h, d);
+        }
+        Cmd::ConsumeOrExpel(d) => {
+            ws.consume_or_expel(&tiled, h, d);
+        }
+        Cmd::CenterColumn => {
+            let area = strip_area(mgr, mi);
+            if let Some(offset) = strip_show_offset(
+                &mgr.drawer.ws.strip,
+                &tiled,
+                h,
+                area,
+                &mgr.cfg,
+                Center::Always,
+                vertical,
+                false,
+            ) {
+                mgr.drawer.ws.strip.offset = offset;
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn tile_edit(mgr: &mut Manager, mi: usize, h: isize, cmd: &Cmd, name: &str) {
+    let tiled = tiled_windows(&mgr.drawer.ws);
+    let Some(idx) = tiled.iter().position(|&w| w == h) else {
+        return;
+    };
+    match *cmd {
+        Cmd::MoveGeo(d) => {
+            let items = layout_rects(mgr, mi);
+            if let Some(t) = pick_directional(&items, idx, d) {
+                swap_windows(&mut mgr.drawer.ws.windows, h, items[t].0);
+            }
+        }
+        Cmd::SwapDir(d) => {
+            let other = tiled[(idx as i32 + d).rem_euclid(tiled.len() as i32) as usize];
+            swap_windows(&mut mgr.drawer.ws.windows, h, other);
+        }
+        // Mosaic: to the slot nearest the middle. Else: first in order.
+        Cmd::PromoteMaster | Cmd::MaximizeColumn => {
+            if name == "mosaic" {
+                let area = panel_of(mgr, mi);
+                let mid = (area.left + area.right, area.top + area.bottom);
+                for _ in 0..tiled.len() {
+                    let now = tiled_windows(&mgr.drawer.ws);
+                    let Some(k) = now.iter().position(|&w| w == h) else {
+                        break;
+                    };
+                    let sizes = mosaic_sizes(mgr, mi, &now);
+                    let j = mosaic_pick(area, &sizes, 0, mgr.cfg.inner_gap, k, mid);
+                    if j == k {
+                        break;
+                    }
+                    swap_windows(&mut mgr.drawer.ws.windows, h, now[j]);
+                }
+            } else {
+                swap_windows(&mut mgr.drawer.ws.windows, h, tiled[0]);
+            }
+        }
+        Cmd::ResizeMaster(d) => grow(mgr, mi, h, d, name),
+        Cmd::ResizeTile(d) => grow(mgr, mi, h, 0.05 * d.signum(), name),
+        _ => {}
+    }
+}
+
+/// Grow (`delta` > 0) or shrink the focused window, as the layout sizes it.
+unsafe fn grow(mgr: &mut Manager, mi: usize, h: isize, delta: f32, name: &str) {
+    let tiled = tiled_windows(&mgr.drawer.ws);
+    let n = tiled.len();
+    match name {
+        "master" => mgr.drawer.ratio = Some((ratio(mgr) + delta).clamp(0.15, 0.85)),
+        "mosaic" => {
+            let k = if delta > 0.0 { 1.1 } else { 1.0 / 1.1 };
+            let (w, hh) = natural_px(mgr, mi, h);
+            let s = |v: i32| ((f64::from(v) * k).round() as i32).max(32);
+            natural_store(mgr, mi, h, (s(w), s(hh)));
+        }
+        "dwindle" if n >= 2 => {
+            if let Some(idx) = tiled.iter().position(|&w| w == h) {
+                let (level, rest) = if idx < n - 1 {
+                    (idx, false)
+                } else {
+                    (n - 2, true)
+                };
+                let splits = &mut mgr.drawer.ws.splits;
+                if splits.len() < n - 1 {
+                    splits.resize(n - 1, 0.5);
+                }
+                let cur = split_ratio(splits, level);
+                let next = if rest { cur - delta } else { cur + delta };
+                splits[level] = next.clamp(0.05, 0.95);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A drawer window moved with the mouse and released at `pt`: the same drop as
+/// on a workspace.
+unsafe fn dropped(mgr: &mut Manager, mi: usize, h: isize, pt: POINT, released: RECT) {
+    let name = layout_name(mgr);
+    let items = layout_rects(mgr, mi);
+    let area = panel_of(mgr, mi);
+    let target = items
+        .iter()
+        .find(|&&(w, r)| {
+            w != h && pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+        })
+        .map(|&(w, _)| w);
+    if config::is_strip(name) {
+        let v = config::strip_vertical(name);
+        let tr = |r: RECT| if v { transpose(r) } else { r };
+        let own = items.iter().find(|e| e.0 == h).map(|e| tr(e.1));
+        let on = items
+            .iter()
+            .find(|e| Some(e.0) == target)
+            .map(|&(w, r)| (w, tr(r)));
+        let tiles: Vec<(isize, RECT)> = items
+            .iter()
+            .filter(|e| e.0 != h)
+            .map(|&(w, r)| (w, tr(r)))
+            .collect();
+        let p = if v { POINT { x: pt.y, y: pt.x } } else { pt };
+        let view = tr(mgr.monitors[mi].work_area);
+        if let Some(zone) = drop_zone(p, on, own, view, &tiles, &[]) {
+            let others: Vec<isize> = tiled_windows(&mgr.drawer.ws)
+                .into_iter()
+                .filter(|&w| w != h)
+                .collect();
+            mgr.drawer.ws.insert_in_strip(&others, h, Some(zone));
+        }
+    } else if name == "mosaic" {
+        let tiled = tiled_windows(&mgr.drawer.ws);
+        if let Some(k) = tiled.iter().position(|&w| w == h) {
+            let c = (
+                released.left + released.right,
+                released.top + released.bottom,
+            );
+            let sizes = mosaic_sizes(mgr, mi, &tiled);
+            let j = mosaic_pick(area, &sizes, 0, mgr.cfg.inner_gap, k, c);
+            if j != k {
+                swap_windows(&mut mgr.drawer.ws.windows, h, tiled[j]);
+            }
+        }
+    } else if let Some(t) = target {
+        swap_windows(&mut mgr.drawer.ws.windows, h, t);
+    }
+    mgr.drawer.ws.focused = h;
+    note_focus(mgr, h);
+    relayout(mgr, Some(h));
+    focus_window(h);
+}
+
+/// A drawer window resized with the mouse (`rect` from Win+drag, None = a
+/// native drag, already landed): the layout takes the new size, or it snaps
+/// back.
+unsafe fn resized(mgr: &mut Manager, mi: usize, h: isize, rect: Option<RECT>) {
+    let live = match rect {
+        Some(r) => r,
+        None => {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd_from(h), &mut r).is_err() {
+                return relayout(mgr, Some(h));
+            }
+            r
+        }
+    };
+    let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+    let Some(slot) = layout_rects(mgr, mi)
+        .into_iter()
+        .find(|e| e.0 == h)
+        .map(|e| e.1)
+    else {
+        return;
+    };
+    let placed = adjust_for_border(hwnd_from(h), slot);
+    if rect.is_none() {
+        // A title-bar drag that kept the size is a move.
+        let start = native_drag_start_size(h).unwrap_or_else(|| size(placed));
+        if !mosaic_drop_resized(Some(start), size(live), size(slot), size(slot)) {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            return dropped(mgr, mi, h, pt, live);
+        }
+    }
+    let name = layout_name(mgr);
+    let tiled = tiled_windows(&mgr.drawer.ws);
+    let area = panel_of(mgr, mi);
+    let inner = mgr.cfg.inner_gap;
+    if config::is_strip(name) {
+        let v = config::strip_vertical(name);
+        let tr = |r: RECT| if v { transpose(r) } else { r };
+        let tile = strip_area(mgr, mi);
+        let (slot, view) = (tr(slot), tr(tile.0));
+        let (new_w, new_h) = strip_resize(tr(live), tr(placed), slot);
+        let default = mgr.cfg.scroll_default_width;
+        let ws = &mut mgr.drawer.ws;
+        if let Some(px) = new_w {
+            let cols = ws.strip.columns(&tiled);
+            let widths: Vec<f32> = ws
+                .strip
+                .strip_cols(&cols, ws.focused, default)
+                .iter()
+                .map(|c| c.width)
+                .collect();
+            let ci = locate_tile(&cols, h).map_or(usize::MAX, |(ci, _)| ci);
+            let len = view.right - view.left;
+            let width = drag_width(len, &widths, ci, px, 0, inner, tile.2);
+            ws.strip.set_width(h, width, default);
+        }
+        if let (Some(px), Some((_, share))) = (new_h, ws.strip.tile_share(&tiled, h)) {
+            let total = (slot.bottom - slot.top).max(1) as f32 / share;
+            ws.strip
+                .adjust_tile_height(&tiled, h, px as f32 / total - share);
+        }
+    } else if name == "mosaic" {
+        let got = match rect {
+            // The hook's rect has the invisible borders: take them off.
+            Some(r) => RECT {
+                left: r.left + slot.left - placed.left,
+                top: r.top + slot.top - placed.top,
+                right: r.right - (placed.right - slot.right),
+                bottom: r.bottom - (placed.bottom - slot.bottom),
+            },
+            None => frame_bounds(hwnd_from(h)).unwrap_or(live),
+        };
+        let nat = mosaic_resized(natural_px(mgr, mi, h), slot, got);
+        natural_store(mgr, mi, h, nat);
+    } else if name == "master" {
+        if tiled.first() == Some(&h) {
+            let total = (area.right - area.left - inner).max(1);
+            let width = (live.right - live.left).max(1);
+            mgr.drawer.ratio = Some((width as f32 / total as f32).clamp(0.15, 0.85));
+        }
+    } else if name == "dwindle" {
+        if let Some(idx) = tiled.iter().position(|&w| w == h) {
+            resize_dwindle(
+                &mut mgr.drawer.ws.splits,
+                area,
+                tiled.len(),
+                0,
+                inner,
+                idx,
+                live,
+            );
+        }
+    }
+    mgr.drawer.ws.focused = h;
+    note_focus(mgr, h);
+    relayout(mgr, Some(h));
+    focus_window(h);
+}
+
+/// Two taps of Escape close the open drawer: one alone still reaches the app
+/// (a terminal needs it).
+const ESC_MS: u32 = 500;
+static ESC_AT: AtomicU32 = AtomicU32::new(0);
+static ESC_HELD: AtomicBool = AtomicBool::new(false);
+static ESC_EATEN: AtomicBool = AtomicBool::new(false);
+
+fn second_tap(last: u32, now: u32) -> bool {
+    last != 0 && now.wrapping_sub(last) <= ESC_MS
+}
+
+/// The keyboard hook's share: true swallows the key.
+pub(super) unsafe fn key(vk: u32, down: bool, up: bool, time: u32) -> bool {
+    let esc = vk == VK_ESCAPE.0 as u32;
+    if up {
+        if esc {
+            ESC_HELD.store(false, Ordering::Relaxed);
+            return ESC_EATEN.swap(false, Ordering::Relaxed);
+        }
+        return false;
+    }
+    if !down {
+        return false;
+    }
+    if !esc || !OPEN.load(Ordering::Relaxed) {
+        ESC_AT.store(0, Ordering::Relaxed);
+        return false;
+    }
+    // Auto-repeat is not a second tap.
+    if ESC_HELD.swap(true, Ordering::Relaxed) {
+        return ESC_EATEN.load(Ordering::Relaxed);
+    }
+    let modified = main_held()
+        || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+            .into_iter()
+            .any(|k| vk_down(k));
+    if modified {
+        ESC_AT.store(0, Ordering::Relaxed);
+        return false;
+    }
+    if second_tap(ESC_AT.load(Ordering::Relaxed), time) {
+        ESC_AT.store(0, Ordering::Relaxed);
+        ESC_EATEN.store(true, Ordering::Relaxed);
+        push_cmd(Cmd::DrawerClose);
+        return true;
+    }
+    ESC_AT.store(time, Ordering::Relaxed);
+    false
 }
 
 /// Whether the touchpad's event is the drawer's (or swallowed by it). Decided
@@ -864,6 +1914,7 @@ unsafe extern "system" fn dim_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND if paint_backdrop(h, HDC(w.0 as *mut c_void)) => LRESULT(1),
         // Alt+F4 or a script must not destroy it.
         WM_CLOSE => LRESULT(0),
         _ => DefWindowProcW(h, msg, w, l),
@@ -885,23 +1936,25 @@ pub(super) fn dim_thread() {
             ..Default::default()
         };
         RegisterClassW(&wc);
-        let Ok(hwnd) = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            class,
-            w!(""),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            None,
-            None,
-            HINSTANCE(module.0),
-            None,
-        ) else {
-            return;
-        };
-        DIM.store(hwnd.0 as isize, Ordering::Relaxed);
+        for slot in [&DIM, &DIM_EDGE] {
+            let Ok(hwnd) = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                HINSTANCE(module.0),
+                None,
+            ) else {
+                return;
+            };
+            slot.store(hwnd.0 as isize, Ordering::Relaxed);
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -938,25 +1991,95 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_is_centred_and_holds_every_window() {
+    fn the_panel_is_padded_and_holds_every_window() {
         let p = panel(r(0, 100, 1000, 900), 80);
-        assert_eq!(p, r(100, 180, 900, 820));
+        assert_eq!(p, r(80, 180, 920, 820));
+        assert_eq!(panel(r(0, 0, 900, 600), 4000), r(300, 200, 600, 400));
         for layout in [
-            "columns",
-            "rows",
-            "grid",
-            "monocle",
-            "dwindle",
-            "master_stack",
-            "mosaic",
+            "columns", "rows", "grid", "monocle", "dwindle", "master", "mosaic",
         ] {
             let sizes = [(600, 400); 3];
-            for cell in arrange(layout, p, 3, 10, &sizes) {
+            let cells = arrange(layout, p, 3, 10, &sizes, &[], 0.5);
+            assert_eq!(cells.len(), 3, "{layout}");
+            for cell in cells {
                 assert!(cell.left >= p.left && cell.right <= p.right, "{layout}");
                 assert!(cell.top >= p.top && cell.bottom <= p.bottom, "{layout}");
             }
-            assert_eq!(arrange(layout, p, 3, 10, &sizes).len(), 3, "{layout}");
         }
+    }
+
+    #[test]
+    fn the_layout_is_the_shortcuts_then_the_configured_one() {
+        assert_eq!(pick_layout(Some("grid"), "rows", "mosaic"), "grid");
+        assert_eq!(pick_layout(None, "master_stack", "mosaic"), "master");
+        assert_eq!(pick_layout(None, "astur", "scrolling"), "scrolling");
+        assert_eq!(pick_layout(None, "astur", "floating"), "dwindle");
+        let list: Vec<String> = ["mosaic", "floating", "scrolling"].map(String::from).into();
+        assert_eq!(cycle(&list), ["mosaic", "scrolling"]);
+    }
+
+    #[test]
+    fn the_chosen_layout_survives_a_restart() {
+        let mut board = Board {
+            layout: Some("scrolling"),
+            ..Default::default()
+        };
+        let line = state_line(&board);
+        board.layout = None;
+        restore(&mut board, &format!("version=1\n{line}"));
+        assert_eq!(board.layout, Some("scrolling"));
+        restore(&mut board, "version=1\n");
+        assert_eq!(board.layout, None);
+    }
+
+    #[test]
+    fn the_blur_spreads_light_and_darkens() {
+        let (w, h) = (80, 40);
+        let mut flat = vec![0x0080_4020u32; w * h];
+        soften(&mut flat, w, h, 255);
+        assert!(flat.iter().all(|&p| p == 0x0080_4020), "a flat stays flat");
+        soften(&mut flat, w, h, 0);
+        assert!(flat.iter().all(|&p| p == 0));
+        // A hard edge becomes a ramp: white left half, black right half.
+        let mut edge: Vec<u32> = (0..w * h)
+            .map(|i| if i % w < w / 2 { 0xFF_FFFF } else { 0 })
+            .collect();
+        soften(&mut edge, w, h, 255);
+        let at = |x: usize| edge[20 * w + x] & 0xFF;
+        assert!(at(0) > at(w / 2) && at(w / 2) > at(w - 1));
+        assert!((40..215).contains(&at(w / 2)), "{}", at(w / 2));
+    }
+
+    #[test]
+    fn the_dim_covers_the_row_it_leaves_free() {
+        let full = r(0, 0, 1000, 900);
+        assert_eq!(
+            leftover(full, r(0, 0, 1000, 899)),
+            Some(r(0, 899, 1000, 900))
+        );
+        assert_eq!(
+            leftover(full, r(0, 0, 999, 900)),
+            Some(r(999, 0, 1000, 900))
+        );
+        assert_eq!(leftover(full, full), None);
+    }
+
+    #[test]
+    fn only_a_quick_second_escape_closes() {
+        assert!(!second_tap(0, 100));
+        assert!(second_tap(100, 100 + ESC_MS));
+        assert!(!second_tap(100, 101 + ESC_MS));
+        assert!(second_tap(u32::MAX - 10, 20), "the clock wraps");
+    }
+
+    #[test]
+    fn a_closed_window_hands_focus_to_its_neighbour() {
+        let mut ws = Workspace::new();
+        ws.windows = vec![1, 2, 3];
+        assert_eq!(neighbour(&ws, 2), 1);
+        assert_eq!(neighbour(&ws, 1), 2);
+        ws.windows = vec![1];
+        assert_eq!(neighbour(&ws, 1), 0);
     }
 
     #[test]

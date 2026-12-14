@@ -2085,6 +2085,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 return LRESULT(1);
             }
 
+            // Escape twice closes the drawer.
+            if drawer::key(kb.vkCode, down, up, kb.time) {
+                reveal.0 = false;
+                return LRESULT(1);
+            }
+
             // The reserved main key (Left Alt or Caps Lock): tracked here and
             // never shown to apps. Runs after the capture modes, which pass it
             // (is_modifier_vk), so an open popup can't eat its release.
@@ -5610,6 +5616,8 @@ struct Manager {
     /// Screen edges a workspace-server client's own bar holds (`command
     /// reserve`); not persisted. See reserve_bar.
     reserved: Vec<yasb::Reservation>,
+    /// The drawer's own order, focus and layout.
+    drawer: drawer::Board,
 }
 
 impl Manager {
@@ -7386,6 +7394,7 @@ fn manager_state_text(mgr: &Manager) -> String {
             .collect::<Vec<_>>()
             .join(";");
         text.push_str(&format!("layouts={layouts}\n"));
+        text.push_str(&drawer::state_line(&mgr.drawer));
     }
     if mgr.cfg.remember_windows {
         text.push_str(&window_state_lines(mgr, |h| unsafe { window_ident(h) }));
@@ -15161,6 +15170,10 @@ unsafe fn untrack_window(mgr: &mut Manager, h: isize) {
 }
 
 unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
+    // The open drawer takes the keys and mouse as a workspace of its own.
+    if drawer::command(mgr, &cmd) {
+        return;
+    }
     // A key command on a scrolling monitor acts on the strip instead
     // (plan/scrolling.md "Keys"); every other command and layout falls
     // through to the arms below untouched.
@@ -15421,6 +15434,10 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     drawer::open(mgr);
                     return;
                 }
+                if drawer::focused(mgr, h) {
+                    touch_window_mru(h);
+                    return;
+                }
                 drawer::focused_elsewhere(mgr, h);
                 if scratch_hidden(h) {
                     toggle_scratchpad(mgr);
@@ -15637,6 +15654,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
             // re-tile if a workspace's layout moved. `remember_layouts` keeps
             // them unless the file's own layouts changed.
             if !keep_layouts {
+                mgr.drawer.layout = None;
                 for mi in 0..mgr.monitors.len() {
                     for wi in 0..mgr.monitors[mi].workspaces.len() {
                         if let Some(l) = mgr.monitors[mi].workspaces[wi].layout.take() {
@@ -21899,7 +21917,13 @@ fn manager_loop(cfg: Config) {
             pending_launch_mon: 0,
             natural: HashMap::new(),
             reserved: Vec::new(),
+            drawer: Default::default(),
         };
+        if m.cfg.remember_layouts {
+            let path = config_path("ASTUR_STATE", "state.conf");
+            let state = std::fs::read_to_string(path).unwrap_or_default();
+            drawer::restore(&mut m.drawer, &state);
+        }
         log_monitors(&m);
         // A hidden taskbar's strip goes back before anything is placed.
         appbar::sync(&m.monitors, &m.reserved);
@@ -30740,6 +30764,7 @@ mod tests {
             pending_launch_mon: 0,
             natural: HashMap::new(),
             reserved: Vec::new(),
+            drawer: Default::default(),
         }
     }
 
