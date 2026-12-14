@@ -76,7 +76,8 @@ const STALE_S: u64 = 5;
 const AWAY: f32 = -30000.0;
 
 enum Event {
-    Key(u16),
+    /// The key, and whether it repeats.
+    Key(u16, bool),
     Move(f32, f32),
     Down(f32, f32),
     Click(f32, f32),
@@ -107,7 +108,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     let x = (l.0 & 0xffff) as u16 as i16 as f32;
     let y = ((l.0 >> 16) & 0xffff) as u16 as i16 as f32;
     match msg {
-        WM_KEYDOWN | WM_SYSKEYDOWN => push(Event::Key(w.0 as u16)),
+        WM_KEYDOWN | WM_SYSKEYDOWN => push(Event::Key(w.0 as u16, l.0 & (1 << 30) != 0)),
         WM_MOUSEMOVE => push(Event::Move(x, y)),
         WM_LBUTTONDOWN => push(Event::Down(x, y)),
         WM_LBUTTONUP => push(Event::Click(x, y)),
@@ -222,6 +223,10 @@ struct View {
     /// The same pictures, for the labels' window, which draws with its own.
     sources: Vec<Vec<Option<IWICBitmapSource>>>,
     chosen: usize,
+    /// The pointer is on a card beside its windows: the workspace is chosen.
+    whole: bool,
+    /// The window registered again to lie on top, as (card, window).
+    raised: Option<(usize, usize)>,
     scroll: f32,
     slides: Vec<f32>,
     /// The workspace whose windows glide between the screen and its card.
@@ -425,19 +430,12 @@ impl App {
         let (mut live, mut icons, mut sources) = (Vec::new(), Vec::new(), Vec::new());
         let (mut shown, mut total) = (0, 0);
         for (_, space) in &spaces {
-            let (mut l, mut i, mut s) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut i, mut s) = (Vec::new(), Vec::new());
+            let l = register(self.hwnd, &space.windows, None);
+            total += l.len();
+            shown += l.iter().flatten().count();
             for window in &space.windows {
                 let source = HWND(window.handle as *mut core::ffi::c_void);
-                let thumb = DwmRegisterThumbnail(self.hwnd, source)
-                    .ok()
-                    .and_then(|thumb| {
-                        let size = DwmQueryThumbnailSourceSize(thumb).unwrap_or_default();
-                        let entry = Live { thumb, size };
-                        (size.cx > 0 && size.cy > 0).then_some(entry)
-                    });
-                total += 1;
-                shown += usize::from(thumb.is_some());
-                l.push(thumb);
                 let icon = self.icon(source);
                 i.push(
                     target
@@ -466,6 +464,8 @@ impl App {
             icons,
             sources,
             chosen,
+            whole: false,
+            raised: None,
             scroll: 0.0,
             slides,
             anchor,
@@ -607,6 +607,29 @@ impl App {
         self.note_choice("rebuilt");
     }
 
+    /// The chosen window over the ones it overlaps, the rest back in order.
+    unsafe fn restack(&mut self) {
+        let hwnd = self.hwnd;
+        let Some(v) = self.view.as_mut() else { return };
+        let item = v.list[v.chosen];
+        let want = item
+            .window
+            .filter(|_| !v.whole)
+            .map(|w| (item.space, w))
+            .filter(|&(space, w)| overlaps(v, space, w));
+        if want == v.raised {
+            return;
+        }
+        let spaces = [v.raised.map(|r| r.0), want.map(|r| r.0)];
+        v.raised = want;
+        for space in 0..v.spaces.len() {
+            if spaces.contains(&Some(space)) {
+                let top = want.filter(|r| r.0 == space).map(|r| r.1);
+                v.live[space] = register(hwnd, &v.spaces[space].1.windows, top);
+            }
+        }
+    }
+
     /// Ask the chosen window to close; the view stays, without it.
     unsafe fn close_chosen(&mut self) {
         if !self.shown() {
@@ -614,7 +637,9 @@ impl App {
         }
         let Some(v) = self.view.as_ref() else { return };
         let item = v.list[v.chosen];
-        let Some(w) = item.window else { return };
+        let Some(w) = picked(v, item.space) else {
+            return;
+        };
         let space = &v.spaces[item.space].1;
         let handle = space.windows[w].handle;
         let title = space.windows[w].title.clone();
@@ -727,7 +752,7 @@ impl App {
                     self.wanted = None;
                     self.pointer = None;
                     if let Some(v) = self.view.as_mut() {
-                        v.chosen = model::step(v.list.len(), v.chosen, direction);
+                        advance(v, direction);
                     }
                     self.last_frame = None;
                     self.note_choice("stepped");
@@ -751,6 +776,7 @@ impl App {
                 }
                 if let Some(v) = self.view.as_mut() {
                     v.chosen = model::space_step(&v.spaces, &v.list, v.chosen, by);
+                    v.whole = false;
                     self.wanted = None;
                     self.leading = false;
                     self.last_frame = None;
@@ -845,7 +871,7 @@ impl App {
     /// The glide the rest of the way, from `from` of the way in.
     fn glide(&mut self, open: bool, from: f32) {
         let left = if open { 1.0 - from } else { from };
-        let gone = model::time_for(left.clamp(0.0, 1.0)) * GLIDE_MS;
+        let gone = model::time_for(left.clamp(0.0, 1.0), self.settings.spring) * GLIDE_MS;
         let start = Instant::now() - std::time::Duration::from_secs_f32(gone / 1000.0);
         if open {
             self.phase = Phase::Opening(start);
@@ -860,7 +886,7 @@ impl App {
     fn cross(&self) -> Option<Rect> {
         let v = self.view.as_ref()?;
         let item = v.list[v.chosen];
-        let w = item.window?;
+        let w = picked(v, item.space)?;
         let (block, inner) = self.block_of(v, item.space, w);
         let seen = block.shared(&inner);
         let s = self.scale;
@@ -1139,6 +1165,7 @@ impl App {
         }
         if let (Some(i), Some(v)) = (item, self.view.as_mut()) {
             v.chosen = i;
+            v.whole = false;
             self.wanted = Some(v.scroll);
             self.last_frame = None;
         }
@@ -1168,6 +1195,7 @@ impl App {
             Some(i) => {
                 if let Some(v) = self.view.as_mut() {
                     v.chosen = i;
+                    v.whole = false;
                 }
                 self.leading = true;
                 self.go();
@@ -1193,7 +1221,7 @@ impl App {
             self.pointer = None;
             self.wanted = None;
             if let Some(v) = self.view.as_mut() {
-                v.chosen = model::step(v.list.len(), v.chosen, direction);
+                advance(v, direction);
             }
             self.last_frame = None;
             self.note_choice("stepped");
@@ -1249,20 +1277,20 @@ impl App {
         let s = self.scale;
         let radius = (self.settings.radius - 14.0).max(4.0) * s;
         let accent = self.accent();
-        let chosen = v.list[v.chosen];
         let mut rounds = Vec::new();
-        for (at, (_, space)) in v.spaces.iter().enumerate() {
+        for (at, (area, space)) in v.spaces.iter().enumerate() {
             let path = picture_of(space, &self.wallpaper_path);
+            let covered = model::covered(&space.windows, *area);
             for (w, window) in space.windows.iter().enumerate() {
-                if window.rect.is_none() || v.live[at][w].is_none() {
+                let on = picked(v, at) == Some(w);
+                if window.rect.is_none() || v.live[at][w].is_none() || (covered[w] && !on) {
                     continue;
                 }
                 let (block, inner) = self.block_of(v, at, w);
-                let rect = block.shared(&inner).shared(&screen);
-                if rect.w < 2.0 * radius || rect.h < 2.0 * radius {
+                let rect = block.shared(&self.room(v, at, inner)).shared(&screen);
+                if rect.w < 2.0 * radius || rect.h < 2.0 * radius || self.under(v, at, w, rect) {
                     continue;
                 }
-                let on = chosen.space == at && chosen.window == Some(w);
                 rounds.push(layer::Round {
                     rect,
                     radius,
@@ -1279,29 +1307,44 @@ impl App {
         }
     }
 
+    /// Whether a window lying over this one reaches into `rect`.
+    fn under(&self, v: &View, space: usize, window: usize, rect: Rect) -> bool {
+        if picked(v, space) == Some(window) {
+            return false;
+        }
+        let (area, s) = &v.spaces[space];
+        let order = model::levels(&s.windows);
+        let covered = model::covered(&s.windows, *area);
+        let at = order.iter().position(|i| *i == window).unwrap_or(0);
+        let top = picked(v, space);
+        order[at + 1..]
+            .iter()
+            .copied()
+            .chain(top)
+            .filter(|&i| s.windows[i].rect.is_some() && (!covered[i] || top == Some(i)))
+            .any(|i| {
+                let (block, inner) = self.block_of(v, space, i);
+                let both = block.shared(&inner).shared(&rect);
+                both.w > 4.0 && both.h > 4.0
+            })
+    }
+
     /// The thumbnails' labels, in the view's pixels.
     fn chips<'a>(&self, v: &'a View) -> Vec<layer::Chip<'a>> {
         let screen = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
         let mut chips = Vec::new();
-        for (at, (_, space)) in v.spaces.iter().enumerate() {
-            // The minimised windows' squares, at the foot of the box on the left.
-            let small = space.windows.iter().filter(|w| w.rect.is_none()).count();
+        for (at, (area, space)) in v.spaces.iter().enumerate() {
+            let covered = model::covered(&space.windows, *area);
             for (w, window) in space.windows.iter().enumerate() {
-                if window.rect.is_none() || v.live[at][w].is_none() {
+                let on = picked(v, at) == Some(w);
+                if window.rect.is_none() || v.live[at][w].is_none() || (covered[w] && !on) {
                     continue;
                 }
                 let (block, inner) = self.block_of(v, at, w);
-                let visible = block.shared(&inner).shared(&screen);
-                if let Some(mut rect) = layer::place(visible, self.scale) {
-                    // Beside those squares, not over them.
-                    let taken = inner.x + (4.0 + 24.0 * small as f32) * self.scale;
-                    let foot = inner.y + inner.h - 28.0 * self.scale;
-                    if small > 0 && rect.x < taken && rect.y + rect.h > foot {
-                        rect.w -= taken - rect.x;
-                        rect.x = taken;
-                        if rect.w < rect.h {
-                            continue;
-                        }
+                let visible = block.shared(&self.room(v, at, inner)).shared(&screen);
+                if let Some(rect) = layer::place(visible, self.scale) {
+                    if self.under(v, at, w, rect) {
+                        continue;
                     }
                     chips.push(layer::Chip {
                         rect,
@@ -1325,7 +1368,7 @@ impl App {
                 let stamp: Vec<u32> = std::iter::once(v.scroll)
                     .chain(v.slides.iter().copied())
                     // The rings and the cross go with the choice.
-                    .chain([v.chosen as f32])
+                    .chain([v.chosen as f32, f32::from(v.whole)])
                     .chain(
                         self.cross()
                             .map(|c| c.x + c.y * 7.0 + f32::from(self.on_cross)),
@@ -1682,16 +1725,27 @@ impl App {
         let w = &s.windows[window];
         let block = match model::block(w, *area, inner, self.scale) {
             Some(b) if s.layout == "scrolling_vertical" => b.moved(0.0, -v.slides[space]),
-            Some(b) => b.moved(-v.slides[space], 0.0),
+            Some(b) if s.layout == "scrolling" => b.moved(-v.slides[space], 0.0),
+            // Parked off its screen: shown inside the box when chosen.
+            Some(b) if picked(v, space) == Some(window) && w.rect.is_some_and(|r| model::off(r, *area)) => {
+                Rect::new(
+                    b.x.min(inner.x + inner.w - b.w).max(inner.x),
+                    b.y.min(inner.y + inner.h - b.h).max(inner.y),
+                    b.w.min(inner.w),
+                    b.h.min(inner.h),
+                )
+            }
+            Some(b) => b,
             None => {
                 // Minimised: a small square in the row at the foot of the box.
                 let side = 22.0 * self.scale;
-                let at = s.windows[..window]
-                    .iter()
-                    .filter(|w| w.rect.is_none())
-                    .count() as f32;
+                let small = |list: &[model::Window]| {
+                    list.iter().filter(|w| w.rect.is_none()).count() as f32
+                };
+                let (at, all) = (small(&s.windows[..window]), small(&s.windows));
+                let step = 24.0 * self.scale;
                 Rect::new(
-                    inner.x + 4.0 * self.scale + at * (side + 2.0 * self.scale),
+                    inner.x + (inner.w - all * step) / 2.0 + at * step + self.scale,
                     inner.y + inner.h - side - 4.0 * self.scale,
                     side,
                     side,
@@ -1699,6 +1753,26 @@ impl App {
             }
         };
         (block, inner)
+    }
+
+    /// How many of a card's windows are off its screen or behind another.
+    fn unseen(&self, v: &View, space: usize) -> usize {
+        let (area, s) = &v.spaces[space];
+        let covered = model::covered(&s.windows, *area);
+        s.windows
+            .iter()
+            .zip(covered)
+            .filter(|(w, hidden)| *hidden || w.rect.is_some_and(|r| model::off(r, *area)))
+            .count()
+    }
+
+    /// What of a card's box live images may take: not the row at its foot with
+    /// the minimised windows and the count.
+    fn room(&self, v: &View, space: usize, inner: Rect) -> Rect {
+        let footed = v.spaces[space].1.windows.iter().any(|w| w.rect.is_none())
+            || self.unseen(v, space) > 0;
+        let foot = if footed { 28.0 * self.scale } else { 0.0 };
+        Rect::new(inner.x, inner.y, inner.w, inner.h - foot)
     }
 
     /// The slides and the row's scroll that show the choice, at once or a
@@ -1746,9 +1820,7 @@ impl App {
                         &model::stops(&blocks, inner),
                     )
                 });
-                let chosen = item
-                    .window
-                    .filter(|_| item.space == space)
+                let chosen = picked(v, space)
                     .and_then(|w| of(&s.windows[w]))
                     .map(|b| model::slide(b, inner));
                 model::plan(pointed, self.pointer.is_some(), chosen, v.slides[space])
@@ -1872,7 +1944,6 @@ impl App {
             let card = v.cards[at];
             let frame = card.frame.moved(v.origin.0 - v.scroll + dx, v.origin.1);
             let inner = card.inner.moved(v.origin.0 - v.scroll + dx, v.origin.1);
-            let inner_still = card.inner.moved(v.origin.0 - v.scroll, v.origin.1);
             if side != 0.0 && (frame.x > screen_w || frame.x + frame.w < 0.0) {
                 for live in v.live[at].iter().flatten() {
                     hide(live);
@@ -1905,11 +1976,11 @@ impl App {
                 fill(frame, radius, white(0.06));
                 line(frame, radius, 2.0 * s, accent);
             }
-            let title = match chosen.window {
-                Some(w) if at == chosen.space => {
-                    format!("{}  ·  {}", space.name, space.windows[w].title)
-                }
-                _ => space.name.clone(),
+            let name = model::title(&space.label, self.settings.numbers);
+            let title = match picked(v, at) {
+                Some(w) if name.is_empty() => space.windows[w].title.clone(),
+                Some(w) => format!("{name}  ·  {}", space.windows[w].title),
+                None => name.to_string(),
             };
             let badge = self.badge(frame, &space.layout);
             let badge_w = badge.map_or(0.0, |b| b.w + 6.0 * s);
@@ -1935,27 +2006,6 @@ impl App {
                     Rect::new(b.x + 14.0 * s, b.y + 3.0 * s, b.w - 14.0 * s, 18.0 * s),
                     &self.centred,
                     ink(0.95 * alpha),
-                );
-            }
-            let unseen = space
-                .windows
-                .iter()
-                .enumerate()
-                .filter(|(w, window)| {
-                    window.rect.is_some() && self.block_of(v, at, *w).0.shared(&inner_still).w < 1.0
-                })
-                .count();
-            if unseen > 0 {
-                write(
-                    &format!("+{unseen}"),
-                    Rect::new(
-                        frame.x + frame.w - 30.0 * s - badge_w,
-                        frame.y + 9.0 * s,
-                        24.0 * s,
-                        20.0 * s,
-                    ),
-                    &self.text,
-                    ink(0.8 * alpha),
                 );
             }
             let box_radius = (corner - 6.0).max(4.0) * s;
@@ -1984,12 +2034,30 @@ impl App {
             }
             // What the windows are cut to: their card's box, opening out to the
             // screen for the ones gliding.
-            let cut = if side == 0.0 {
-                Rect::lerp(Rect::new(0.0, 0.0, screen_w, screen_h), inner, p)
-            } else {
-                inner
+            let room = self.room(v, at, inner);
+            let open_out = |to: Rect| match side == 0.0 {
+                true => Rect::lerp(Rect::new(0.0, 0.0, screen_w, screen_h), to, p),
+                false => to,
             };
-            for (w, window) in space.windows.iter().enumerate() {
+            // The minimised sit in the row at the foot, the others above it.
+            let (cut, low) = (open_out(room), open_out(inner));
+            let covered = model::covered(&space.windows, v.spaces[at].0);
+            for &w in &model::levels(&space.windows) {
+                // Behind another: counted, and shown only when chosen.
+                if covered[w] && picked(v, at) != Some(w) && p >= 1.0 {
+                    if let Some(live) = &v.live[at][w] {
+                        hide(live);
+                    }
+                }
+            }
+            // Bottom first; the minimised over the rest.
+            let mut order = model::levels(&space.windows);
+            order.sort_by_key(|i| (space.windows[*i].rect.is_none(), picked(v, at) == Some(*i)));
+            for w in order {
+                let window = &space.windows[w];
+                if covered[w] && picked(v, at) != Some(w) && p >= 1.0 {
+                    continue;
+                }
                 let (block, _) = self.block_of(v, at, w);
                 let mut block = block.moved(dx, 0.0);
                 // The gliding card's windows go from where they are on screen.
@@ -2000,8 +2068,7 @@ impl App {
                     }
                 }
                 // One of the drawer is marked, chosen or not.
-                let on = (chosen.space == at && chosen.window == Some(w))
-                    || (window.drawer && window.rect.is_some());
+                let on = picked(v, at) == Some(w) || (window.drawer && window.rect.is_some());
                 let small = window.rect.is_none();
                 let carried = drag.filter(|g| g.space == at && g.window == w);
                 if let (Some(g), false, Some(live)) = (carried, small, &v.live[at][w]) {
@@ -2014,7 +2081,7 @@ impl App {
                     }
                     continue;
                 }
-                let visible = block.shared(&cut);
+                let visible = block.shared(if small { &low } else { &cut });
                 if on && p > 0.9 && visible.w > 1.0 {
                     line(
                         Rect::new(
@@ -2083,6 +2150,30 @@ impl App {
                     }
                 }
             }
+        }
+        // The windows off their screen or behind another, counted at the foot of
+        // the box, which no live image covers.
+        for (at, card) in v.cards.iter().enumerate() {
+            let unseen = self.unseen(v, at);
+            let inner = card.inner.moved(v.origin.0 - v.scroll, v.origin.1);
+            if unseen == 0 || p < 1.0 {
+                continue;
+            }
+            let text = format!("+{unseen}");
+            let width = (12.0 + 7.0 * text.len() as f32) * s;
+            let pill = Rect::new(
+                inner.x + inner.w - width - 4.0 * s,
+                inner.y + inner.h - 24.0 * s,
+                width,
+                20.0 * s,
+            );
+            fill(pill, 10.0 * s, surface(0.88));
+            write(
+                &text,
+                Rect::new(pill.x, pill.y + 2.0 * s, pill.w, pill.h),
+                &self.centred,
+                ink(0.95),
+            );
         }
         if let Some((picture, h)) = &self.bar {
             if p < 1.0 {
@@ -2159,7 +2250,7 @@ impl App {
         }
         let Some(v) = self.view.as_ref() else { return };
         let item = v.list[v.chosen];
-        let mut command = command_for(&v.spaces[item.space].1, item.window);
+        let mut command = command_for(&v.spaces[item.space].1, picked(v, item.space));
         // The pointer chose: it stays where the hand put it.
         if self.leading && self.keep_cursor {
             command.push_str(" --keep-cursor");
@@ -2202,18 +2293,19 @@ impl App {
         let (raw, gliding, done) = match &self.phase {
             Phase::Opening(start) => {
                 let t = since(*start);
-                (1.0 - model::left(t), t < 1.0, false)
+                (1.0 - model::left(t, self.settings.spring), t < 1.0, false)
             }
             Phase::Open => (1.0, false, false),
             Phase::Held(v, _) => (*v, true, false),
             Phase::Closing(start, _) => {
                 let t = since(*start);
-                (model::left(t), t < 1.0, t >= 1.0)
+                (model::left(t, self.settings.spring), t < 1.0, t >= 1.0)
             }
         };
         if gliding && step > 0.0 {
             self.timing.frames_ms.push(step * 1000.0);
         }
+        self.restack();
         let sliding = self.reveal_step(false, if step > 0.0 { step.min(0.05) } else { 0.008 });
         self.draw(raw);
         self.last_frame = Some(now);
@@ -2440,7 +2532,9 @@ impl App {
             return;
         }
         match e {
-            Event::Key(key) => self.key(key),
+            // A held key stops stepping once the pointer has the choice.
+            Event::Key(_, true) if self.leading => {}
+            Event::Key(key, _) => self.key(key),
             Event::Files(x, y) => self.files_at(x, y),
             Event::Down(x, y) => {
                 let on_cross = self.cross().is_some_and(|c| c.has(x, y));
@@ -2471,6 +2565,7 @@ impl App {
                 if let Some(i) = self.item_at(x, y) {
                     if let Some(v) = self.view.as_mut() {
                         v.chosen = i;
+                        v.whole = false;
                     }
                     self.wanted = self.view.as_ref().map(|v| v.scroll);
                     unsafe { self.close_chosen() }
@@ -2499,8 +2594,13 @@ impl App {
                     if self.on_cross {
                         return;
                     }
-                    if let (Some(i), Some(v)) = (self.item_at(x, y), self.view.as_mut()) {
+                    let found = self.item_at(x, y);
+                    let beside = self.card_at(x, y).filter(|_| found.is_none());
+                    if let Some(v) = self.view.as_mut() {
+                        let first = beside.and_then(|s| v.list.iter().position(|i| i.space == s));
+                        let Some(i) = found.or(first) else { return };
                         v.chosen = i;
+                        v.whole = found.is_none();
                         self.leading = true;
                         self.wanted = Some(v.scroll);
                         self.rest_pointer = Some((x, y));
@@ -2546,6 +2646,7 @@ impl App {
                 if let Some(i) = self.item_at(x, y) {
                     if let Some(v) = self.view.as_mut() {
                         v.chosen = i;
+                        v.whole = false;
                     }
                     self.leading = true;
                     self.go();
@@ -2630,15 +2731,16 @@ impl App {
             None => return,
         };
         let Some(v) = self.view.as_mut() else { return };
-        let len = v.list.len();
-        v.chosen = match key {
-            VK_RIGHT => model::step(len, v.chosen, 1),
-            VK_LEFT => model::step(len, v.chosen, -1),
-            VK_TAB => model::step(len, v.chosen, if back { -1 } else { 1 }),
-            VK_DOWN => model::vertical(&v.list, &blocks, v.chosen, true),
-            VK_UP => model::vertical(&v.list, &blocks, v.chosen, false),
-            _ => v.chosen,
-        };
+        match key {
+            VK_RIGHT => advance(v, 1),
+            VK_LEFT => advance(v, -1),
+            VK_TAB => advance(v, if back { -1 } else { 1 }),
+            VK_DOWN | VK_UP => {
+                v.chosen = model::vertical(&v.list, &blocks, v.chosen, key == VK_DOWN);
+                v.whole = false;
+            }
+            _ => {}
+        }
         self.leading = false;
         self.last_frame = None;
         self.note_choice("key");
@@ -2693,6 +2795,55 @@ unsafe fn dispatch(msg: &MSG) {
     }
     let _ = TranslateMessage(msg);
     DispatchMessageW(msg);
+}
+
+/// A card's thumbnails, registered bottom first as each lies over those before
+/// it: by last use, `top` above them all.
+unsafe fn register(hwnd: HWND, windows: &[model::Window], top: Option<usize>) -> Vec<Option<Live>> {
+    let mut out: Vec<Option<Live>> = windows.iter().map(|_| None).collect();
+    let mut order = model::levels(windows);
+    order.sort_by_key(|i| Some(*i) == top);
+    for i in order {
+        let source = HWND(windows[i].handle as *mut core::ffi::c_void);
+        out[i] = DwmRegisterThumbnail(hwnd, source).ok().and_then(|thumb| {
+            let size = DwmQueryThumbnailSourceSize(thumb).unwrap_or_default();
+            let entry = Live { thumb, size };
+            (size.cx > 0 && size.cy > 0).then_some(entry)
+        });
+    }
+    out
+}
+
+/// The chosen window of a card, none when the workspace itself is.
+/// Whether another window of the card lies over part of this one in use order.
+fn overlaps(v: &View, space: usize, window: usize) -> bool {
+    let windows = &v.spaces[space].1.windows;
+    let Some(own) = windows[window].rect else {
+        return false;
+    };
+    let order = model::levels(windows);
+    let at = order.iter().position(|i| *i == window).unwrap_or(0);
+    order[at + 1..]
+        .iter()
+        .filter_map(|i| windows[*i].rect)
+        .any(|r| {
+            let both = r.shared(&own);
+            both.w > 8.0 && both.h > 8.0
+        })
+}
+
+/// The next item from what is chosen: from a workspace itself, forward is its
+/// first window.
+fn advance(v: &mut View, by: isize) {
+    if !(v.whole && by > 0) {
+        v.chosen = model::step(v.list.len(), v.chosen, by);
+    }
+    v.whole = false;
+}
+
+fn picked(v: &View, space: usize) -> Option<usize> {
+    let item = v.list[v.chosen];
+    item.window.filter(|_| !v.whole && item.space == space)
 }
 
 /// What stands for an item while the view is made again.

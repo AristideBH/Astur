@@ -51,6 +51,8 @@ pub struct Window {
 #[derive(Clone, Debug, Default)]
 pub struct Workspace {
     pub name: String,
+    /// What the bar writes for it: Astur's label, else the number.
+    pub label: String,
     pub layout: String,
     /// Its own picture, "" for the desktop's.
     pub wallpaper: String,
@@ -124,6 +126,10 @@ pub struct Settings {
     pub close_buttons: bool,
     /// The bar's keys for the view, "" for none.
     pub hotkey: String,
+    /// `workspaceNumbers`: a label that is only a number is written.
+    pub numbers: bool,
+    /// `flyoutSpring`: how far past its end a glide goes, a share of the way.
+    pub spring: f32,
 }
 
 /// The bar's defaults for what the file does not say.
@@ -160,7 +166,49 @@ pub fn settings(text: &str) -> Settings {
             .as_str()
             .unwrap_or("ctrl+win+tab")
             .to_string(),
+        numbers: v["workspaceNumbers"] != false,
+        spring: v["flyoutSpring"].as_f64().map_or(2.0, |n| n.clamp(0.0, 30.0)) as f32 / 100.0,
     }
+}
+
+/// A workspace's name in the view: with numbers off, a bare one is not written.
+pub fn title(label: &str, numbers: bool) -> &str {
+    if numbers || !label.chars().all(|c| c.is_ascii_digit()) {
+        label
+    } else {
+        ""
+    }
+}
+
+/// Less than a quarter of it on its screen, as a column scrolled away.
+pub fn off(rect: Rect, screen: Rect) -> bool {
+    let seen = rect.shared(&screen);
+    seen.w * seen.h < 0.25 * rect.w * rect.h
+}
+
+/// The order windows lie in, bottom first: the one used last is on top.
+pub fn levels(windows: &[Window]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..windows.len()).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(windows[*i].recent.unwrap_or(i64::MAX)));
+    order
+}
+
+/// Wholly behind a window used since, both on the screen.
+pub fn covered(windows: &[Window], screen: Rect) -> Vec<bool> {
+    let order = levels(windows);
+    let on = |i: usize| windows[i].rect.filter(|r| !off(*r, screen)).map(|r| r.shared(&screen));
+    let (dx, dy) = (screen.w * 0.01, screen.h * 0.01);
+    let mut out = vec![false; windows.len()];
+    for (level, &i) in order.iter().enumerate() {
+        let Some(b) = on(i) else { continue };
+        out[i] = order[level + 1..].iter().filter_map(|&j| on(j)).any(|a| {
+            a.x <= b.x + dx
+                && a.y <= b.y + dy
+                && a.x + a.w >= b.x + b.w - dx
+                && a.y + a.h >= b.y + b.h - dy
+        });
+    }
+    out
 }
 
 /// "#rrggbb".
@@ -231,10 +279,10 @@ pub fn server(text: &str) -> Server {
 }
 
 /// When along the spring only `y` of the way is left, first.
-pub fn time_for(y: f32) -> f32 {
+pub fn time_for(y: f32, over: f32) -> f32 {
     (0..=200)
         .map(|i| i as f32 / 200.0)
-        .find(|t| left(*t) <= y)
+        .find(|t| left(*t, over) <= y)
         .unwrap_or(1.0)
 }
 
@@ -271,6 +319,11 @@ pub fn parse(text: &str, empty: bool, gone: &[isize]) -> Vec<Monitor> {
                         });
                         Workspace {
                             name: n["name"].as_str().unwrap_or("").to_string(),
+                            label: ["displayName", "name"]
+                                .iter()
+                                .find_map(|k| n[*k].as_str().filter(|t| !t.is_empty()))
+                                .unwrap_or("")
+                                .to_string(),
                             layout: n["layout"].as_str().unwrap_or("").to_string(),
                             wallpaper: n["wallpaper"].as_str().unwrap_or("").to_string(),
                             displayed: n["isDisplayed"] == true,
@@ -626,9 +679,8 @@ pub fn arms(blocked: &mut Option<Zone>, zone: Option<Zone>) -> bool {
 
 /// What is left of the way `t` (0..1) along, on the bar's spring: past the end
 /// by a share of the way, then back.
-pub fn left(t: f32) -> f32 {
+pub fn left(t: f32, over: f32) -> f32 {
     const PART: f32 = 0.08;
-    const OVER: f32 = 0.02;
     if t >= 1.0 {
         return 0.0;
     }
@@ -642,7 +694,7 @@ pub fn left(t: f32) -> f32 {
     };
     let v = at(t) - at(1.0) * t * t * t;
     if v < 0.0 {
-        v / PART * OVER
+        v / PART * over
     } else {
         v
     }
@@ -752,7 +804,7 @@ mod tests {
         );
         assert_eq!(layouts(&cycle, true, "floating")[0], "floating");
         assert_eq!(layout_name("scrolling_vertical"), "Scrolling vertical");
-        assert!(left(time_for(0.5)) <= 0.5 && time_for(1.0) == 0.0);
+        assert!(left(time_for(0.5, 0.02), 0.02) <= 0.5 && time_for(1.0, 0.02) == 0.0);
     }
 
     #[test]
@@ -838,9 +890,26 @@ mod tests {
 
     #[test]
     fn the_spring_starts_whole_overshoots_a_little_and_ends() {
-        assert!((left(0.0) - 1.0).abs() < 0.001);
-        assert_eq!(left(1.0), 0.0);
-        let least = (0..100).map(|i| left(i as f32 / 100.0)).fold(1.0, f32::min);
+        assert!((left(0.0, 0.02) - 1.0).abs() < 0.001);
+        assert_eq!(left(1.0, 0.02), 0.0);
+        let least = (0..100).map(|i| left(i as f32 / 100.0, 0.02)).fold(1.0, f32::min);
         assert!(least < 0.0 && least > -0.03, "{least}");
+    }
+
+    #[test]
+    fn a_window_behind_another_is_covered_and_bare_numbers_can_be_left_out() {
+        let screen = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        let window = |recent, x: f32, w: f32| Window {
+            recent: Some(recent),
+            rect: Some(Rect::new(x, 0.0, w, 800.0)),
+            ..Window::default()
+        };
+        let list = [window(1, 0.0, 1000.0), window(0, 0.0, 1000.0), window(2, 990.0, 500.0)];
+        assert_eq!(covered(&list, screen), [true, false, false]);
+        assert_eq!(levels(&list), [2, 0, 1]);
+        assert!(off(list[2].rect.unwrap(), screen));
+        assert_eq!(title("3", false), "");
+        assert_eq!(title("3", true), "3");
+        assert_eq!(title("web", false), "web");
     }
 }

@@ -88,6 +88,8 @@ fn plan(many: bool) -> Vec<(usize, i32, i32, i32, i32)> {
         (2, 16, 1088, 1540, 972),
         (2, 1568, 100, 1540, 1960),
         (2, 0, 0, 0, 0),
+        // Behind the one before it, as in a monocle.
+        (2, 1568, 100, 1540, 1960),
     ];
     if many {
         for space in 3..9 {
