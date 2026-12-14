@@ -1582,6 +1582,9 @@ fn bind_cmd(action: config::Action, arg: u16) -> Option<Cmd> {
     })
 }
 
+/// `main_reset`'s reason after the hooks were installed again.
+const REARMED: &str = "hooks re-armed";
+
 /// Forget a main-key hold whose release the hook cannot see: it lands on
 /// another desktop (UAC, Ctrl+Alt+Del, lock screen), on an elevated
 /// foreground (UIPI) or while the hooks are gone; or the main key changed.
@@ -1596,10 +1599,16 @@ unsafe fn main_reset(why: &str) {
         log_info!("main key hold forgotten ({why})");
     }
     FAKE_ALT.store(false, Ordering::Relaxed);
-    if WIN_TAB_OPEN.swap(false, Ordering::Relaxed) {
-        yasb::switcher_key(yasb::Switcher::Cancel);
+    let win_held = WIN_TAB_OPEN.load(Ordering::Relaxed) && (vk_down(VK_LWIN) || vk_down(VK_RWIN));
+    if keeps_win_tab(why, win_held) {
+        log_info!("Win+Tab kept, Win still held ({why})");
+    } else {
+        if WIN_TAB_OPEN.swap(false, Ordering::Relaxed) {
+            log_info!("Win+Tab cancelled ({why})");
+            yasb::switcher_key(yasb::Switcher::Cancel);
+        }
+        WIN_TAB_TAKEN.store(0, Ordering::Relaxed);
     }
-    WIN_TAB_TAKEN.store(0, Ordering::Relaxed);
     // A missed Win / Alt up would mask the next lone Start tap. Not the only
     // guard: the elevated-foreground reset runs only while a hold is tracked
     // (never for a passed-through key's mouse chord), so keyboard_proc also
@@ -1620,6 +1629,14 @@ unsafe fn main_reset(why: &str) {
     for k in &UNBOUND_KEY {
         k.store(0, Ordering::Relaxed);
     }
+}
+
+/// A hooks re-arm resets for a release that may have been missed. With Win
+/// still down none was: the Win+Tab session goes on. The watchdog also re-arms
+/// on input no hook sees (a finger resting on the touchpad while a file is
+/// held over the view), which closed the view mid-drag.
+fn keeps_win_tab(why: &str, win_held: bool) -> bool {
+    why == REARMED && win_held
 }
 
 /// Is a bound chord's key down as far as the hook knows (its PRESSED slot
@@ -1776,7 +1793,7 @@ unsafe extern "system" fn marker_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
 
         // A main-key release while unhooked may have been missed.
-        main_reset("hooks re-armed");
+        main_reset(REARMED);
     } else if msg == WM_KEYS_RESET {
         main_reset("main key changed");
         return LRESULT(0);
@@ -1941,6 +1958,9 @@ unsafe fn win_tab_key(vk: u32, down: bool, up: bool) -> bool {
             WIN_TAB_OPEN.store(true, Ordering::Relaxed);
         }
         _ => WIN_TAB_OPEN.store(false, Ordering::Relaxed),
+    }
+    if matches!(event, yasb::Switcher::Cancel) {
+        log_info!("Win+Tab cancelled (Escape or a new Win press, vk {vk})");
     }
     yasb::switcher_key(event);
     if bit != 0 {
@@ -32038,6 +32058,13 @@ mod tests {
     /// A hotkey whose key-up the hook never saw (an elevated foreground took
     /// it) counts as held, so the elevated-foreground reset runs for it even
     /// with no reserved main key down; the reset re-arms it.
+    #[test]
+    fn a_rearm_keeps_the_win_tab_session_while_win_is_held() {
+        assert!(keeps_win_tab(REARMED, true));
+        assert!(!keeps_win_tab(REARMED, false));
+        assert!(!keeps_win_tab("elevated foreground", true));
+    }
+
     #[test]
     fn a_hotkey_up_lost_to_an_elevated_window_is_reset() {
         assert!(!hotkey_held());
