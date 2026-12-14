@@ -929,7 +929,8 @@ fn dispatch(
             Ok(json!({}))
         }
         // Kept on the peer by `Peer::tick`, so it ends with the connection.
-        ["command", "swipe_capture", "on" | "off"] => Ok(json!({})),
+        ["command", "swipe_capture", "on" | "off"]
+        | ["command", "task_switcher", "claim" | "release"] => Ok(json!({})),
         ["unsub", "astur-workspaces"] => {
             *subscribed = false;
             Ok(json!({}))
@@ -1092,6 +1093,8 @@ struct Peer {
     switcher: bool,
     /// Sent `command swipe_capture on`.
     capture: bool,
+    /// Sent `command task_switcher claim`: Win+Tab is this client's alone.
+    claim: bool,
 }
 
 fn handshake_result(
@@ -1188,6 +1191,8 @@ impl Peer {
                                 }
                                 ["command", "swipe_capture", "on"] => self.capture = true,
                                 ["command", "swipe_capture", "off"] => self.capture = false,
+                                ["command", "task_switcher", "claim"] => self.claim = true,
+                                ["command", "task_switcher", "release"] => self.claim = false,
                                 _ => {}
                             }
                             if !pending_io(socket.send(reply)) {
@@ -1305,6 +1310,7 @@ impl Server {
                     reserved: Vec::new(),
                     switcher: false,
                     capture: false,
+                    claim: false,
                 });
             }
         }
@@ -1329,7 +1335,12 @@ impl Server {
 
 impl Server {
     /// Hand the hook's Win+Tab keys to the clients that asked; how many did.
+    /// While one of them has claimed them it gets them alone, so two views do
+    /// not open at once; swipes too while its view is up.
     fn send_switcher(&mut self, keys: &[Switcher]) -> usize {
+        let claims = |p: &Peer| p.switcher && p.claim;
+        let claimed = self.peers.iter().any(claims);
+        let shown = self.peers.iter().any(|p| claims(p) && p.capture);
         self.peers.retain_mut(|p| {
             if !p.switcher {
                 return true;
@@ -1337,7 +1348,18 @@ impl Server {
             let Some(Connection::Open { socket, .. }) = p.connection.as_mut() else {
                 return true;
             };
+            let claim = p.claim;
             keys.iter()
+                .filter(|key| {
+                    let swipe = matches!(
+                        key,
+                        Switcher::Swipe(_)
+                            | Switcher::SwipeVertical(_)
+                            | Switcher::SwipeProgress(..)
+                            | Switcher::SwipeCancel(_)
+                    );
+                    claim || !if swipe { shown } else { claimed }
+                })
                 .all(|key| pending_io(socket.send(switcher_message(*key))))
         });
         self.peers.iter().filter(|p| p.switcher).count()
@@ -1707,6 +1729,56 @@ mod tests {
         assert_eq!(drawer["windows"][0]["id"], "window-77");
         assert_eq!(drawer["windows"][0]["processName"], "notepad");
         assert_eq!(drawer["windows"][0]["focusOrder"], 1);
+    }
+
+    #[test]
+    fn a_claimed_win_tab_goes_to_the_claimant_alone_until_it_leaves() {
+        let mut server = Server::bind(0).unwrap();
+        let port = server.listener.local_addr().unwrap().port();
+        let (ready, ran) = mpsc::channel::<()>();
+        let client = move |claim: bool, ready: mpsc::Sender<()>| {
+            std::thread::spawn(move || {
+                let (mut socket, _) =
+                    tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
+                let mut say = |command: &str| {
+                    socket.send(Message::text(command)).unwrap();
+                    let reply = socket.read().unwrap();
+                    let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+                    assert_eq!(reply["success"], true, "{command}");
+                };
+                if claim {
+                    say("command task_switcher claim");
+                }
+                say("sub -e task_switcher");
+                ready.send(()).unwrap();
+                let event = socket.read().unwrap();
+                let event: Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+                event["data"]["action"].as_str().unwrap().to_string()
+            })
+        };
+        let snapshot = Snapshot::from_manager(&manager(false));
+        let monitors = snapshot.monitors_json();
+        let start = Instant::now();
+        let pump = |server: &mut Server| {
+            assert!(start.elapsed() < Duration::from_secs(10), "stuck");
+            server.tick(1, &snapshot, &monitors, |_| {});
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let bar = client(false, ready.clone());
+        let view = client(true, ready);
+        let mut subscribed = 0;
+        while subscribed < 2 {
+            pump(&mut server);
+            subscribed += ran.try_iter().count();
+        }
+        server.send_switcher(&[Switcher::Release]);
+        assert_eq!(view.join().unwrap(), "release");
+        // The claimant gone, the bar has Win+Tab again: its first event.
+        while server.peers.len() > 1 {
+            pump(&mut server);
+        }
+        server.send_switcher(&[Switcher::Cancel]);
+        assert_eq!(bar.join().unwrap(), "cancel");
     }
 
     #[test]
