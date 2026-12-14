@@ -2263,7 +2263,8 @@ impl App {
 
     /// The view's own colour.
     fn base(&self, alpha: f32) -> D2D1_COLOR_F {
-        let v = if self.dark { 0.125 } else { 0.953 };
+        // The bar's glass colours, #101010 and #f3f3f3.
+        let v = if self.dark { 0.063 } else { 0.953 };
         rgb(v, v, v, alpha)
     }
 
@@ -3420,7 +3421,7 @@ impl App {
             let v = tone(0.17, 0.976);
             rgb(v, v, v, a)
         };
-        let base = tone(0.125, 0.953);
+        let base = tone(0.063, 0.953);
         target.Clear(Some(&rgb(base, base, base, 1.0)));
         let fill = |r: Rect, radius: f32, color: D2D1_COLOR_F| {
             brush.SetColor(&color);
