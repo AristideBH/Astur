@@ -39,6 +39,8 @@ pub struct Window {
     pub id: String,
     pub handle: isize,
     pub title: String,
+    /// Its program's name, "" when the server gives none.
+    pub process: String,
     pub focused: bool,
     /// Put away in the drawer.
     pub drawer: bool,
@@ -89,6 +91,7 @@ fn windows_of(node: &Value, out: &mut Vec<Window>) {
             } else {
                 title
             },
+            process: child["processName"].as_str().unwrap_or("").to_string(),
             focused: child["hasFocus"] == true,
             drawer: child["drawer"] == true,
             recent: child["focusOrder"].as_i64(),
@@ -635,6 +638,32 @@ pub fn block(window: &Window, monitor: Rect, inner: Rect, scale: f32) -> Option<
     ))
 }
 
+/// The screen less the strips the bar takes at its edges: the work area's, and
+/// any bar window lying along an edge.
+pub fn cropped(screen: Rect, work: Rect, bars: &[Rect]) -> Rect {
+    let (mut l, mut t) = (work.x.max(screen.x), work.y.max(screen.y));
+    let mut r = (work.x + work.w).min(screen.x + screen.w);
+    let mut b = (work.y + work.h).min(screen.y + screen.h);
+    let near = |a: f32, b: f32| (a - b).abs() < 2.0;
+    for bar in bars {
+        if screen.shared(bar).w < 1.0 || screen.shared(bar).h < 1.0 {
+            continue;
+        }
+        let across = bar.w >= screen.w * 0.5 && bar.h < screen.h * 0.25;
+        let down = bar.h >= screen.h * 0.5 && bar.w < screen.w * 0.25;
+        if across && near(bar.y, screen.y) {
+            t = t.max(bar.y + bar.h);
+        } else if across && near(bar.y + bar.h, screen.y + screen.h) {
+            b = b.min(bar.y);
+        } else if down && near(bar.x, screen.x) {
+            l = l.max(bar.x + bar.w);
+        } else if down && near(bar.x + bar.w, screen.x + screen.w) {
+            r = r.min(bar.x);
+        }
+    }
+    Rect::new(l, t, (r - l).max(1.0), (b - t).max(1.0))
+}
+
 /// How far a card's plan slides sideways to show `block` whole.
 pub fn slide(block: Rect, inner: Rect) -> f32 {
     if block.x < inner.x {
@@ -876,6 +905,22 @@ mod tests {
       {"name":"2","children":[]},
       {"name":"3","children":[{"type":"window","id":"window-4","handle":4,"title":"d","focusOrder":2,"rect":{"x":0,"y":0,"width":100,"height":100}}]}
     ]}]}}"#;
+
+    #[test]
+    fn the_bars_strip_is_left_out_on_any_edge() {
+        let screen = Rect::new(100.0, 0.0, 1000.0, 800.0);
+        for (bar, left) in [
+            (Rect::new(100.0, 0.0, 1000.0, 40.0), Rect::new(100.0, 40.0, 1000.0, 760.0)),
+            (Rect::new(100.0, 760.0, 1000.0, 40.0), Rect::new(100.0, 0.0, 1000.0, 760.0)),
+            (Rect::new(100.0, 0.0, 40.0, 800.0), Rect::new(140.0, 0.0, 960.0, 800.0)),
+            (Rect::new(1060.0, 0.0, 40.0, 800.0), Rect::new(100.0, 0.0, 960.0, 800.0)),
+            // Another screen's bar.
+            (Rect::new(1100.0, 0.0, 1000.0, 40.0), screen),
+        ] {
+            assert_eq!(cropped(screen, screen, &[bar]), left);
+            assert_eq!(cropped(screen, left, &[]), left);
+        }
+    }
 
     #[test]
     fn the_reply_is_read_in_reading_order_without_empty_spaces() {

@@ -23,6 +23,7 @@ mod flyout;
 mod layer;
 mod model;
 mod signals;
+mod window;
 
 use model::{Item, Rect, Settings, Workspace};
 use signals::Signal;
@@ -88,6 +89,10 @@ const DWELL_MS: f32 = 800.0;
 const STALE_S: u64 = 5;
 /// Blocks take this long to their places in a new layout.
 const MORPH_MS: f32 = 160.0;
+/// A resized app has drawn itself by then, and its live image comes back over
+/// its still in this long.
+const THAW_MS: f32 = 350.0;
+const THAW_FADE_MS: f32 = 100.0;
 /// Astur has applied a layout by then.
 const LAYOUT_MS: u32 = 120;
 /// How far off the desktop `--away` puts the view.
@@ -233,6 +238,21 @@ struct Grab {
     from: (f32, f32),
     at: (f32, f32),
     dragging: bool,
+}
+
+/// Pictures of the windows Astur is resizing, shown in place of the live ones
+/// while their apps draw themselves again.
+struct Frozen {
+    since: Instant,
+    /// By handle, with the part of the picture that is the window.
+    stills: std::collections::HashMap<isize, (ID2D1Bitmap, Rect)>,
+}
+
+impl Frozen {
+    /// How much the live image is back over its still.
+    fn thawed(&self) -> f32 {
+        ((self.since.elapsed().as_secs_f32() * 1000.0 - THAW_MS) / THAW_FADE_MS).clamp(0.0, 1.0)
+    }
 }
 
 /// Windows on their way from where a layout had them.
@@ -418,6 +438,11 @@ struct App {
     /// Each card's badge width, by workspace name.
     badges: std::collections::HashMap<String, model::Tween>,
     morph: Option<Morph>,
+    frozen: Option<Frozen>,
+    /// Each screen's cards' area beside its whole one.
+    full: Vec<(Rect, Rect)>,
+    /// Each window's app, by handle.
+    apps: std::collections::HashMap<isize, String>,
     /// Asked for by the next opening, and the one on screen.
     asked: Option<flyout::Ask>,
     panel: Option<Panel>,
@@ -508,7 +533,30 @@ impl App {
             .unwrap_or(self.server.hidden_count);
         self.server.minimized = self.settings.minimized.unwrap_or(self.server.minimized);
         let gone: Vec<isize> = self.gone.iter().map(|g| g.0).collect();
-        model::spaces(&model::parse(&reply, self.settings.empty, &gone))
+        let mut spaces = model::spaces(&model::parse(&reply, self.settings.empty, &gone));
+        // The cards show their screens without the bar's strip.
+        self.full.clear();
+        for (area, _) in &mut spaces {
+            let cut = match self.full.iter().find(|(_, full)| full == area) {
+                Some(known) => known.0,
+                None => {
+                    let (work, bars) = unsafe { window::work_and_bars(*area) };
+                    let cut = model::cropped(*area, work, &bars);
+                    self.full.push((cut, *area));
+                    cut
+                }
+            };
+            *area = cut;
+        }
+        spaces
+    }
+
+    /// The whole screen of which `area` is what the cards show.
+    fn whole(&self, area: Rect) -> Rect {
+        self.full
+            .iter()
+            .find(|(cut, _)| *cut == area)
+            .map_or(area, |f| f.1)
     }
 
     /// A view of the workspaces, its thumbnails registered. `placing`: the
@@ -523,7 +571,11 @@ impl App {
         let under = (placing && self.asked.is_none() && !self.away)
             .then(carried_at)
             .flatten()
-            .and_then(|(x, y)| spaces.iter().position(|(a, s)| s.displayed && a.has(x, y)));
+            .and_then(|(x, y)| {
+                spaces
+                    .iter()
+                    .position(|(a, s)| s.displayed && self.whole(*a).has(x, y))
+            });
         let anchor = under
             .or_else(|| spaces.iter().position(|(_, s)| s.focused))
             .or_else(|| spaces.iter().position(|(_, s)| s.displayed))
@@ -540,7 +592,7 @@ impl App {
             None => {
                 if placing {
                     self.panel = None;
-                    self.place(spaces[anchor].0);
+                    self.place(self.whole(spaces[anchor].0));
                 }
                 let local = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
                 let (cards, row_w, row_h) = model::row(&spaces, local, self.scale);
@@ -566,6 +618,9 @@ impl App {
             shown += l.iter().flatten().count();
             for window in &space.windows {
                 let source = HWND(window.handle as *mut core::ffi::c_void);
+                self.apps.entry(window.handle).or_insert_with(|| {
+                    window::app_name(source, &window.process, &window.title)
+                });
                 let icon = self.icon(source);
                 i.push(
                     target
@@ -612,6 +667,8 @@ impl App {
         }
         let start = Instant::now();
         self.read_settings();
+        // Asked again: a handle may be another program's by now.
+        self.apps.clear();
         let Some(mut view) = self.gather(true) else {
             return false;
         };
@@ -624,6 +681,7 @@ impl App {
         self.fresh = true;
         self.badges.clear();
         self.morph = None;
+        self.frozen = None;
         self.grab = None;
         self.menu = None;
         self.closing_menu = None;
@@ -1248,7 +1306,7 @@ impl App {
             return;
         };
         let command = format!("command layout {next} --workspace {name}");
-        self.send_layout(&command);
+        self.send_layout(space, &command);
     }
 
     /// The layout shortcut: on the card under the pointer, else the chosen one.
@@ -1270,13 +1328,68 @@ impl App {
             "command layout {layout} --workspace {}",
             v.spaces[space].1.name
         );
-        self.send_layout(&command);
+        self.send_layout(space, &command);
+    }
+
+    /// Stills of the windows of a card on screen, shown before Astur resizes
+    /// them: an app draws white where it has not drawn yet.
+    unsafe fn freeze(&mut self, space: usize) {
+        if self.render || !matches!(self.phase, Phase::Open) {
+            return;
+        }
+        let (Some(v), Some(target)) = (self.view.as_ref(), self.target.clone()) else {
+            return;
+        };
+        if !v.spaces[space].1.displayed {
+            return;
+        }
+        // One still frozen may be mid way through its own drawing: kept.
+        let mut stills = self.frozen.take().map(|f| f.stills).unwrap_or_default();
+        for w in &v.spaces[space].1.windows {
+            if w.rect.is_none() || stills.contains_key(&w.handle) {
+                continue;
+            }
+            let source = HWND(w.handle as *mut core::ffi::c_void);
+            let Some((bitmap, part)) = window::still(source) else {
+                continue;
+            };
+            let picture = self
+                .wic
+                .CreateBitmapFromHBITMAP(bitmap, HPALETTE::default(), WICBitmapIgnoreAlpha)
+                .ok()
+                .and_then(|copy| {
+                    let converter = self.wic.CreateFormatConverter().ok()?;
+                    converter
+                        .Initialize(
+                            &copy,
+                            &GUID_WICPixelFormat32bppPBGRA,
+                            WICBitmapDitherTypeNone,
+                            None,
+                            0.0,
+                            WICBitmapPaletteTypeCustom,
+                        )
+                        .ok()?;
+                    target.CreateBitmapFromWicBitmap(&converter, None).ok()
+                });
+            let _ = DeleteObject(bitmap);
+            if let Some(picture) = picture {
+                stills.insert(w.handle, (picture, part));
+            }
+        }
+        self.note(&format!("stills: {}", stills.len()));
+        self.frozen = Some(Frozen {
+            since: Instant::now(),
+            stills,
+        });
+        self.draw(1.0);
+        let _ = DwmFlush();
     }
 
     /// Ask for a layout, and see the new places soon after. The view stays up
     /// when Win is let go.
-    fn send_layout(&mut self, command: &str) {
+    fn send_layout(&mut self, space: usize, command: &str) {
         self.held = false;
+        unsafe { self.freeze(space) };
         self.note(&format!("sent: {command}"));
         let _ = self.ask(command);
         unsafe {
@@ -1357,7 +1470,7 @@ impl App {
             "command layout {} --workspace {}",
             name, v.spaces[space].1.name
         );
-        self.send_layout(&command);
+        self.send_layout(space, &command);
     }
 
     /// Round what files rest on, filling over the wait: the window's ring, or
@@ -2012,7 +2125,7 @@ impl App {
     }
 
     /// The thumbnails' labels, in the view's pixels.
-    fn chips<'a>(&self, v: &'a View) -> Vec<layer::Chip<'a>> {
+    fn chips<'a>(&'a self, v: &'a View) -> Vec<layer::Chip<'a>> {
         let screen = self.seen();
         let mut chips = Vec::new();
         for (at, (area, space)) in v.spaces.iter().enumerate() {
@@ -2033,7 +2146,7 @@ impl App {
                     }
                     chips.push(layer::Chip {
                         rect,
-                        title: &window.title,
+                        name: self.apps.get(&window.handle).unwrap_or(&window.title),
                         icon: v.sources[at][w].as_ref(),
                     });
                 }
@@ -2072,12 +2185,19 @@ impl App {
                     }
                 } else {
                     let seen = self.labelled.is_some();
+                    // Pictures kept from another view may be other windows'.
+                    if self
+                        .labelled
+                        .as_ref()
+                        .is_none_or(|l| l.0 != self.generation)
+                    {
+                        layer.forget();
+                    }
                     let drawing = Instant::now();
                     let scene = self.scene(v);
                     let count = scene.chips.len();
                     let shown = layer.show(
                         &self.write,
-                        &self.text,
                         &scene,
                         (self.screen.x + self.away_by(), self.screen.y),
                         self.scale,
@@ -2087,7 +2207,8 @@ impl App {
                     let ms = drawing.elapsed().as_secs_f32() * 1000.0;
                     self.timing.labels_ms.push(ms);
                     match shown {
-                        Ok(()) => self.note(&format!("labels: {count} in {ms:.1} ms")),
+                        Ok(()) if !seen => self.note(&format!("labels: {count} in {ms:.1} ms")),
+                        Ok(()) => {}
                         Err(e) => self.note(&format!("labels failed: {e}")),
                     }
                     let faded = std::time::Duration::from_millis(if seen { 200 } else { 0 });
@@ -2624,7 +2745,16 @@ impl App {
             .any(|w| windows[w].rect.is_none() && self.shows(v, space, w))
             || self.counted(v, space) > 0;
         let foot = if footed { 28.0 * self.scale } else { 0.0 };
-        Rect::new(inner.x, inner.y, inner.w, inner.h - foot)
+        // Far enough in that a window cut here stays within the box's round
+        // corners: its own are rounded over it once the view stands still.
+        let corner = ((self.settings.radius - 6.0).max(4.0) - 6.0).max(4.0);
+        let in_by = (2.0f32).max(0.3 * corner) * self.scale;
+        Rect::new(
+            inner.x + in_by,
+            inner.y + in_by,
+            inner.w - 2.0 * in_by,
+            inner.h - 2.0 * in_by - foot,
+        )
     }
 
     /// The slides and the row's scroll that show the choice, at once or a
@@ -2901,15 +3031,10 @@ impl App {
                 line(frame, radius, 2.0 * s, accent);
             }
             let name = model::title(&space.label, self.settings.numbers);
-            let title = match picked(v, at) {
-                Some(w) if name.is_empty() => space.windows[w].title.clone(),
-                Some(w) => format!("{name}  ·  {}", space.windows[w].title),
-                None => name.to_string(),
-            };
             let badge = self.badge(frame, &space.name, &space.layout);
             let badge_w = badge.map_or(0.0, |b| b.w + 6.0 * s);
             write(
-                &title,
+                &name,
                 Rect::new(
                     frame.x + 14.0 * s,
                     frame.y + 9.0 * s,
@@ -3027,7 +3152,35 @@ impl App {
                                 fill(visible, 0.0, rgb(0.15, tone, 0.45, opacity));
                             }
                         } else {
-                            show(live, block, visible, opacity);
+                            let still = self.frozen.as_ref().and_then(|f| {
+                                Some((f.stills.get(&window.handle)?, f.thawed()))
+                            });
+                            match still {
+                                Some(((picture, part), thawed)) => {
+                                    if visible.w > 1.0 && visible.h > 1.0 {
+                                        let (fx, fy) = (part.w / block.w, part.h / block.h);
+                                        let from = Rect::new(
+                                            part.x + (visible.x - block.x) * fx,
+                                            part.y + (visible.y - block.y) * fy,
+                                            visible.w * fx,
+                                            visible.h * fy,
+                                        );
+                                        target.DrawBitmap(
+                                            picture,
+                                            Some(&d2d(visible)),
+                                            opacity,
+                                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                            Some(&d2d(from)),
+                                        );
+                                    }
+                                    if thawed > 0.0 {
+                                        show(live, block, visible, opacity * thawed);
+                                    } else {
+                                        hide(live);
+                                    }
+                                }
+                                None => show(live, block, visible, opacity),
+                            }
                         }
                     }
                     live => {
@@ -3128,12 +3281,12 @@ impl App {
             let _ = layer::draw(
                 &target,
                 &self.write,
-                &self.text,
                 &scene,
                 (0.0, 0.0),
                 s,
                 1.0,
                 dark,
+                &mut layer::Cache::default(),
             );
             for ring in self.rings(v) {
                 let _ = layer::ring(&target, &ring, accent, s, (0.0, 0.0));
@@ -3169,6 +3322,7 @@ impl App {
         self.close_menu();
         self.closing_menu = None;
         self.morph = None;
+        self.frozen = None;
         self.show_over();
         self.end_dwell();
         // A grown card and the dimmed ones leave as they are.
@@ -3321,9 +3475,18 @@ impl App {
         if landed {
             self.morph = None;
         }
+        let frozen = self.frozen.is_some();
+        if self.frozen.as_ref().is_some_and(|f| f.thawed() >= 1.0) {
+            // Drawn once more, live alone.
+            self.frozen = None;
+            self.draw(raw);
+        }
         let still =
             !gliding && !sliding && !zooming && !morphing && matches!(self.phase, Phase::Open);
-        let labelling = self.label(still);
+        // The labels follow a plan the pointer slides.
+        let labelling = self.label(
+            !gliding && !zooming && !morphing && matches!(self.phase, Phase::Open),
+        );
         self.show_rings(still);
         let listing = self.menu_frame();
         let badging = self.badges.values().any(|t| !t.done(now));
@@ -3334,7 +3497,8 @@ impl App {
             || gliding
             || sliding
             || zooming
-            || morphing;
+            || morphing
+            || frozen;
         if !moving {
             self.last_frame = None;
         }
@@ -4560,6 +4724,9 @@ unsafe fn start(
         fresh: false,
         badges: Default::default(),
         morph: None,
+        frozen: None,
+        full: Vec::new(),
+        apps: Default::default(),
         closing_menu: None,
         asked: None,
         panel: None,

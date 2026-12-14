@@ -14,10 +14,12 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::IWICBitmapSource;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// One window's label: along the foot of the part of its thumbnail in sight.
+/// One window's badge: at the bottom centre of the part of its thumbnail in
+/// sight.
 pub struct Chip<'a> {
     pub rect: Rect,
-    pub title: &'a str,
+    /// The app's.
+    pub name: &'a str,
     pub icon: Option<&'a IWICBitmapSource>,
 }
 
@@ -69,6 +71,7 @@ unsafe fn corners(
     rounds: &[Round],
     origin: (f32, f32),
     dark: bool,
+    cache: &mut Cache,
 ) -> windows::core::Result<()> {
     let factory = target.GetFactory()?;
     let shade = target.CreateSolidColorBrush(&veil(dark), None)?;
@@ -138,7 +141,7 @@ unsafe fn corners(
         sink.Close()?;
         match round.picture {
             Some(picture) => {
-                let bitmap = target.CreateBitmapFromWicBitmap(picture, None)?;
+                let bitmap = picture_on(target, cache, picture)?;
                 let size = bitmap.GetSize();
                 let brush = target.CreateBitmapBrush(&bitmap, None, None)?;
                 let area = round.area.moved(-origin.0, -origin.1);
@@ -277,30 +280,47 @@ pub unsafe fn ring(
 
 /// Where the label of a thumbnail seen at `visible` goes; None: no room.
 pub fn place(visible: Rect, scale: f32) -> Option<Rect> {
-    let (side, margin) = (28.0 * scale, 6.0 * scale);
-    if visible.w < side + margin || visible.h < 48.0 * scale {
+    let (side, margin) = (22.0 * scale, 6.0 * scale);
+    if visible.w < side + margin || visible.h < 40.0 * scale {
         return None;
     }
     Some(Rect::new(
         visible.x + margin / 2.0,
-        visible.y + visible.h - side - margin / 2.0,
+        visible.y + visible.h - side - 5.0 * scale,
         visible.w - margin,
         side,
     ))
+}
+
+/// Pictures already given to a target, by their source.
+pub type Cache = std::collections::HashMap<usize, ID2D1Bitmap>;
+
+unsafe fn picture_on(
+    target: &ID2D1RenderTarget,
+    cache: &mut Cache,
+    source: &IWICBitmapSource,
+) -> windows::core::Result<ID2D1Bitmap> {
+    let key = source.as_raw() as usize;
+    if let Some(known) = cache.get(&key) {
+        return Ok(known.clone());
+    }
+    let bitmap = target.CreateBitmapFromWicBitmap(source, None)?;
+    cache.insert(key, bitmap.clone());
+    Ok(bitmap)
 }
 
 /// Draw the scene, inside BeginDraw, its places moved by `-origin`.
 pub unsafe fn draw(
     target: &ID2D1RenderTarget,
     write: &IDWriteFactory,
-    format: &IDWriteTextFormat,
     scene: &Scene,
     origin: (f32, f32),
     scale: f32,
     alpha: f32,
     dark: bool,
+    cache: &mut Cache,
 ) -> windows::core::Result<()> {
-    corners(target, &scene.rounds, origin, dark)?;
+    corners(target, &scene.rounds, origin, dark, cache)?;
     let (chips, cross) = (&scene.chips, scene.cross);
     let color = |r: f32, g: f32, b: f32, a: f32| D2D1_COLOR_F {
         r,
@@ -313,16 +333,26 @@ pub unsafe fn draw(
         granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
         ..Default::default()
     };
-    let dots = write.CreateEllipsisTrimmingSign(format)?;
+    let format = write.CreateTextFormat(
+        w!("Segoe UI Variable Text"),
+        None,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        11.0 * scale,
+        w!(""),
+    )?;
+    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+    let dots = write.CreateEllipsisTrimmingSign(&format)?;
     for chip in chips {
         let r = chip.rect.moved(-origin.0, -origin.1);
-        let (pad, side) = (4.0 * scale, r.h - 8.0 * scale);
-        let room = r.w - side - 3.0 * pad - 2.0 * pad;
+        let (pad, gap, side) = (6.0 * scale, 5.0 * scale, 14.0 * scale);
+        let room = r.w - side - gap - 2.0 * pad;
         let mut text = None;
         let mut used = 0.0;
-        if room > 30.0 * scale {
-            let wide: Vec<u16> = chip.title.encode_utf16().collect();
-            let layout = write.CreateTextLayout(&wide, format, room, r.h)?;
+        if room > 24.0 * scale {
+            let wide: Vec<u16> = chip.name.encode_utf16().collect();
+            let layout = write.CreateTextLayout(&wide, &format, room, r.h)?;
             layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             layout.SetTrimming(&trimming, &dots)?;
             let mut m = DWRITE_TEXT_METRICS::default();
@@ -331,30 +361,37 @@ pub unsafe fn draw(
             text = Some(layout);
         }
         let width = if text.is_some() {
-            side + used + 4.0 * pad
+            side + gap + used + 2.0 * pad
         } else {
-            side + 2.0 * pad
+            r.h
         };
+        let left = (r.x + (r.w - width) / 2.0).round();
         let back = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
-                left: r.x,
+                left,
                 top: r.y,
-                right: r.x + width,
+                right: left + width,
                 bottom: r.y + r.h,
             },
-            radiusX: 7.0 * scale,
-            radiusY: 7.0 * scale,
+            radiusX: 4.0 * scale,
+            radiusY: 4.0 * scale,
         };
-        let tone = if dark { 0.08 } else { 0.97 };
-        brush.SetColor(&color(tone, tone, tone, 0.86));
+        // The bar's popups: their ground and their faint edge.
+        let tone = if dark { 0.17 } else { 0.976 };
+        brush.SetColor(&color(tone, tone, tone, 0.94));
         target.FillRoundedRectangle(&back, &brush);
+        let (edge, strength) = if dark { (1.0, 0.07) } else { (0.0, 0.059) };
+        brush.SetColor(&color(edge, edge, edge, strength));
+        target.DrawRoundedRectangle(&back, &brush, scale, None);
+        let inset = if text.is_some() { pad } else { (r.h - side) / 2.0 };
         if let Some(icon) = chip.icon {
-            let picture = target.CreateBitmapFromWicBitmap(icon, None)?;
+            let picture = picture_on(target, cache, icon)?;
+            let top = r.y + (r.h - side) / 2.0;
             let at = D2D_RECT_F {
-                left: r.x + pad,
-                top: r.y + pad,
-                right: r.x + pad + side,
-                bottom: r.y + pad + side,
+                left: left + inset,
+                top,
+                right: left + inset + side,
+                bottom: top + side,
             };
             target.DrawBitmap(
                 &picture,
@@ -369,7 +406,7 @@ pub unsafe fn draw(
             brush.SetColor(&color(ink, ink, ink, 0.95));
             target.DrawTextLayout(
                 D2D_POINT_2F {
-                    x: r.x + side + 2.0 * pad,
+                    x: left + pad + side + gap,
                     y: r.y,
                 },
                 &layout,
@@ -428,6 +465,7 @@ pub struct Layer {
     dc: HDC,
     /// The picture the window shows, made anew when its size changes.
     bitmap: Option<(HBITMAP, SIZE)>,
+    cache: Cache,
 }
 
 impl Layer {
@@ -474,6 +512,7 @@ impl Layer {
             target: factory.CreateDCRenderTarget(&props)?,
             dc: CreateCompatibleDC(None),
             bitmap: None,
+            cache: Cache::default(),
         })
     }
 
@@ -483,7 +522,6 @@ impl Layer {
     pub unsafe fn show(
         &mut self,
         write: &IDWriteFactory,
-        format: &IDWriteTextFormat,
         scene: &Scene,
         at: (f32, f32),
         scale: f32,
@@ -518,12 +556,15 @@ impl Layer {
             b = b.max(rect.y + rect.h);
         }
         let (l, t) = (l.floor().max(0.0), t.floor().max(0.0));
-        self.paint(
+        let mut cache = std::mem::take(&mut self.cache);
+        let shown = self.paint(
             Rect::new(l, t, r - l, b - t),
             at,
             alpha,
-            |target, origin| draw(target, write, format, scene, origin, scale, 1.0, dark),
-        )
+            |target, origin| draw(target, write, scene, origin, scale, 1.0, dark, &mut cache),
+        );
+        self.cache = cache;
+        shown
     }
 
     /// Show what `with` draws in `area` (in the view's pixels), over everything.
@@ -591,6 +632,11 @@ impl Layer {
         )?;
         crate::appear(self.hwnd);
         Ok(())
+    }
+
+    /// The pictures kept are of windows gone.
+    pub fn forget(&mut self) {
+        self.cache.clear();
     }
 
     /// Only how strongly what it shows is seen.
