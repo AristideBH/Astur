@@ -232,6 +232,15 @@ for a window put there by hand. `monitor` is the handle of the monitor it is sho
 A `workspace_updated` event follows each change, so query again. The `drawer`
 commands do not take the id of a window that is put away.
 
+`command drawer open` and `command drawer close` (no other argument) show and
+hide the drawer, and leave the pointer where it is. The error `the drawer is
+off` means `drawer_enabled` is off; `success` means queued. Opening does nothing
+while the view is up: send `swipe_capture off` first. Closing a closed drawer,
+or opening an open one, does nothing.
+
+While a button held elsewhere (a file being dragged) rests on the drawer's dim
+for half a second, the drawer closes so the drop can land underneath.
+
 A client says which way its workspace view opens with `command overview_swipe
 up|down|off`; `drawer_swipe = auto` then opens the drawer the other way. The
 drawer does not open while the view is up (`swipe_capture on`), and closes when

@@ -9,7 +9,7 @@
 //! layouts, focus and move keys, mouse drop and resize, and layout shortcut.
 
 use super::*;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_NOTOPMOST, MA_NOACTIVATE, SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE,
@@ -2068,9 +2068,71 @@ fn owner(enabled: bool, ours: i32, open: bool, view: bool, dir: i32) -> u8 {
     }
 }
 
+/// A drag held this long over the dim closes the drawer, to drop underneath.
+const DRAG_OUT_MS: u64 = 500;
+const DRAG_POLL_MS: u32 = 100;
+const DRAG_TIMER: usize = 1;
+/// The button now held went down on the dim itself: a click, not a drag.
+static PRESSED_ON_DIM: AtomicBool = AtomicBool::new(false);
+/// Since when a drag has been over the dim, 0 = none. Dim thread only.
+static DRAG_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// True once `since` (0 = not over) has lasted long enough; it then starts over.
+fn dragged_out(since: &mut u64, over: bool, now: u64) -> bool {
+    if !over {
+        *since = 0;
+    } else if *since == 0 {
+        *since = now;
+    } else if now.saturating_sub(*since) >= DRAG_OUT_MS {
+        *since = 0;
+        return true;
+    }
+    false
+}
+
+/// Another app's drag sends the dim no mouse message (its source holds the
+/// mouse), so the button and the pointer are read instead, while it shows.
+unsafe fn drag_tick() {
+    let held = vk_down(VK_LBUTTON) || vk_down(VK_RBUTTON);
+    if !held {
+        PRESSED_ON_DIM.store(false, Ordering::Relaxed);
+    }
+    // Astur's own moves and a title bar drag are not a file being carried.
+    let carried = held
+        && !PRESSED_ON_DIM.load(Ordering::Relaxed)
+        && !ANY_DRAG.load(Ordering::Relaxed)
+        && NATIVE_DRAG.load(Ordering::Relaxed) == 0;
+    let mut p = POINT::default();
+    let over = carried && GetCursorPos(&mut p).is_ok() && {
+        let at = WindowFromPoint(p).0 as isize;
+        at == DIM.load(Ordering::Relaxed) || at == DIM_EDGE.load(Ordering::Relaxed)
+    };
+    let mut since = DRAG_SINCE.load(Ordering::Relaxed);
+    let out = dragged_out(&mut since, over, GetTickCount64());
+    DRAG_SINCE.store(since, Ordering::Relaxed);
+    if out {
+        // Without giving the focus back: a change of foreground ends a drag.
+        push_cmd(Cmd::DrawerDismiss);
+    }
+}
+
 unsafe extern "system" fn dim_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_WINDOWPOSCHANGED if h.0 as isize == DIM.load(Ordering::Relaxed) => {
+            if IsWindowVisible(h).as_bool() {
+                SetTimer(h, DRAG_TIMER, DRAG_POLL_MS, None);
+            } else {
+                let _ = KillTimer(h, DRAG_TIMER);
+                DRAG_SINCE.store(0, Ordering::Relaxed);
+            }
+            DefWindowProcW(h, msg, w, l)
+        }
+        WM_TIMER if w.0 == DRAG_TIMER => {
+            drag_tick();
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            PRESSED_ON_DIM.store(true, Ordering::Relaxed);
             if CLOSE_OUTSIDE.load(Ordering::Relaxed) {
                 push_cmd(Cmd::DrawerClose);
             }
@@ -2144,6 +2206,17 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn a_drag_resting_on_the_dim_closes_once() {
+        let mut since = 0;
+        assert!(!dragged_out(&mut since, true, 1000));
+        assert!(!dragged_out(&mut since, true, 1400));
+        assert!(!dragged_out(&mut since, false, 1450), "left the dim");
+        assert!(!dragged_out(&mut since, true, 1500), "starts over");
+        assert!(dragged_out(&mut since, true, 2000));
+        assert!(!dragged_out(&mut since, true, 2100));
     }
 
     #[test]

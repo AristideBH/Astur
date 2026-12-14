@@ -116,6 +116,8 @@ pub(super) enum Focus {
     /// A focus action asked with `--keep-cursor`: cursor_follows_focus does
     /// not move the pointer for it. For clicks and wheels on an external bar.
     KeepCursor(Box<Focus>),
+    /// Open or close the drawer (`command drawer open` / `close`).
+    DrawerShow(bool),
     /// Put a window in the drawer (`add`) or take it out.
     Drawer {
         window: isize,
@@ -760,6 +762,11 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
         Focus::Reserved(all) => return super::set_reserved(mgr, all),
         Focus::Drawer { window, add: true } => return super::drawer::put_in(mgr, window),
         Focus::Drawer { window, add: false } => return super::drawer::take_out(mgr, window),
+        // The pointer stays: the bar may be asking in the middle of a drag.
+        Focus::DrawerShow(true) => return keeping_cursor(mgr, |mgr| super::drawer::open(mgr)),
+        Focus::DrawerShow(false) => {
+            return keeping_cursor(mgr, |mgr| super::drawer::close(mgr, true))
+        }
         other => other,
     };
     if !mgr.cfg.workspace_server() || mgr.monitors.is_empty() {
@@ -767,7 +774,9 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
     }
     let target = match focus {
         Focus::KeepCursor(inner) => return keeping_cursor(mgr, |mgr| focus_workspace(mgr, *inner)),
-        Focus::Reserve(_) | Focus::Reserved(_) | Focus::Drawer { .. } => None,
+        Focus::Reserve(_) | Focus::Reserved(_) | Focus::Drawer { .. } | Focus::DrawerShow(_) => {
+            None
+        }
         Focus::Layout { target, layout } => return change_layout(mgr, target, &layout),
         Focus::Move {
             window,
@@ -948,6 +957,14 @@ fn dispatch(
                     }
                 }
                 _ => Err("unknown workspace"),
+            }
+        }
+        ["command", "drawer", verb @ ("open" | "close")] => {
+            if super::drawer::enabled() {
+                enqueue(Focus::DrawerShow(*verb == "open"));
+                Ok(json!({}))
+            } else {
+                Err("the drawer is off")
             }
         }
         ["command", "drawer", verb @ ("add" | "remove"), "--container-id", id] => {
