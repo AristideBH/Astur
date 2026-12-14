@@ -130,6 +130,8 @@ pub struct Settings {
     pub numbers: bool,
     /// `flyoutSpring`: how far past its end a glide goes, a share of the way.
     pub spring: f32,
+    /// The bar's flyouts, for a panel.
+    pub look: crate::flyout::Look,
 }
 
 /// The bar's defaults for what the file does not say.
@@ -171,6 +173,7 @@ pub fn settings(text: &str) -> Settings {
             .as_f64()
             .map_or(2.0, |n| n.clamp(0.0, 30.0)) as f32
             / 100.0,
+        look: crate::flyout::Look::read(&v),
     }
 }
 
@@ -559,22 +562,43 @@ pub struct Card {
     pub inner: Rect,
 }
 
+/// The row of cards on a full screen.
+pub fn row(spaces: &[(Rect, Workspace)], screen: Rect, scale: f32) -> (Vec<Card>, f32, f32) {
+    let room = Room {
+        width: screen.w,
+        least: screen.h * 0.26,
+        most: screen.h * 0.5,
+        bleed: 24.0 * scale,
+    };
+    row_in(spaces, room, scale)
+}
+
+/// What a row of cards may take: its width, the box's least and most height,
+/// and the margin at each side.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    pub width: f32,
+    pub least: f32,
+    pub most: f32,
+    pub bleed: f32,
+}
+
 /// The row of cards, in pixels, the first at x = 0 and every card at y = 0.
 /// `scale`: pixels per logical unit. Returns the cards and the row's width.
-pub fn row(spaces: &[(Rect, Workspace)], screen: Rect, scale: f32) -> (Vec<Card>, f32, f32) {
-    let (pad, header, gap, bleed) = (6.0 * scale, 22.0 * scale, 6.0 * scale, 24.0 * scale);
+pub fn row_in(spaces: &[(Rect, Workspace)], room: Room, scale: f32) -> (Vec<Card>, f32, f32) {
+    let (pad, header, gap, bleed) = (6.0 * scale, 22.0 * scale, 6.0 * scale, room.bleed);
     let shapes: f32 = spaces.iter().map(|(a, _)| a.w / a.h.max(1.0)).sum();
     let count = spaces.len() as f32;
-    let (least, most) = (screen.h * 0.26, screen.h * 0.5);
+    let (least, most) = (room.least, room.most);
     let fixed = count * (2.0 * pad + gap);
-    let mut side = (screen.w - 2.0 * bleed - fixed + gap) / shapes.max(0.01);
+    let mut side = (room.width - 2.0 * bleed - fixed + gap) / shapes.max(0.01);
     if side < least && count > 0.0 {
         // The row scrolls: whole cards and a quarter of the next in sight.
         let card = 2.0 * pad + least * shapes / count;
-        let whole = ((screen.w - 2.0 * bleed) / (card + gap) - 0.25)
+        let whole = ((room.width - 2.0 * bleed) / (card + gap) - 0.25)
             .floor()
             .max(1.0);
-        side = (screen.w - 2.0 * bleed - whole * (2.0 * pad + gap))
+        side = (room.width - 2.0 * bleed - whole * (2.0 * pad + gap))
             / ((whole + 0.25) * shapes / count);
     }
     let side = side.clamp(least, most).floor();
@@ -773,7 +797,17 @@ pub fn left(t: f32, over: f32) -> f32 {
     if t >= 1.0 {
         return 0.0;
     }
-    let log = PART.ln();
+    let v = sprung(t, PART);
+    if v < 0.0 {
+        v / PART * over
+    } else {
+        v
+    }
+}
+
+/// `flyout.js`'s spring: 1 at 0, 0 at 1, past it by about `part` on the way.
+pub fn sprung(t: f32, part: f32) -> f32 {
+    let log = part.min(0.3).ln();
     let damping = (-log / (std::f32::consts::PI.powi(2) + log * log).sqrt()).min(0.95);
     let speed = 4.5 / damping;
     let swing = speed * (1.0 - damping * damping).sqrt();
@@ -781,12 +815,7 @@ pub fn left(t: f32, over: f32) -> f32 {
         (-damping * speed * t).exp()
             * ((swing * t).cos() + damping * speed / swing * (swing * t).sin())
     };
-    let v = at(t) - at(1.0) * t * t * t;
-    if v < 0.0 {
-        v / PART * over
-    } else {
-        v
-    }
+    at(t) - at(1.0) * t * t * t
 }
 
 #[cfg(test)]

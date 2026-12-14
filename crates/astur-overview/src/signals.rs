@@ -2,6 +2,8 @@
 //! not open too, and given back by closing. A thread reads it; what is said to
 //! it goes through a second writer on the same stream.
 
+use crate::flyout::{Ask, Edge};
+use crate::model::Rect;
 use serde_json::Value;
 use std::net::TcpStream;
 use std::sync::mpsc::Sender;
@@ -35,6 +37,8 @@ pub enum Signal {
     Open {
         toggle: bool,
         workspace: Option<String>,
+        /// The button to come out of; None: the full screen.
+        panel: Option<Ask>,
     },
     /// The server went away: whatever it was holding is let go.
     Lost,
@@ -70,6 +74,7 @@ fn signal(text: &str) -> Option<Signal> {
         action @ ("open" | "toggle") => Some(Signal::Open {
             toggle: action == "toggle",
             workspace: data["workspace"].as_str().map(String::from),
+            panel: anchored(data),
         }),
         "swipe_down" => Some(Signal::Vertical(1)),
         "swipe_up" => Some(Signal::Vertical(-1)),
@@ -80,6 +85,22 @@ fn signal(text: &str) -> Option<Signal> {
         "swipe_cancel" => Some(Signal::SwipeCancel(way(data)?)),
         _ => None,
     }
+}
+
+fn anchored(data: &Value) -> Option<Ask> {
+    if data["size"] != "panel" {
+        return None;
+    }
+    let rect = |key: &str| {
+        let n = |i: usize| Some(data[key].get(i)?.as_f64()? as f32);
+        Some(Rect::new(n(0)?, n(1)?, n(2)?, n(3)?))
+    };
+    let button = rect("anchor")?;
+    Some(Ask {
+        button,
+        bar: rect("bar").unwrap_or(button),
+        edge: Edge::named(data["edge"].as_str().unwrap_or("top")),
+    })
 }
 
 fn way(data: &Value) -> Option<isize> {

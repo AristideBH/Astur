@@ -19,6 +19,7 @@
 
 mod fake;
 mod files;
+mod flyout;
 mod layer;
 mod model;
 mod signals;
@@ -211,6 +212,18 @@ struct Menu {
     plate: model::Tween,
 }
 
+/// The view as a panel out of the bar's button.
+struct Panel {
+    ask: flyout::Ask,
+    /// In the window's pixels, at rest.
+    rect: Rect,
+    /// What was behind the window, and the same blurred, for the glass.
+    behind: Option<ID2D1Bitmap>,
+    glass: Option<ID2D1Bitmap>,
+    /// Where the row lies at rest.
+    origin: (f32, f32),
+}
+
 /// A window's ring, growing out of it or back.
 struct Glow {
     handle: isize,
@@ -222,7 +235,6 @@ struct Glow {
 struct Dwell {
     /// The item under them, if any, and the card.
     on: (Option<usize>, usize),
-    at: (f32, f32),
     since: Instant,
 }
 
@@ -343,6 +355,12 @@ struct App {
     fresh: bool,
     /// Each card's badge width, by workspace name.
     badges: std::collections::HashMap<String, model::Tween>,
+    /// Asked for by the next opening, and the one on screen.
+    asked: Option<flyout::Ask>,
+    panel: Option<Panel>,
+    /// When a press outside last closed a panel: the bar's button, pressed,
+    /// must not open it again.
+    left_at: Option<Instant>,
     /// The list on its way back into its badge.
     closing_menu: Option<Menu>,
     /// The bar as it was as the view opened, and its height.
@@ -438,17 +456,31 @@ impl App {
             .position(|(_, s)| s.focused)
             .or_else(|| spaces.iter().position(|(_, s)| s.displayed))
             .unwrap_or(0);
-        if placing {
-            self.place(spaces[anchor].0);
-        }
-        let local = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
-        let (cards, row_w, row_h) = model::row(&spaces, local, self.scale);
-        let origin = (
-            ((self.screen.w - row_w) / 2.0)
-                .max(24.0 * self.scale)
-                .round(),
-            ((self.screen.h - row_h) / 2.0).round(),
-        );
+        let (cards, row_w, _, origin) = match self.asked {
+            // A view made again keeps its panel as it is.
+            Some(_) if !placing && self.panel.is_some() => {
+                let origin = self.panel.as_ref().map_or((0.0, 0.0), |p| p.origin);
+                let monitor = self.monitor_of(self.asked?.button).0;
+                let (cards, w, h) = model::row_in(&spaces, self.panel_room(monitor), self.scale);
+                (cards, w, h, origin)
+            }
+            Some(ask) => self.place_panel(ask, &spaces),
+            None => {
+                if placing {
+                    self.panel = None;
+                    self.place(spaces[anchor].0);
+                }
+                let local = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
+                let (cards, row_w, row_h) = model::row(&spaces, local, self.scale);
+                let origin = (
+                    ((self.screen.w - row_w) / 2.0)
+                        .max(24.0 * self.scale)
+                        .round(),
+                    ((self.screen.h - row_h) / 2.0).round(),
+                );
+                (cards, row_w, row_h, origin)
+            }
+        };
         let target = self.render_target();
         if let Some(t) = &target {
             self.load_pictures(t, &spaces);
@@ -529,7 +561,9 @@ impl App {
         self.leading = false;
         self.reveal_step(true, 0.0);
         self.bar = None;
-        if (self.bar_wanted || (!self.render && !self.away)) && !self.settings.keep_bar {
+        if self.panel.is_some() {
+            self.shoot_behind();
+        } else if (self.bar_wanted || (!self.render && !self.away)) && !self.settings.keep_bar {
             self.shoot_bar();
         }
         // Opened under files in hand: where they are does not count yet.
@@ -815,7 +849,11 @@ impl App {
             Signal::Vertical(dir) => self.swiped_vertically(dir),
             Signal::Progress(dir, value) => self.swipe_progress(dir, value),
             Signal::SwipeCancel(dir) => self.swipe_cancel(dir),
-            Signal::Open { toggle, workspace } => self.commanded(toggle, workspace),
+            Signal::Open {
+                toggle,
+                workspace,
+                panel,
+            } => self.commanded(toggle, workspace, panel),
             Signal::Cancel => {
                 if std::mem::take(&mut self.held) {
                     self.drop_pending();
@@ -831,7 +869,17 @@ impl App {
 
     /// `command overview open|toggle`: the view, on `workspace`'s window used
     /// last when one is named.
-    unsafe fn commanded(&mut self, toggle: bool, workspace: Option<String>) {
+    unsafe fn commanded(
+        &mut self,
+        toggle: bool,
+        workspace: Option<String>,
+        panel: Option<flyout::Ask>,
+    ) {
+        // The press on the button closed the panel before the bar asked.
+        let left = self.left_at.take();
+        if toggle && left.is_some_and(|at| at.elapsed().as_millis() < 400) {
+            return;
+        }
         if matches!(self.phase, Phase::Closing(..)) {
             if let Phase::Closing(_, command) = std::mem::replace(&mut self.phase, Phase::Open) {
                 self.finish(command);
@@ -844,7 +892,10 @@ impl App {
         if self.view.is_none() {
             self.held = false;
             self.drop_pending();
-            if !self.open(1, 0) {
+            self.asked = panel;
+            let opened = self.open(1, 0);
+            if !opened {
+                self.asked = None;
                 return;
             }
         }
@@ -1342,7 +1393,7 @@ impl App {
         self.note(&format!("files over card {space}, item {item:?}"));
         self.dwell = Some(Dwell {
             on: (item, space),
-            at: (x, y),
+
             since: Instant::now(),
         });
         unsafe {
@@ -1443,7 +1494,7 @@ impl App {
 
     /// All that lies over the thumbnails of a still view.
     fn scene<'a>(&'a self, v: &'a View) -> layer::Scene<'a> {
-        let screen = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
+        let screen = self.seen();
         let s = self.scale;
         let radius = (self.settings.radius - 14.0).max(4.0) * s;
         let mut rounds = Vec::new();
@@ -1648,7 +1699,7 @@ impl App {
 
     /// The thumbnails' labels, in the view's pixels.
     fn chips<'a>(&self, v: &'a View) -> Vec<layer::Chip<'a>> {
-        let screen = Rect::new(0.0, 0.0, self.screen.w, self.screen.h);
+        let screen = self.seen();
         let mut chips = Vec::new();
         for (at, (area, space)) in v.spaces.iter().enumerate() {
             let covered = model::covered(&space.windows, *area);
@@ -1744,20 +1795,7 @@ impl App {
             x: (monitor.x + monitor.w / 2.0) as i32,
             y: (monitor.y + monitor.h / 2.0) as i32,
         };
-        let h = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
-        let (mut dx, mut dy) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        self.scale = dx as f32 / 96.0;
-        if self.scale != self.text_scale {
-            // A screen of another scale: the text follows.
-            if let (Ok(text), Ok(centred)) = (
-                text_format(&self.write, self.scale, false),
-                text_format(&self.write, self.scale, true),
-            ) {
-                (self.text, self.centred) = (text, centred);
-                self.text_scale = self.scale;
-            }
-        }
+        self.rescale(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST));
         // The bar: a wide, short window at the top that lies over everything.
         let mut bar = 0.0f32;
         at.y = monitor.y as i32 + 2;
@@ -1780,6 +1818,154 @@ impl App {
             monitor.w,
             monitor.h - kept - 1.0,
         );
+    }
+
+    /// The scale of screen `h`, the text with it.
+    unsafe fn rescale(&mut self, h: HMONITOR) {
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        self.scale = dx as f32 / 96.0;
+        if self.scale != self.text_scale {
+            if let (Ok(text), Ok(centred)) = (
+                text_format(&self.write, self.scale, false),
+                text_format(&self.write, self.scale, true),
+            ) {
+                (self.text, self.centred) = (text, centred);
+                self.text_scale = self.scale;
+            }
+        }
+    }
+
+    /// The screen a rectangle of the desktop is on.
+    fn monitor_of(&self, r: Rect) -> (Rect, HMONITOR) {
+        let at = POINT {
+            x: (r.x + r.w / 2.0) as i32,
+            y: (r.y + r.h / 2.0) as i32,
+        };
+        unsafe {
+            let h = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(h, &mut info);
+            let m = info.rcMonitor;
+            let area = Rect::new(
+                m.left as f32,
+                m.top as f32,
+                (m.right - m.left) as f32,
+                (m.bottom - m.top) as f32,
+            );
+            (area, h)
+        }
+    }
+
+    /// The room of a panel's row, as the bar's panel gives it.
+    fn panel_room(&self, monitor: Rect) -> model::Room {
+        model::Room {
+            width: monitor.w - (48.0 + 12.0) * self.scale,
+            least: monitor.h * 0.26,
+            most: monitor.h * 0.6,
+            bleed: 0.0,
+        }
+    }
+
+    /// The window and the panel in it for a view out of a button, and its row.
+    unsafe fn place_panel(
+        &mut self,
+        ask: flyout::Ask,
+        spaces: &[(Rect, Workspace)],
+    ) -> (Vec<model::Card>, f32, f32, (f32, f32)) {
+        let (monitor, handle) = self.monitor_of(ask.button);
+        self.rescale(handle);
+        let s = self.scale;
+        let room = self.panel_room(monitor);
+        let (cards, row_w, row_h) = model::row_in(spaces, room, s);
+        let margin = 6.0 * s;
+        let size = (row_w.min(room.width) + 2.0 * margin, row_h + 2.0 * margin);
+        let look = self.settings.look;
+        let gap = look.gap * s;
+        let panel = flyout::place(&ask, size, gap, monitor, 8.0 * s);
+        // Room for the shadow and for the little the spring goes past.
+        self.screen = flyout::window(panel, ask.edge, gap, 40.0 * s, monitor);
+        let rect = panel.moved(-self.screen.x, -self.screen.y);
+        let origin = (rect.x + margin, rect.y + margin);
+        self.bar_height = 0.0;
+        self.panel = Some(Panel {
+            ask,
+            rect,
+            behind: None,
+            glass: None,
+            origin,
+        });
+        (cards, row_w, row_h, origin)
+    }
+
+    /// What lies behind a panel's window, before it shows.
+    unsafe fn shoot_behind(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let (w, h) = (self.screen.w as i32, self.screen.h as i32);
+        let Some(mut px) = grab(self.screen.x as i32, self.screen.y as i32, w, h) else {
+            return;
+        };
+        for p in px.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        let picture = |px: &[u8], w: usize, h: usize| {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            target
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w as u32,
+                        height: h as u32,
+                    },
+                    Some(px.as_ptr() as *const core::ffi::c_void),
+                    w as u32 * 4,
+                    &props,
+                )
+                .ok()
+        };
+        let (small, sw, sh) = flyout::blurred(&px, w as usize, h as usize, 8);
+        if let Some(panel) = self.panel.as_mut() {
+            panel.behind = picture(&px, w as usize, h as usize);
+            panel.glass = picture(&small, sw, sh);
+        }
+    }
+
+    /// What the cards may show of the window: all of it, or the panel's inside.
+    fn seen(&self) -> Rect {
+        match &self.panel {
+            Some(p) => {
+                let (x, y) = self.slid();
+                p.rect.moved(x, y)
+            }
+            None => Rect::new(0.0, 0.0, self.screen.w, self.screen.h),
+        }
+    }
+
+    /// How far the row stands from its place in a panel.
+    fn slid(&self) -> (f32, f32) {
+        match (&self.panel, &self.view) {
+            (Some(p), Some(v)) => (v.origin.0 - p.origin.0, v.origin.1 - p.origin.1),
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// The width the row scrolls in.
+    fn view_width(&self) -> f32 {
+        match &self.panel {
+            Some(p) => p.rect.w - 12.0 * self.scale,
+            None => self.screen.w - 48.0 * self.scale,
+        }
     }
 
     unsafe fn shoot_bar(&mut self) {
@@ -2119,7 +2305,7 @@ impl App {
     /// step towards them. True while still on the way.
     fn reveal_step(&mut self, at_once: bool, seconds: f32) -> bool {
         let scale = self.scale;
-        let view_w = self.screen.w - 48.0 * scale;
+        let view_w = self.view_width();
         let Some(v) = self.view.as_mut() else {
             return false;
         };
@@ -2194,10 +2380,37 @@ impl App {
         let Some(target) = self.target.clone() else {
             return;
         };
+        let slide = self.panel.as_ref().map(|panel| {
+            let entering = !matches!(self.phase, Phase::Closing(..));
+            let reveal = if entering { raw } else { 1.0 - raw };
+            let thickness = self.settings.look.thickness * self.scale;
+            let (x, y, _) = flyout::motion(panel.ask.edge, reveal, thickness, entering);
+            (panel.origin.0 + x, panel.origin.1 + y)
+        });
+        if let (Some(at), Some(v)) = (slide, self.view.as_mut()) {
+            v.origin = at;
+        }
         let (Some(v), Some(brush)) = (self.view.as_ref(), self.brush.clone()) else {
             return;
         };
+        // A panel has no glide of its own cards: the whole of it comes and goes.
+        let motion = self.panel.as_ref().map(|panel| {
+            let entering = !matches!(self.phase, Phase::Closing(..));
+            let reveal = if matches!(self.phase, Phase::Closing(..)) {
+                1.0 - raw
+            } else {
+                raw
+            };
+            flyout::motion(
+                panel.ask.edge,
+                reveal,
+                self.settings.look.thickness * self.scale,
+                entering,
+            )
+        });
+        let raw = if motion.is_some() { 1.0 } else { raw };
         let p = raw.clamp(0.0, 1.0);
+        let strength = motion.map_or(1.0, |m| m.2);
         let s = self.scale;
         let (screen_w, screen_h) = (self.screen.w, self.screen.h);
         let drawing = Instant::now();
@@ -2219,36 +2432,6 @@ impl App {
         };
         let base = tone(0.125, 0.953);
         target.Clear(Some(&rgb(base, base, base, 1.0)));
-        // Gone to another workspace: its picture, the screen not being it yet.
-        let landing = match &self.phase {
-            Phase::Closing(_, Some(_)) if !v.spaces[v.anchor].1.displayed => self
-                .bitmaps
-                .get(picture_of(&v.spaces[v.anchor].1, &self.wallpaper_path)),
-            _ => None,
-        };
-        if let Some(picture) = landing {
-            let size = picture.GetSize();
-            let all = Rect::new(0.0, 0.0, screen_w, screen_h);
-            if let Ok(wide) = target.CreateBitmapBrush(picture, None, None) {
-                wide.SetTransform(&layer::cover((size.width, size.height), all));
-                target.FillRectangle(&d2d(all), &wide);
-            }
-        } else if let Some(picture) = &self.wallpaper {
-            let size = picture.GetSize();
-            let place = Rect::new(
-                (screen_w - size.width) / 2.0,
-                (screen_h - size.height) / 2.0,
-                size.width,
-                size.height,
-            );
-            target.DrawBitmap(
-                picture,
-                Some(&d2d(place)),
-                1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                None,
-            );
-        }
         let fill = |r: Rect, radius: f32, color: D2D1_COLOR_F| {
             brush.SetColor(&color);
             target.FillRoundedRectangle(&rounded(r, radius), &brush);
@@ -2269,11 +2452,89 @@ impl App {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         };
-        fill(
-            Rect::new(0.0, 0.0, screen_w, screen_h),
-            0.0,
-            rgb(base, base, base, self.settings.backdrop * p),
-        );
+        let seen = self.seen();
+        if let Some(panel) = &self.panel {
+            let all = Rect::new(0.0, 0.0, screen_w, screen_h);
+            if let Some(behind) = &panel.behind {
+                target.DrawBitmap(
+                    behind,
+                    Some(&d2d(all)),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+            }
+            let radius = self.settings.radius * s;
+            if self.settings.look.shadow {
+                // The bar's: 28 of blur, 6 down, as rings of little strength.
+                let strong = if dark { 0.5 } else { 0.2 };
+                for i in 0..14 {
+                    let grow = (i as f32 - 4.0) * 2.0 * s;
+                    let r = Rect::new(
+                        seen.x - grow,
+                        seen.y - grow + 6.0 * s,
+                        seen.w + 2.0 * grow,
+                        seen.h + 2.0 * grow,
+                    );
+                    fill(
+                        r,
+                        (radius + grow).max(0.0),
+                        rgb(0.0, 0.0, 0.0, strong * strength / 14.0),
+                    );
+                }
+            }
+            // All in the panel is cut to its round corners, and fades with it.
+            let _ = push_round(&target, seen, radius, strength);
+            if let Some(glass) = &panel.glass {
+                // The small picture, stretched back over the window.
+                target.DrawBitmap(
+                    glass,
+                    Some(&d2d(all)),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+            let (r, g, b) = flyout::glass(dark);
+            fill(seen, radius, rgb(r, g, b, self.settings.look.tint));
+            line(seen, radius, s, white(0.07));
+        } else {
+            // Gone to another workspace: its picture, the screen not being it yet.
+            let landing = match &self.phase {
+                Phase::Closing(_, Some(_)) if !v.spaces[v.anchor].1.displayed => self
+                    .bitmaps
+                    .get(picture_of(&v.spaces[v.anchor].1, &self.wallpaper_path)),
+                _ => None,
+            };
+            if let Some(picture) = landing {
+                let size = picture.GetSize();
+                let all = Rect::new(0.0, 0.0, screen_w, screen_h);
+                if let Ok(wide) = target.CreateBitmapBrush(picture, None, None) {
+                    wide.SetTransform(&layer::cover((size.width, size.height), all));
+                    target.FillRectangle(&d2d(all), &wide);
+                }
+            } else if let Some(picture) = &self.wallpaper {
+                let size = picture.GetSize();
+                let place = Rect::new(
+                    (screen_w - size.width) / 2.0,
+                    (screen_h - size.height) / 2.0,
+                    size.width,
+                    size.height,
+                );
+                target.DrawBitmap(
+                    picture,
+                    Some(&d2d(place)),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+            }
+            fill(
+                Rect::new(0.0, 0.0, screen_w, screen_h),
+                0.0,
+                rgb(base, base, base, self.settings.backdrop * p),
+            );
+        }
         let chosen = v.list[v.chosen];
         let accent = self.accent();
         let span = screen_w * 0.6;
@@ -2377,9 +2638,10 @@ impl App {
             // What the windows are cut to: their card's box, opening out to the
             // screen for the ones gliding.
             let room = self.room(v, at, inner);
-            let open_out = |to: Rect| match side == 0.0 {
-                true => Rect::lerp(Rect::new(0.0, 0.0, screen_w, screen_h), to, p),
-                false => to,
+            let open_out = |to: Rect| match (motion.is_some(), side == 0.0) {
+                (true, _) => to.shared(&seen),
+                (false, true) => Rect::lerp(Rect::new(0.0, 0.0, screen_w, screen_h), to, p),
+                (false, false) => to,
             };
             // The minimised sit in the row at the foot, the others above it.
             let (cut, low) = (open_out(room), open_out(inner));
@@ -2433,7 +2695,11 @@ impl App {
                 }
                 match &v.live[at][w] {
                     Some(live) if !small => {
-                        let opacity = if side == 0.0 { 1.0 } else { alpha };
+                        let opacity = match (motion.is_some(), side == 0.0) {
+                            (true, _) => strength,
+                            (false, true) => 1.0,
+                            (false, false) => alpha,
+                        };
                         if self.render {
                             if visible.w > 1.0 && visible.h > 1.0 {
                                 let tone = 0.25 + 0.12 * ((at + w) % 5) as f32;
@@ -2549,6 +2815,9 @@ impl App {
                 let _ = layer::ring(&target, &ring, accent, s, (0.0, 0.0));
             }
         }
+        if motion.is_some() {
+            target.PopLayer();
+        }
         let drawn = drawing.elapsed().as_secs_f32() * 1000.0;
         let present = Instant::now();
         let lost = target.EndDraw(None, None).is_err();
@@ -2579,7 +2848,8 @@ impl App {
         self.end_dwell();
         // Our own glide was the animation: the switch after it has none.
         let command = command.map(|c| {
-            if self.server.instant && c.starts_with("command focus") {
+            // A panel does not zoom: Astur's animation is the only one.
+            if self.panel.is_none() && self.server.instant && c.starts_with("command focus") {
                 format!("{c} --instant")
             } else {
                 c
@@ -2609,6 +2879,10 @@ impl App {
     }
 
     unsafe fn finish(&mut self, command: Option<String>) {
+        // A panel is gone already: Astur's switch is seen.
+        if self.panel.is_some() {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
         if let Some(command) = command {
             self.note(&format!("sent: {command}"));
             let _ = self.ask(&command);
@@ -2620,6 +2894,7 @@ impl App {
         let _ = KillTimer(self.hwnd, TIMER_RETURN);
         self.gone.clear();
         self.view = None;
+        self.asked = None;
         self.phase = Phase::Open;
         self.note("hidden");
     }
@@ -2634,22 +2909,34 @@ impl App {
         }
         let now = Instant::now();
         let step = self.last_frame.map_or(0.0, |l| (now - l).as_secs_f32());
-        let whole = if self.settings.animations {
-            GLIDE_MS
-        } else {
-            1.0
+        let whole = match (&self.panel, &self.phase) {
+            _ if !self.settings.animations => 1.0,
+            (Some(_), Phase::Closing(..)) => self.settings.look.close_ms.max(1.0),
+            (Some(_), _) => self.settings.look.open_ms.max(1.0),
+            (None, _) => GLIDE_MS,
         };
+        let linear = self.panel.is_some();
         let since = |start: Instant| (now - start).as_secs_f32() * 1000.0 / whole;
         let (raw, gliding, done) = match &self.phase {
             Phase::Opening(start) => {
                 let t = since(*start);
-                (1.0 - model::left(t, self.settings.spring), t < 1.0, false)
+                let raw = if linear {
+                    t.min(1.0)
+                } else {
+                    1.0 - model::left(t, self.settings.spring)
+                };
+                (raw, t < 1.0, false)
             }
             Phase::Open => (1.0, false, false),
             Phase::Held(v, _) => (*v, true, false),
             Phase::Closing(start, _) => {
                 let t = since(*start);
-                (model::left(t, self.settings.spring), t < 1.0, t >= 1.0)
+                let raw = if linear {
+                    (1.0 - t).max(0.0)
+                } else {
+                    model::left(t, self.settings.spring)
+                };
+                (raw, t < 1.0, t >= 1.0)
             }
         };
         if gliding && step > 0.0 {
@@ -2682,6 +2969,9 @@ impl App {
 
     fn item_at(&self, x: f32, y: f32) -> Option<usize> {
         let v = self.view.as_ref()?;
+        if !self.seen().has(x, y) {
+            return None;
+        }
         let mut empty = None;
         for (i, item) in v.list.iter().enumerate() {
             let card = v.cards[item.space]
@@ -2705,6 +2995,9 @@ impl App {
 
     fn card_at(&self, x: f32, y: f32) -> Option<usize> {
         let v = self.view.as_ref()?;
+        if !self.seen().has(x, y) {
+            return None;
+        }
         v.cards
             .iter()
             .position(|c| c.frame.moved(v.origin.0 - v.scroll, v.origin.1).has(x, y))
@@ -2715,7 +3008,10 @@ impl App {
         let (w, h) = (240.0 * self.scale, 44.0 * self.scale);
         Rect::new(
             (self.screen.w - w) / 2.0,
-            (v.origin.1 - h - 12.0 * self.scale).max(0.0),
+            match &self.panel {
+                Some(_) => v.origin.1,
+                None => (v.origin.1 - h - 12.0 * self.scale).max(0.0),
+            },
             w,
             h,
         )
@@ -3001,14 +3297,14 @@ impl App {
                     self.go();
                 } else if let Some(card) = self.card_at(x, y) {
                     self.go_space(card);
-                } else {
+                } else if self.panel.is_none() || !self.seen().has(x, y) {
                     self.send_away(None, None);
                 }
             }
             Event::Wheel(steps) => {
                 self.close_menu();
                 // A notch moves the row by one card.
-                let view_w = self.screen.w - 48.0 * self.scale;
+                let view_w = self.view_width();
                 if let Some(v) = self.view.as_ref() {
                     let most = (v.row_w - view_w).max(0.0);
                     let card = v.cards.first().map_or(0.0, |c| c.frame.w);
@@ -3017,7 +3313,12 @@ impl App {
                     self.last_frame = None;
                 }
             }
-            Event::Inactive if !keep => self.send_away(None, None),
+            Event::Inactive if !keep => {
+                if self.panel.is_some() {
+                    self.left_at = Some(Instant::now());
+                }
+                self.send_away(None, None)
+            }
             _ => {}
         }
     }
@@ -3147,6 +3448,71 @@ unsafe fn dispatch(msg: &MSG) {
     }
     let _ = TranslateMessage(msg);
     DispatchMessageW(msg);
+}
+
+/// What is drawn until `PopLayer` is cut to a rounded rectangle, at `alpha`.
+unsafe fn push_round(
+    target: &ID2D1RenderTarget,
+    r: Rect,
+    radius: f32,
+    alpha: f32,
+) -> windows::core::Result<()> {
+    let mask = target
+        .GetFactory()?
+        .CreateRoundedRectangleGeometry(&rounded(r, radius))?;
+    let layer = target.CreateLayer(None)?;
+    target.PushLayer(
+        &D2D1_LAYER_PARAMETERS {
+            contentBounds: d2d(r),
+            // Borrowed, not given: `mask` outlives the call that takes it.
+            geometricMask: std::mem::transmute_copy(&mask),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: alpha,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        },
+        &layer,
+    );
+    Ok(())
+}
+
+/// The screen's pixels in a rectangle, BGRA rows from the top.
+unsafe fn grab(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let from = GetDC(None);
+    let to = CreateCompatibleDC(from);
+    let bitmap = CreateCompatibleBitmap(from, w, h);
+    let old = SelectObject(to, bitmap);
+    let taken = BitBlt(to, 0, 0, w, h, from, x, y, SRCCOPY | CAPTUREBLT);
+    SelectObject(to, old);
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    let read = GetDIBits(
+        to,
+        bitmap,
+        0,
+        h as u32,
+        Some(px.as_mut_ptr() as *mut core::ffi::c_void),
+        &mut info,
+        DIB_RGB_COLORS,
+    );
+    let _ = DeleteObject(bitmap);
+    let _ = DeleteDC(to);
+    ReleaseDC(None, from);
+    (taken.is_ok() && read == h).then_some(px)
 }
 
 /// A badge's width for its layout's name, in logical units.
@@ -3716,6 +4082,9 @@ unsafe fn start(
         fresh: false,
         badges: Default::default(),
         closing_menu: None,
+        asked: None,
+        panel: None,
+        left_at: None,
         write,
         away,
         dock,
@@ -3758,6 +4127,15 @@ unsafe fn start(
         // Nothing on screen, and no focus taken.
         app.away = true;
         app.render = true;
+        app.asked = value("--anchor").and_then(|a| {
+            let n: Vec<f32> = a.split(',').filter_map(|n| n.parse().ok()).collect();
+            let button = Rect::new(*n.first()?, *n.get(1)?, *n.get(2)?, *n.get(3)?);
+            Some(flyout::Ask {
+                button,
+                bar: button,
+                edge: flyout::Edge::Top,
+            })
+        });
         app.open(1, 0);
         app.note(&format!(
             "bar: {} px, picture {}",
