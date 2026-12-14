@@ -62,10 +62,18 @@ pub struct Look {
     pub scale: f32,
 }
 
-const SIZE_W: f32 = 320.0;
-const SIZE_H: f32 = 56.0;
-/// The fly-outs' corner.
-const RADIUS: f32 = 12.0;
+// Windows' own picture, measured on a capture of it at 175 %: 161 x 48, the
+// icon 10 in and 32 wide, the text 52 in, the second line's 69.
+/// The widest a long name makes the card, and the narrowest.
+const MOST_W: f32 = 320.0;
+const LEAST_W: f32 = 120.0;
+const SIZE_H: f32 = 48.0;
+/// The corner of Windows' picture (read off the capture, to a pixel or so).
+const RADIUS: f32 = 4.0;
+/// Right of the longest line (guessed: Windows' card keeps about this).
+const AFTER: f32 = 14.0;
+const NAME_X: f32 = 52.0;
+const LINE_X: f32 = 69.0;
 const ENTER_MS: f32 = 140.0;
 const CHANGE_MS: f32 = 140.0;
 const TICK: usize = 1;
@@ -82,6 +90,15 @@ struct Carried {
     was: Option<Said>,
     changed: Instant,
     born: Option<Instant>,
+    /// The width it glides from and to, with the line's change.
+    wide: (f32, f32),
+}
+
+impl Carried {
+    fn width(&self) -> f32 {
+        let (from, to) = self.wide;
+        from + (to - from) * eased(self.changed, CHANGE_MS)
+    }
 }
 
 struct Card {
@@ -171,6 +188,7 @@ pub unsafe fn carry(paths: &[PathBuf], at: POINT, look: Look) -> bool {
             was: None,
             changed: Instant::now(),
             born: None,
+            wide: (0.0, 0.0),
         });
     });
     true
@@ -190,10 +208,23 @@ pub unsafe fn say(glyph: Glyph, text: &str, waiting: bool) {
             .now
             .as_ref()
             .is_some_and(|n| n.0 == glyph && n.1 == said.1);
+        let shown = c.width();
+        let name = c.name.clone();
         let was = c.now.replace(said);
         if !same {
             c.was = was;
             c.changed = Instant::now();
+        }
+        let fits = (NAME_X + card.measure(&name, 12.0))
+            .max(LINE_X + card.measure(text, 11.0))
+            + AFTER;
+        let Some(c) = card.carried.as_mut() else {
+            return;
+        };
+        let to = fits.ceil().clamp(LEAST_W, MOST_W);
+        if !same {
+            let from = if c.born.is_none() { to } else { shown };
+            c.wide = (from, to);
         }
         if c.born.is_none() {
             c.born = Some(Instant::now());
@@ -445,23 +476,39 @@ impl Card {
         converted
     }
 
-    /// The glass to the look's size and colour, the windows up.
-    unsafe fn show(&mut self) {
+    /// A line's width at `px`, in logical units.
+    unsafe fn measure(&self, text: &str, px: f32) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let width = || -> windows::core::Result<f32> {
+            let format = self.write.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                px,
+                w!(""),
+            )?;
+            let layout = self
+                .write
+                .CreateTextLayout(&wide, &format, 2000.0, 100.0)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            Ok(metrics.widthIncludingTrailingWhitespace)
+        };
+        width().unwrap_or(MOST_W)
+    }
+
+    /// The glass to the card's width of the moment, placed by the pointer.
+    unsafe fn shape(&mut self) {
         let Some(c) = self.carried.as_ref() else {
             return;
         };
         let s = c.look.scale;
         let size = Vector2 {
-            X: (SIZE_W * s).round(),
+            X: (c.width() * s).round(),
             Y: (SIZE_H * s).round(),
         };
-        let v = if c.look.dark { 0x10 } else { 0xf3 };
-        let _ = self.tint.SetColor(Color {
-            A: (c.look.tint.clamp(0.0, 1.0) * 255.0) as u8,
-            R: v,
-            G: v,
-            B: v,
-        });
         let _ = self.root.SetSize(size);
         let _ = self.glass.SetSize(size);
         let _ = self.shade.SetSize(size);
@@ -470,8 +517,23 @@ impl Card {
             X: RADIUS * s,
             Y: RADIUS * s,
         });
-        let _ = self.root.SetOpacity(0.0);
         self.place();
+    }
+
+    /// The glass to the look's size and colour, the windows up.
+    unsafe fn show(&mut self) {
+        let Some(c) = self.carried.as_ref() else {
+            return;
+        };
+        let v = if c.look.dark { 0x10 } else { 0xf3 };
+        let _ = self.tint.SetColor(Color {
+            A: (c.look.tint.clamp(0.0, 1.0) * 255.0) as u8,
+            R: v,
+            G: v,
+            B: v,
+        });
+        let _ = self.root.SetOpacity(0.0);
+        self.shape();
     }
 
     /// Below and right of the pointer, on the other side at a screen's edge.
@@ -480,7 +542,7 @@ impl Card {
             return;
         };
         let s = c.look.scale;
-        let (w, h) = ((SIZE_W * s).round() as i32, (SIZE_H * s).round() as i32);
+        let (w, h) = ((c.width() * s).round() as i32, (SIZE_H * s).round() as i32);
         let off = (16.0 * s) as i32;
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -510,6 +572,7 @@ impl Card {
         };
         let enter = eased(born, ENTER_MS);
         let _ = self.root.SetOpacity(enter);
+        self.shape();
         let _ = self.frame(enter);
         self.carried.as_ref().is_some_and(|c| {
             enter < 1.0
@@ -524,7 +587,7 @@ impl Card {
         };
         let s = c.look.scale;
         let size = SIZE {
-            cx: (SIZE_W * s).round() as i32,
+            cx: (c.width() * s).round() as i32,
             cy: (SIZE_H * s).round() as i32,
         };
         if self
@@ -574,7 +637,8 @@ impl Card {
             f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             Ok(f)
         };
-        let (large, small) = (format(13.0)?, format(12.0)?);
+        let (large, small) = (format(12.0)?, format(11.0)?);
+        let right = c.width() - AFTER + 4.0;
         target.BeginDraw();
         target.Clear(Some(&D2D1_COLOR_F::default()));
         target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -588,8 +652,8 @@ impl Card {
                 &D2D_RECT_F {
                     left: x * s,
                     top: y * s,
-                    right: (SIZE_W - 12.0) * s,
-                    bottom: (y + 20.0) * s,
+                    right: right * s,
+                    bottom: (y + 18.0) * s,
                 },
                 &brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -617,10 +681,10 @@ impl Card {
             target.DrawBitmap(
                 &picture,
                 Some(&D2D_RECT_F {
-                    left: 12.0 * s,
-                    top: 12.0 * s,
-                    right: 44.0 * s,
-                    bottom: 44.0 * s,
+                    left: 10.0 * s,
+                    top: 8.0 * s,
+                    right: 42.0 * s,
+                    bottom: 40.0 * s,
                 }),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -632,13 +696,13 @@ impl Card {
             brush.SetColor(&ink(0.92));
             let badge = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: 30.0 * s,
-                    top: 32.0 * s,
-                    right: 52.0 * s,
-                    bottom: 48.0 * s,
+                    left: 27.0 * s,
+                    top: 29.0 * s,
+                    right: 46.0 * s,
+                    bottom: 43.0 * s,
                 },
-                radiusX: 8.0 * s,
-                radiusY: 8.0 * s,
+                radiusX: 7.0 * s,
+                radiusY: 7.0 * s,
             };
             target.FillRoundedRectangle(&badge, &brush);
             let v = if c.look.dark { 0.06 } else { 0.96 };
@@ -661,7 +725,7 @@ impl Card {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
-        write(&c.name, 56.0, 9.0, &large, 0.96);
+        write(&c.name, NAME_X, 9.0, &large, 0.96);
         // The line that changes: the old one up and out, the new one up and in.
         let e = if c.was.is_some() {
             eased(c.changed, CHANGE_MS)
@@ -682,21 +746,21 @@ impl Card {
                 Glyph::Close => (0.0, lean),
                 _ => (0.0, -lean),
             };
-            // A box of twenty drawn at fourteen, grown about its middle.
-            let k = 0.7 * grown * s;
+            // A box of twenty drawn at twelve, grown about its middle.
+            let k = 0.6 * grown * s;
             target.SetTransform(&Matrix3x2 {
                 M11: k,
                 M12: 0.0,
                 M21: 0.0,
                 M22: k,
-                M31: (63.0 + dx) * s - 10.0 * k,
-                M32: (38.0 + shift + dy) * s - 10.0 * k,
+                M31: (58.0 + dx) * s - 10.0 * k,
+                M32: (32.5 + shift + dy) * s - 10.0 * k,
             });
             brush.SetColor(&ink(0.72 * a));
             let index = *glyph as usize;
             target.FillGeometry(&self.glyphs[index], &brush, None);
             target.SetTransform(&Matrix3x2::identity());
-            write(text, 76.0, 29.0 + shift, &small, 0.72 * a);
+            write(text, LINE_X, 25.0 + shift, &small, 0.72 * a);
         };
         if e < 1.0 {
             if let Some(was) = &c.was {
