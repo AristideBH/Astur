@@ -25,14 +25,26 @@ pub struct Chip<'a> {
     pub icon: Option<&'a IWICBitmapSource>,
 }
 
-/// A thumbnail's corners, which Windows draws square: covered with what lies
-/// behind, its card's picture, and its ring drawn again over that.
+/// Corners to be rounded over the thumbnails, which Windows draws square:
+/// those of a window, or of a card's box. Each is covered with what lies behind
+/// it, painted again from the back.
 pub struct Round<'a> {
     pub rect: Rect,
     pub radius: f32,
-    /// The card's box, which the picture covers.
-    pub area: Rect,
-    pub picture: Option<&'a IWICBitmapSource>,
+    pub paint: Vec<Paint<'a>>,
+}
+
+/// One coat of what lies behind, in the view's pixels.
+pub enum Paint<'a> {
+    Fill(D2D1_COLOR_F),
+    /// Only where it meets the rectangle.
+    Within(D2D1_COLOR_F, Rect),
+    /// A picture scaled and centred so that it covers the rectangle.
+    Cover(&'a IWICBitmapSource, Rect),
+    /// A picture stretched to the rectangle.
+    Placed(&'a IWICBitmapSource, Rect),
+    /// The same from pixels, BGRA, with their width and height.
+    Pixels(&'a [u8], u32, u32, Rect),
 }
 
 /// What lies over the thumbnails once the view stands still.
@@ -72,21 +84,10 @@ unsafe fn corners(
     target: &ID2D1RenderTarget,
     rounds: &[Round],
     origin: (f32, f32),
-    dark: bool,
     cache: &mut Cache,
 ) -> windows::core::Result<()> {
     let factory = target.GetFactory()?;
-    let shade = target.CreateSolidColorBrush(&veil(dark), None)?;
-    let under = if dark { 0.125 } else { 0.953 };
-    let plain = target.CreateSolidColorBrush(
-        &D2D1_COLOR_F {
-            r: under,
-            g: under,
-            b: under,
-            a: 1.0,
-        },
-        None,
-    )?;
+    let brush = target.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
     let point = |x: f32, y: f32| D2D_POINT_2F { x, y };
     for round in rounds {
         let r = round.rect.moved(-origin.0, -origin.1);
@@ -141,19 +142,82 @@ unsafe fn corners(
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         }
         sink.Close()?;
-        match round.picture {
-            Some(picture) => {
-                let bitmap = picture_on(target, cache, picture)?;
-                let size = bitmap.GetSize();
-                let brush = target.CreateBitmapBrush(&bitmap, None, None)?;
-                let area = round.area.moved(-origin.0, -origin.1);
-                brush.SetTransform(&cover((size.width, size.height), area));
-                target.FillGeometry(&path, &brush, None);
+        for coat in &round.paint {
+            match coat {
+                Paint::Fill(color) => {
+                    brush.SetColor(color);
+                    target.FillGeometry(&path, &brush, None);
+                }
+                Paint::Within(color, within) => {
+                    let within = within.moved(-origin.0, -origin.1);
+                    brush.SetColor(color);
+                    target.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left: within.x,
+                            top: within.y,
+                            right: within.x + within.w,
+                            bottom: within.y + within.h,
+                        },
+                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    );
+                    target.FillGeometry(&path, &brush, None);
+                    target.PopAxisAlignedClip();
+                }
+                Paint::Cover(picture, area) => {
+                    let bitmap = picture_on(target, cache, picture)?;
+                    let size = bitmap.GetSize();
+                    let picture = target.CreateBitmapBrush(&bitmap, None, None)?;
+                    let area = area.moved(-origin.0, -origin.1);
+                    picture.SetTransform(&cover((size.width, size.height), area));
+                    target.FillGeometry(&path, &picture, None);
+                }
+                Paint::Placed(picture, at) => {
+                    let bitmap = picture_on(target, cache, picture)?;
+                    stretched(target, &path, &bitmap, at.moved(-origin.0, -origin.1))?;
+                }
+                Paint::Pixels(pixels, width, height, at) => {
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    let bitmap = target.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: *width,
+                            height: *height,
+                        },
+                        Some(pixels.as_ptr().cast()),
+                        width * 4,
+                        &props,
+                    )?;
+                    stretched(target, &path, &bitmap, at.moved(-origin.0, -origin.1))?;
+                }
             }
-            None => target.FillGeometry(&path, &plain, None),
         }
-        target.FillGeometry(&path, &shade, None);
     }
+    Ok(())
+}
+
+unsafe fn stretched(
+    target: &ID2D1RenderTarget,
+    path: &ID2D1PathGeometry,
+    bitmap: &ID2D1Bitmap,
+    at: Rect,
+) -> windows::core::Result<()> {
+    let size = bitmap.GetSize();
+    let brush = target.CreateBitmapBrush(bitmap, None, None)?;
+    brush.SetTransform(&Matrix3x2 {
+        M11: at.w / size.width.max(1.0),
+        M12: 0.0,
+        M21: 0.0,
+        M22: at.h / size.height.max(1.0),
+        M31: at.x,
+        M32: at.y,
+    });
+    target.FillGeometry(path, &brush, None);
     Ok(())
 }
 
@@ -322,7 +386,7 @@ pub unsafe fn draw(
     dark: bool,
     cache: &mut Cache,
 ) -> windows::core::Result<()> {
-    corners(target, &scene.rounds, origin, dark, cache)?;
+    corners(target, &scene.rounds, origin, cache)?;
     let (chips, cross) = (&scene.chips, scene.cross);
     let color = |r: f32, g: f32, b: f32, a: f32| D2D1_COLOR_F {
         r,

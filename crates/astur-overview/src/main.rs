@@ -87,6 +87,8 @@ const TIMER_DWELL: usize = 4;
 const DWELL_MS: f32 = 800.0;
 /// A swipe that says nothing more for this long closes the view.
 const STALE_S: u64 = 5;
+/// The card's ground takes this long to the next, as the bar's plate.
+const PLATE_MS: f32 = 120.0;
 /// Blocks take this long to their places in a new layout.
 const MORPH_MS: f32 = 160.0;
 /// A resized app has drawn itself by then, and its live image comes back over
@@ -257,8 +259,17 @@ impl Frozen {
     }
 }
 
+/// The card's ground on its way to the card in hand.
+struct Plate {
+    from: Rect,
+    to: Rect,
+    since: Instant,
+}
+
 /// Windows on their way from where a layout had them.
 struct Morph {
+    /// One let go over other cards: not cut to its own until it has landed.
+    free: Option<isize>,
     since: Instant,
     /// Each window's block as it was, by handle.
     from: std::collections::HashMap<isize, Rect>,
@@ -283,6 +294,8 @@ struct Panel {
     /// What was behind the window, and the same blurred, for the glass.
     behind: Option<ID2D1Bitmap>,
     glass: Option<ID2D1Bitmap>,
+    /// The glass again, for the corners painted over the thumbnails.
+    glass_pixels: Option<(Vec<u8>, u32, u32)>,
     /// Where the row lies at rest.
     origin: (f32, f32),
 }
@@ -441,6 +454,16 @@ struct App {
     badges: std::collections::HashMap<String, model::Tween>,
     morph: Option<Morph>,
     frozen: Option<Frozen>,
+    plate: Option<Plate>,
+    /// The other card a window is carried over, and since when.
+    aim: Option<(usize, Instant)>,
+    /// Since the window in hand left its place.
+    lifted: Instant,
+    /// A window let go, held where it was until Astur has moved it.
+    dropped: Option<(isize, Rect)>,
+    /// How far "Move to drawer" is in.
+    tray_in: model::Tween,
+    wallpaper_source: Option<IWICBitmapSource>,
     /// Thumbnails of a view being made again, by handle: one registered anew
     /// shows the background until its first frame.
     spare: std::collections::HashMap<isize, Live>,
@@ -698,6 +721,10 @@ impl App {
         self.morph = None;
         self.frozen = None;
         self.spare.clear();
+        self.plate = None;
+        self.aim = None;
+        self.dropped = None;
+        self.tray_in = model::Tween::still(0.0);
         self.grab = None;
         self.menu = None;
         self.closing_menu = None;
@@ -822,7 +849,7 @@ impl App {
             .zip(&old.slides)
             .map(|((_, s), slide)| (s.name.clone(), *slide))
             .collect();
-        let (scroll, at) = (old.scroll, old.chosen);
+        let (scroll, at, whole) = (old.scroll, old.chosen, old.whole);
         // Where each block is now: they glide from there.
         let mut from = std::collections::HashMap::new();
         for (space, (_, s)) in old.spaces.iter().enumerate() {
@@ -830,6 +857,7 @@ impl App {
                 from.insert(window.handle, self.block_of(old, space, w).0);
             }
         }
+        let free = self.dropped.take().map(|d| d.0);
         self.drop_grab();
         self.close_menu();
         self.end_dwell();
@@ -856,6 +884,7 @@ impl App {
             .find(|i| key_of(&v, *i) == chosen)
             .unwrap_or(at.min(v.list.len() - 1));
         v.scroll = scroll;
+        v.whole = whole;
         for (space, (_, s)) in v.spaces.iter().enumerate() {
             if let Some((_, slide)) = slides.iter().find(|(name, _)| *name == s.name) {
                 v.slides[space] = *slide;
@@ -863,6 +892,7 @@ impl App {
         }
         self.view = Some(v);
         self.morph = self.settings.animations.then(|| Morph {
+            free,
             since: Instant::now(),
             from,
         });
@@ -1376,7 +1406,10 @@ impl App {
             .take()
             .map_or_else(Default::default, |f| (f.stills, f.covering));
         for w in &v.spaces[space].1.windows {
-            if w.rect.is_none() || stills.contains_key(&w.handle) {
+            if w.rect.is_none()
+                || stills.contains_key(&w.handle)
+                || self.dropped.is_some_and(|d| d.0 == w.handle)
+            {
                 continue;
             }
             let source = HWND(w.handle as *mut core::ffi::c_void);
@@ -1512,9 +1545,13 @@ impl App {
     /// Round what files rest on, filling over the wait: the window's ring, or
     /// the same round a card's box.
     fn dwell_ring(&self) -> Option<layer::Ring> {
-        let (dwell, v) = (self.dwell.as_ref()?, self.view.as_ref()?);
-        let (item, space) = dwell.on;
-        let part = (dwell.since.elapsed().as_secs_f32() * 1000.0 / DWELL_MS).min(1.0);
+        let v = self.view.as_ref()?;
+        let ((item, space), since) = match (&self.dwell, self.aim) {
+            (Some(dwell), _) => (dwell.on, dwell.since),
+            (None, Some((space, since))) => ((None, space), since),
+            _ => return None,
+        };
+        let part = (since.elapsed().as_secs_f32() * 1000.0 / DWELL_MS).min(1.0);
         // Slow off, quick in the middle, settling into its end.
         let part = (1.0 - (std::f32::consts::PI * part).cos()) / 2.0;
         let window = item.and_then(|i| v.list[i].window);
@@ -1957,10 +1994,22 @@ impl App {
         let screen = self.seen();
         let s = self.scale;
         let radius = (self.settings.radius - 14.0).max(4.0) * s;
+        let box_radius = ((self.settings.radius - 6.0).max(4.0) - 6.0).max(4.0) * s;
+        let flight = self.flight();
+        let crossed = |r: Rect| {
+            flight.is_some_and(|(_, f)| {
+                let both = f.shared(&r);
+                both.w > 0.0 && both.h > 0.0
+            })
+        };
         let mut rounds = Vec::new();
+        let mut boxes = Vec::new();
         for (at, (area, space)) in v.spaces.iter().enumerate() {
             let path = picture_of(space, &self.wallpaper_path);
+            let picture = self.pictures.get(path).and_then(Option::as_ref);
             let covered = model::covered(&space.windows, *area);
+            let mut cornered = false;
+            let inner = v.cards[at].inner.moved(v.origin.0 - v.scroll, v.origin.1);
             for (w, window) in space.windows.iter().enumerate() {
                 let on = picked(v, at) == Some(w);
                 if window.rect.is_none() || v.live[at][w].is_none() || (covered[w] && !on) {
@@ -1969,24 +2018,95 @@ impl App {
                 if self.lit(at) < 1.0 {
                     continue;
                 }
-                let (block, inner) = self.block_of(v, at, w);
-                let rect = block.shared(&self.room(v, at, inner)).shared(&screen);
-                if rect.w < 2.0 * radius || rect.h < 2.0 * radius || self.under(v, at, w, rect) {
+                let flying = self.flying(v, window.handle);
+                let (block, _) = self.block_of(v, at, w);
+                let rect = block.shared(&self.room_of(v, at, w, inner)).shared(&screen);
+                if rect.w <= 0.0 || rect.h <= 0.0 {
                     continue;
                 }
+                // Whether it reaches into a corner of its box.
+                cornered |= !flying
+                    && (rect.x < inner.x + box_radius
+                        || rect.x + rect.w > inner.x + inner.w - box_radius)
+                    && (rect.y < inner.y + box_radius
+                        || rect.y + rect.h > inner.y + inner.h - box_radius);
+                if rect.w < 2.0 * radius
+                    || rect.h < 2.0 * radius
+                    || (!flying && (crossed(rect) || self.under(v, at, w, rect)))
+                {
+                    continue;
+                }
+                let mut paint = vec![match picture {
+                    Some(p) => layer::Paint::Cover(p, inner),
+                    None => layer::Paint::Fill(self.base(1.0)),
+                }];
+                paint.push(layer::Paint::Fill(layer::veil(self.dark)));
                 rounds.push(layer::Round {
                     rect,
                     radius,
-                    area: inner,
-                    picture: self.pictures.get(path).and_then(Option::as_ref),
+                    paint,
+                });
+            }
+            let shown = inner.shared(&screen);
+            if cornered && shown == inner && !crossed(inner) {
+                boxes.push(layer::Round {
+                    rect: inner,
+                    radius: box_radius,
+                    paint: self.behind(v),
                 });
             }
         }
+        // Over the windows' own.
+        rounds.append(&mut boxes);
         layer::Scene {
             rounds,
             chips: self.chips(v),
             cross: self.cross().map(|c| (c, self.on_cross)),
         }
+    }
+
+    /// The view's own colour.
+    fn base(&self, alpha: f32) -> D2D1_COLOR_F {
+        let v = if self.dark { 0.125 } else { 0.953 };
+        rgb(v, v, v, alpha)
+    }
+
+    /// What `draw` lays under the cards' boxes, coat by coat.
+    fn behind<'a>(&'a self, v: &'a View) -> Vec<layer::Paint<'a>> {
+        let (w, h) = (self.screen.w, self.screen.h);
+        let all = Rect::new(0.0, 0.0, w, h);
+        let white = |a: f32| {
+            let c = if self.dark { 1.0 } else { 0.0 };
+            rgb(c, c, c, a)
+        };
+        let mut coats = vec![layer::Paint::Fill(self.base(1.0))];
+        match &self.panel {
+            Some(panel) => {
+                if let Some((pixels, pw, ph)) = &panel.glass_pixels {
+                    coats.push(layer::Paint::Pixels(pixels, *pw, *ph, all));
+                }
+                let (r, g, b) = flyout::glass(self.dark);
+                coats.push(layer::Paint::Fill(rgb(r, g, b, self.settings.look.tint)));
+            }
+            None => {
+                if let (Some(source), Some(picture)) = (&self.wallpaper_source, &self.wallpaper) {
+                    let size = unsafe { picture.GetSize() };
+                    let at = Rect::new(
+                        (w - size.width) / 2.0,
+                        (h - size.height) / 2.0,
+                        size.width,
+                        size.height,
+                    );
+                    coats.push(layer::Paint::Placed(source, at));
+                }
+                coats.push(layer::Paint::Fill(self.base(self.settings.backdrop)));
+            }
+        }
+        if let Some(plate) = self.plate_now() {
+            let plate = plate.moved(v.origin.0 - v.scroll, v.origin.1);
+            coats.push(layer::Paint::Within(white(0.07), plate));
+        }
+        coats
     }
 
     /// Whether a window lying over this one reaches into `rect`.
@@ -2009,6 +2129,26 @@ impl App {
                 let both = block.shared(&inner).shared(&rect);
                 both.w > 4.0 && both.h > 4.0
             })
+    }
+
+    /// Aim the ground at the card in hand.
+    fn update_plate(&mut self) {
+        let Some(v) = self.view.as_ref() else { return };
+        let to = v.cards[v.list[v.chosen].space].frame;
+        let now = self.plate_now();
+        match self.plate.as_mut() {
+            Some(p) if p.to != to => {
+                (p.from, p.to, p.since) = (now.unwrap_or(to), to, Instant::now());
+            }
+            Some(_) => {}
+            None => {
+                self.plate = Some(Plate {
+                    from: to,
+                    to,
+                    since: Instant::now(),
+                })
+            }
+        }
     }
 
     /// Which windows wear a ring: the chosen one and those of the drawer. Each
@@ -2092,9 +2232,12 @@ impl App {
                 {
                     continue;
                 }
-                let (mut block, inner) = self.block_of(v, at, w);
+                let (mut block, mut inner) = self.block_of(v, at, w);
                 if window.rect.is_some() {
-                    block = above_foot(block, self.room(v, at, inner));
+                    block = above_foot(block, self.room_of(v, at, w, inner));
+                }
+                if self.flying(v, window.handle) {
+                    inner = self.seen();
                 }
                 if let Some(ring) = self.ring_of(window.handle, block, inner) {
                     let seen = block.shared(&inner);
@@ -2170,6 +2313,7 @@ impl App {
     /// The thumbnails' labels, in the view's pixels.
     fn chips<'a>(&'a self, v: &'a View) -> Vec<layer::Chip<'a>> {
         let screen = self.seen();
+        let flight = self.flight();
         let mut chips = Vec::new();
         for (at, (area, space)) in v.spaces.iter().enumerate() {
             let covered = model::covered(&space.windows, *area);
@@ -2181,10 +2325,15 @@ impl App {
                 if self.lit(at) < 1.0 {
                     continue;
                 }
+                let flying = self.flying(v, window.handle);
                 let (block, inner) = self.block_of(v, at, w);
-                let visible = block.shared(&self.room(v, at, inner)).shared(&screen);
+                let visible = block.shared(&self.room_of(v, at, w, inner)).shared(&screen);
                 if let Some(rect) = layer::place(visible, self.scale) {
-                    if self.under(v, at, w, rect) {
+                    let crossed = flight.is_some_and(|(_, f)| {
+                        let both = f.shared(&rect);
+                        both.w > 0.0 && both.h > 0.0
+                    });
+                    if !flying && (crossed || self.under(v, at, w, rect)) {
                         continue;
                     }
                     chips.push(layer::Chip {
@@ -2210,6 +2359,13 @@ impl App {
                 let stamp: Vec<u32> = std::iter::once(v.scroll)
                     .chain(v.slides.iter().copied())
                     .chain(self.morph.as_ref().map(|m| m.since.elapsed().as_secs_f32()))
+                    // A window in flight, and the ground under a box's corners.
+                    .chain(
+                        self.flight()
+                            .into_iter()
+                            .flat_map(|(_, r)| [r.x, r.y, r.w]),
+                    )
+                    .chain(self.plate_now().into_iter().flat_map(|r| [r.x, r.w]))
                     // The rings and the cross go with the choice.
                     .chain([v.chosen as f32, f32::from(v.whole)])
                     .chain(
@@ -2380,6 +2536,7 @@ impl App {
             rect,
             behind: None,
             glass: None,
+            glass_pixels: None,
             origin,
         });
         (cards, row_w, row_h, origin)
@@ -2422,6 +2579,7 @@ impl App {
         if let Some(panel) = self.panel.as_mut() {
             panel.behind = picture(&px, w as usize, h as usize);
             panel.glass = picture(&small, sw, sh);
+            panel.glass_pixels = Some((small, sw as u32, sh as u32));
         }
     }
 
@@ -2568,7 +2726,8 @@ impl App {
     unsafe fn load_pictures(&mut self, target: &ID2D1RenderTarget, spaces: &[(Rect, Workspace)]) {
         let desktop = desktop_picture();
         if desktop != self.wallpaper_path {
-            self.wallpaper = self.load_wallpaper(target, &desktop);
+            let loaded = self.load_wallpaper(target, &desktop);
+            (self.wallpaper, self.wallpaper_source) = loaded.unzip();
             self.wallpaper_path = desktop.clone();
         }
         for (_, space) in spaces {
@@ -2631,7 +2790,11 @@ impl App {
     }
 
     /// The desktop's picture, scaled to cover the screen.
-    unsafe fn load_wallpaper(&self, target: &ID2D1RenderTarget, path: &str) -> Option<ID2D1Bitmap> {
+    unsafe fn load_wallpaper(
+        &self,
+        target: &ID2D1RenderTarget,
+        path: &str,
+    ) -> Option<(ID2D1Bitmap, IWICBitmapSource)> {
         let frame = self
             .wic
             .CreateDecoderFromFilename(
@@ -2666,7 +2829,15 @@ impl App {
                 WICBitmapPaletteTypeCustom,
             )
             .ok()?;
-        target.CreateBitmapFromWicBitmap(&converter, None).ok()
+        // Decoded once: the corners' layer draws from it too.
+        let kept: IWICBitmapSource = self
+            .wic
+            .CreateBitmapFromSource(&converter, WICBitmapCacheOnLoad)
+            .ok()?
+            .cast()
+            .ok()?;
+        let bitmap = target.CreateBitmapFromWicBitmap(&kept, None).ok()?;
+        Some((bitmap, kept))
     }
 
     unsafe fn icon(&self, window: HWND) -> Option<IWICBitmapSource> {
@@ -2752,14 +2923,68 @@ impl App {
             Some((from, e)) => between(from, block, e),
             None => block,
         };
+        let block = match (&self.dropped, &self.grab) {
+            (Some((handle, at)), _) if *handle == w.handle => *at,
+            (_, Some(g)) if g.dragging && g.space == space && g.window == window => {
+                let width = block.w.min(220.0 * self.scale);
+                let height = block.h * width / block.w.max(1.0);
+                let held = Rect::new(g.at.0 - width / 2.0, g.at.1 - height / 2.0, width, height);
+                between(block, held, self.eased(self.lifted, MORPH_MS))
+            }
+            _ => block,
+        };
         (block, inner)
+    }
+
+    /// 0 to 1, out on a cubic, over `ms` since `since`.
+    fn eased(&self, since: Instant, ms: f32) -> f32 {
+        if !self.settings.animations {
+            return 1.0;
+        }
+        let t = (since.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    /// In hand, or on its way from it: over the cards, cut to none.
+    fn flying(&self, v: &View, handle: isize) -> bool {
+        self.dropped.is_some_and(|d| d.0 == handle)
+            || self.morph.as_ref().is_some_and(|m| m.free == Some(handle))
+            || self
+                .grab
+                .as_ref()
+                .is_some_and(|g| g.dragging && v.spaces[g.space].1.windows[g.window].handle == handle)
+    }
+
+    /// The window in flight and where it is.
+    fn flight(&self) -> Option<(isize, Rect)> {
+        let v = self.view.as_ref()?;
+        v.spaces.iter().enumerate().find_map(|(space, (_, s))| {
+            (0..s.windows.len())
+                .find(|&w| self.flying(v, s.windows[w].handle))
+                .map(|w| (s.windows[w].handle, self.block_of(v, space, w).0))
+        })
+    }
+
+    /// What a window is cut to.
+    fn room_of(&self, v: &View, space: usize, window: usize, inner: Rect) -> Rect {
+        if self.flying(v, v.spaces[space].1.windows[window].handle) {
+            self.seen()
+        } else {
+            self.room(v, space, inner)
+        }
+    }
+
+    /// Where the ground of the card in hand is, in the row.
+    fn plate_now(&self) -> Option<Rect> {
+        let p = self.plate.as_ref()?;
+        Some(between(p.from, p.to, self.eased(p.since, PLATE_MS)))
     }
 
     /// A minimised window shows when the setting says so, or when chosen.
     fn shows(&self, v: &View, space: usize, window: usize) -> bool {
         v.spaces[space].1.windows[window].rect.is_some()
             || self.server.minimized
-            || picked(v, space) == Some(window)
+            || (!self.leading && picked(v, space) == Some(window))
     }
 
     /// The count at a card's foot, 0 when the setting leaves it out.
@@ -2786,20 +3011,10 @@ impl App {
     /// the minimised windows and the count.
     fn room(&self, v: &View, space: usize, inner: Rect) -> Rect {
         let windows = &v.spaces[space].1.windows;
-        let footed = (0..windows.len())
-            .any(|w| windows[w].rect.is_none() && self.shows(v, space, w))
-            || self.counted(v, space) > 0;
+        let footed =
+            (0..windows.len()).any(|w| windows[w].rect.is_none() && self.shows(v, space, w));
         let foot = if footed { 28.0 * self.scale } else { 0.0 };
-        // Far enough in that a window cut here stays within the box's round
-        // corners: its own are rounded over it once the view stands still.
-        let corner = ((self.settings.radius - 6.0).max(4.0) - 6.0).max(4.0);
-        let in_by = (2.0f32).max(0.3 * corner) * self.scale;
-        Rect::new(
-            inner.x + in_by,
-            inner.y + in_by,
-            inner.w - 2.0 * in_by,
-            inner.h - 2.0 * in_by - foot,
-        )
+        Rect::new(inner.x, inner.y, inner.w, inner.h - foot)
     }
 
     /// The slides and the row's scroll that show the choice, at once or a
@@ -2878,6 +3093,12 @@ impl App {
     unsafe fn draw(&mut self, raw: f32) {
         self.update_glows();
         self.update_badges();
+        self.update_plate();
+        let held = self.grab.as_ref().filter(|g| g.dragging).zip(self.view.as_ref());
+        let from_row = held.is_some_and(|(g, v)| !v.spaces[g.space].1.windows[g.window].drawer);
+        let tray_to = f32::from(from_row && self.server.drawer);
+        let tray_ms = if self.settings.animations { 160.0 } else { 0.0 };
+        self.tray_in.towards(tray_to, tray_ms, Instant::now());
         let Some(target) = self.target.clone() else {
             return;
         };
@@ -3035,6 +3256,18 @@ impl App {
         let span = screen_w * 0.6;
         let drag = self.grab.as_ref().filter(|g| g.dragging);
         let over = drag.and_then(|g| self.drop_at(g.at.0, g.at.1));
+        // The ground of the card in hand, gliding to it.
+        if let Some(plate) = self.plate_now() {
+            let side = (chosen.space as isize - v.anchor as isize).signum() as f32;
+            let seen_as = if side == 0.0 { p } else { (p * 3.0).min(1.0) };
+            let frame = plate.moved(
+                v.origin.0 - v.scroll + side * (1.0 - p) * span,
+                v.origin.1,
+            );
+            let radius = (self.settings.radius - 6.0).max(4.0) * s;
+            fill(frame, radius, white(0.07 * seen_as));
+            line(frame, radius, s, white(0.09 * seen_as));
+        }
         for (at, (_, space)) in v.spaces.iter().enumerate() {
             let side = (at as isize - v.anchor as isize).signum() as f32;
             let lit = self.lit(at);
@@ -3067,17 +3300,34 @@ impl App {
                     None,
                 );
             }
-            if at == chosen.space {
-                fill(frame, radius, white(0.07 * alpha));
-                line(frame, radius, s, white(0.09 * alpha));
-            }
             if over == Some(model::Drop::Space(at)) && drag.is_some_and(|g| g.space != at) {
                 fill(frame, radius, white(0.06));
-                line(frame, radius, 2.0 * s, accent);
             }
             let name = model::title(&space.label, self.settings.numbers);
             let badge = self.badge(frame, &space.name, &space.layout);
-            let badge_w = badge.map_or(0.0, |b| b.w + 6.0 * s);
+            let mut badge_w = badge.map_or(0.0, |b| b.w + 6.0 * s);
+            // The windows off their screen or behind another, counted left of
+            // the layout.
+            let unseen = self.counted(v, at);
+            if unseen > 0 {
+                let text = format!("+{unseen}");
+                let width = (12.0 + 7.0 * text.len() as f32) * s;
+                let right = badge.map_or(frame.x + frame.w - 8.0 * s, |b| b.x - 4.0 * s);
+                let pill = Rect::new(
+                    right - width,
+                    badge.map_or(frame.y + 8.0 * s, |b| b.y),
+                    width,
+                    badge.map_or(20.0 * s, |b| b.h),
+                );
+                fill(pill, pill.h / 2.0, white(0.08 * alpha));
+                write(
+                    &text,
+                    Rect::new(pill.x, pill.y + 3.0 * s, pill.w, pill.h),
+                    &self.centred,
+                    ink(0.95 * alpha),
+                );
+                badge_w += width + 4.0 * s;
+            }
             write(
                 &name,
                 Rect::new(
@@ -3153,6 +3403,7 @@ impl App {
                 if !self.shows(v, at, w) || (covered[w] && picked(v, at) != Some(w) && p >= 1.0) {
                     continue;
                 }
+                let flying = self.flying(v, window.handle);
                 let (block, _) = self.block_of(v, at, w);
                 let mut block = block.moved(dx, 0.0);
                 // The gliding card's windows go from where they are on screen.
@@ -3163,25 +3414,19 @@ impl App {
                     }
                 }
                 let small = window.rect.is_none();
-                let carried = drag.filter(|g| g.space == at && g.window == w);
-                if let (Some(g), false, Some(live)) = (carried, small, &v.live[at][w]) {
-                    let width = block.w.min(220.0 * s);
-                    let height = block.h * width / block.w.max(1.0);
-                    let held =
-                        Rect::new(g.at.0 - width / 2.0, g.at.1 - height / 2.0, width, height);
-                    if !self.render {
-                        show(live, held, held, 0.9);
-                    }
-                    continue;
-                }
-                let visible = block.shared(if small { &low } else { &cut });
+                let visible = block.shared(match (flying, small) {
+                    (true, _) => &seen,
+                    (false, true) => &low,
+                    (false, false) => &cut,
+                });
                 if p > 0.9 && visible.w > 1.0 && lit >= 1.0 {
-                    let ringed = if small {
+                    let ringed = if small || flying {
                         block
                     } else {
                         above_foot(block, cut)
                     };
-                    if let Some(ring) = self.ring_of(window.handle, ringed, low) {
+                    let open = if flying { seen } else { low };
+                    if let Some(ring) = self.ring_of(window.handle, ringed, open) {
                         let ring = layer::Ring {
                             alpha: ring.alpha * p,
                             ..ring
@@ -3278,30 +3523,6 @@ impl App {
                 }
             }
         }
-        // The windows off their screen or behind another, counted at the foot of
-        // the box, which no live image covers.
-        for (at, card) in v.cards.iter().enumerate() {
-            let unseen = self.counted(v, at);
-            let inner = card.inner.moved(v.origin.0 - v.scroll, v.origin.1);
-            if unseen == 0 || p < 1.0 {
-                continue;
-            }
-            let text = format!("+{unseen}");
-            let width = (12.0 + 7.0 * text.len() as f32) * s;
-            let pill = Rect::new(
-                inner.x + inner.w - width - 4.0 * s,
-                inner.y + inner.h - 24.0 * s,
-                width,
-                20.0 * s,
-            );
-            fill(pill, 10.0 * s, surface(0.88));
-            write(
-                &text,
-                Rect::new(pill.x, pill.y + 2.0 * s, pill.w, pill.h),
-                &self.centred,
-                ink(0.95),
-            );
-        }
         if let Some((picture, h)) = &self.bar {
             if p < 1.0 {
                 let place = Rect::new(0.0, -p * h, screen_w, *h);
@@ -3314,18 +3535,24 @@ impl App {
                 );
             }
         }
-        let from_row = drag.is_some_and(|g| !v.spaces[g.space].1.windows[g.window].drawer);
-        if from_row && self.server.drawer {
-            let tray = self.tray(v);
+        let shown = self.tray_in.at(Instant::now());
+        if shown > 0.0 {
+            // Out of the cards' top edge, and back into it.
+            let tray = self.tray(v).moved(0.0, (1.0 - shown) * 18.0 * s);
             let on = over == Some(model::Drop::Drawer);
             let outer = self.settings.look.radius;
             let corner = (outer - 6.0).max(outer.min(4.0)) * s;
             let (r, g, b) = flyout::glass(dark);
-            fill(tray, corner, rgb(r, g, b, self.settings.look.tint));
-            fill(tray, corner, white(if on { 0.09 } else { 0.03 }));
-            line(tray, corner, s, if on { accent } else { white(0.09) });
+            fill(tray, corner, rgb(r, g, b, self.settings.look.tint * shown));
+            fill(tray, corner, white(if on { 0.09 } else { 0.03 } * shown));
+            let edge = if on {
+                D2D1_COLOR_F { a: shown, ..accent }
+            } else {
+                white(0.09 * shown)
+            };
+            line(tray, corner, s, edge);
             let text = Rect::new(tray.x, tray.y + 13.0 * s, tray.w, 20.0 * s);
-            write("Move to drawer", text, &self.centred, ink(0.95));
+            write("Move to drawer", text, &self.centred, ink(0.95 * shown));
         }
         if self.render && p >= 1.0 {
             let scene = self.scene(v);
@@ -3374,6 +3601,7 @@ impl App {
         self.closing_menu = None;
         self.morph = None;
         self.frozen = None;
+        self.dropped = None;
         self.show_over();
         self.end_dwell();
         // A grown card and the dimmed ones leave as they are.
@@ -3535,6 +3763,19 @@ impl App {
         // Labels and rings follow a plan the pointer slides and blocks on their
         // way: hidden and faded in again, they blink.
         let up = !gliding && !zooming && matches!(self.phase, Phase::Open);
+        let aiming = self
+            .aim
+            .is_some_and(|a| a.1.elapsed().as_secs_f32() * 1000.0 < DWELL_MS + 60.0);
+        if aiming {
+            self.show_over();
+        }
+        let gliding_ground = self
+            .plate
+            .as_ref()
+            .is_some_and(|p| p.since.elapsed().as_secs_f32() * 1000.0 < PLATE_MS);
+        let carrying = self.grab.as_ref().is_some_and(|g| g.dragging)
+            && self.lifted.elapsed().as_secs_f32() * 1000.0 < MORPH_MS;
+        let traying = !self.tray_in.done(now);
         let labelling = self.label(up);
         self.show_rings(up);
         let listing = self.menu_frame();
@@ -3547,7 +3788,11 @@ impl App {
             || sliding
             || zooming
             || morphing
-            || frozen;
+            || frozen
+            || aiming
+            || gliding_ground
+            || carrying
+            || traying;
         if !moving {
             self.last_frame = None;
         }
@@ -3612,7 +3857,29 @@ impl App {
         self.card_at(x, y).map(model::Drop::Space)
     }
 
+    /// The card a carried window would go to: its ring fills as for files.
+    fn aim_at(&mut self, over: Option<usize>) {
+        if self.aim.map(|a| a.0) != over {
+            self.aim = over.map(|space| (space, Instant::now()));
+            self.show_over();
+        }
+    }
+
+    /// Glide from where it was let go to where it now belongs.
+    fn glide_from(&mut self, flight: Option<(isize, Rect)>) {
+        let Some((handle, at)) = flight.filter(|_| self.settings.animations) else {
+            return;
+        };
+        self.morph = Some(Morph {
+            free: Some(handle),
+            since: Instant::now(),
+            from: std::iter::once((handle, at)).collect(),
+        });
+        self.last_frame = None;
+    }
+
     fn drop_grab(&mut self) {
+        self.aim_at(None);
         if self.grab.take().is_some() {
             unsafe {
                 let _ = ReleaseCapture();
@@ -3649,6 +3916,7 @@ impl App {
         g.dragging |= starts;
         let (dragging, space, window) = (g.dragging, g.space, g.window);
         if starts {
+            self.lifted = Instant::now();
             // Letting go of Win with a window in hand goes nowhere.
             self.held = false;
             // The row stays put under the pointer.
@@ -3666,12 +3934,18 @@ impl App {
         }
         if dragging {
             self.last_frame = None;
+            let over = match self.drop_at(x, y) {
+                Some(model::Drop::Space(to)) if to != space => Some(to),
+                _ => None,
+            };
+            self.aim_at(over);
         }
         dragging
     }
 
     /// The window in hand, let go.
-    fn drop_window(&mut self, grab: Grab) {
+    fn drop_window(&mut self, grab: Grab, flight: Option<(isize, Rect)>) {
+        self.aim_at(None);
         let to = self.drop_at(grab.at.0, grab.at.1);
         let command = self.view.as_ref().zip(to).and_then(|(v, to)| {
             let from_drawer = to == model::Drop::Drawer && !self.server.drawer;
@@ -3680,11 +3954,22 @@ impl App {
                 .flatten()
         });
         if let Some(command) = command {
+            // Held where it was let go until Astur has moved it; the windows it
+            // leaves and joins are resized meanwhile.
+            self.dropped = flight;
+            unsafe {
+                self.freeze(grab.space);
+                if let Some(model::Drop::Space(to)) = to {
+                    self.freeze(to);
+                }
+            }
             self.note(&format!("sent: {command}"));
             let _ = self.ask(&command);
             unsafe {
-                SetTimer(self.hwnd, TIMER_MOVED, 300, None);
+                SetTimer(self.hwnd, TIMER_MOVED, 200, None);
             }
+        } else {
+            self.glide_from(flight);
         }
         self.last_frame = None;
     }
@@ -3792,6 +4077,7 @@ impl App {
                 }
             }
             Event::Lost => {
+                self.aim_at(None);
                 if self.grab.take().is_some() {
                     self.last_frame = None;
                 }
@@ -3873,6 +4159,7 @@ impl App {
                     return;
                 }
                 self.drag(x, y);
+                let flight = self.flight();
                 let grab = self.grab.take();
                 if grab.is_some() {
                     unsafe {
@@ -3880,7 +4167,7 @@ impl App {
                     }
                 }
                 if let Some(grab) = grab.filter(|g| g.dragging) {
-                    self.drop_window(grab);
+                    self.drop_window(grab, flight);
                     return;
                 }
                 if let Some(i) = self.item_at(x, y) {
@@ -3962,7 +4249,9 @@ impl App {
             return;
         }
         if key == VK_ESCAPE && self.grab.as_ref().is_some_and(|g| g.dragging) {
+            let flight = self.flight();
             self.drop_grab();
+            self.glide_from(flight);
             return;
         }
         self.wanted = None;
@@ -4791,6 +5080,12 @@ unsafe fn start(
         badges: Default::default(),
         morph: None,
         frozen: None,
+        plate: None,
+        aim: None,
+        lifted: Instant::now(),
+        dropped: None,
+        tray_in: model::Tween::still(0.0),
+        wallpaper_source: None,
         spare: Default::default(),
         full: Vec::new(),
         apps: Default::default(),
