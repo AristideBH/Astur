@@ -162,6 +162,47 @@ pub struct Ring {
     pub clip_radius: f32,
     pub out: f32,
     pub alpha: f32,
+    /// How much of it is drawn, from the top's middle and clockwise: 1 whole,
+    /// less while it fills over a wait.
+    pub part: f32,
+}
+
+/// The first `part` of a rounded rectangle's edge, as points, from the middle
+/// of its top and clockwise.
+fn around(r: Rect, radius: f32, part: f32) -> Vec<(f32, f32)> {
+    let radius = radius.min(r.w / 2.0).min(r.h / 2.0);
+    let (right, bottom) = (r.x + r.w, r.y + r.h);
+    let mut all = vec![(r.x + r.w / 2.0, r.y)];
+    // Each corner's centre, and the quarter turn it starts at.
+    for (cx, cy, from) in [
+        (right - radius, r.y + radius, 3),
+        (right - radius, bottom - radius, 0),
+        (r.x + radius, bottom - radius, 1),
+        (r.x + radius, r.y + radius, 2),
+    ] {
+        for i in 0..=8 {
+            let a = (from as f32 + i as f32 / 8.0) * std::f32::consts::FRAC_PI_2;
+            all.push((cx + radius * a.cos(), cy + radius * a.sin()));
+        }
+    }
+    all.push(all[0]);
+    let long = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0).hypot(b.1 - a.1);
+    let mut left = all.windows(2).map(|w| long(w[0], w[1])).sum::<f32>() * part;
+    let mut out = vec![all[0]];
+    for w in all.windows(2) {
+        let step = long(w[0], w[1]);
+        if step >= left {
+            let k = if step > 0.0 { left / step } else { 0.0 };
+            out.push((
+                w[0].0 + (w[1].0 - w[0].0) * k,
+                w[0].1 + (w[1].1 - w[0].1) * k,
+            ));
+            break;
+        }
+        left -= step;
+        out.push(w[1]);
+    }
+    out
 }
 
 pub unsafe fn ring(
@@ -214,12 +255,22 @@ pub unsafe fn ring(
         },
         None,
     )?;
-    target.DrawRoundedRectangle(
-        &rounded(at, (ring.radius + grow).max(0.0)),
-        &brush,
-        2.5 * scale,
-        None,
-    );
+    let radius = (ring.radius + grow).max(0.0);
+    if ring.part >= 1.0 {
+        target.DrawRoundedRectangle(&rounded(at, radius), &brush, 2.5 * scale, None);
+    } else if ring.part > 0.0 {
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        let points = around(at, radius, ring.part);
+        let point = |(x, y): (f32, f32)| D2D_POINT_2F { x, y };
+        sink.BeginFigure(point(points[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+        for p in &points[1..] {
+            sink.AddLine(point(*p));
+        }
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close()?;
+        target.DrawGeometry(&path, &brush, 2.5 * scale, None);
+    }
     target.PopLayer();
     Ok(())
 }
@@ -586,4 +637,20 @@ fn blend(alpha: f32) -> BLENDFUNCTION {
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     DefWindowProcW(h, msg, w, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_filling_ring_starts_at_the_top_and_goes_clockwise() {
+        let r = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let end = |part| *around(r, 0.0, part).last().unwrap();
+        assert_eq!(around(r, 0.0, 0.5)[0], (50.0, 0.0));
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() + (a.1 - b.1).abs() < 0.1;
+        assert!(near(end(0.25), (100.0, 50.0)));
+        assert!(near(end(0.5), (50.0, 100.0)));
+        assert!(near(end(1.0), (50.0, 0.0)));
+    }
 }

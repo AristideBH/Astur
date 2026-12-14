@@ -1160,6 +1160,41 @@ impl App {
         }
     }
 
+    /// Round what files rest on, filling over the wait: the window's ring, or
+    /// the same round a card's box.
+    fn dwell_ring(&self) -> Option<layer::Ring> {
+        let (dwell, v) = (self.dwell.as_ref()?, self.view.as_ref()?);
+        let (item, space) = dwell.on;
+        let part = (dwell.since.elapsed().as_secs_f32() * 1000.0 / DWELL_MS).min(1.0);
+        let window = item.and_then(|i| v.list[i].window);
+        let inner = v.cards[space]
+            .inner
+            .moved(v.origin.0 - v.scroll, v.origin.1);
+        let corner = (self.settings.radius - 6.0).max(4.0);
+        let corner = (corner - 6.0).max(4.0);
+        let s = self.scale;
+        let (block, radius, clip) = match window {
+            Some(w) => (self.block_of(v, space, w).0, (corner - 2.0).max(4.0), inner),
+            // Grown past the box, so nothing to cut it to but the card.
+            None => (
+                inner,
+                corner,
+                v.cards[space]
+                    .frame
+                    .moved(v.origin.0 - v.scroll, v.origin.1),
+            ),
+        };
+        Some(layer::Ring {
+            block,
+            radius: radius * s,
+            clip,
+            clip_radius: if window.is_some() { corner * s } else { 0.0 },
+            out: 2.0,
+            alpha: 1.0,
+            part,
+        })
+    }
+
     /// What lies over the thumbnails: the list of layouts, or the files' ring.
     fn show_over(&mut self) {
         let Some(mut over) = self.over.take() else {
@@ -1236,40 +1271,13 @@ impl App {
                     Ok(())
                 })
             };
-        } else if let Some(dwell) = self.dwell.as_ref() {
-            let part = (dwell.since.elapsed().as_secs_f32() * 1000.0 / DWELL_MS).min(1.0);
-            let r = Rect::new(
-                dwell.at.0 - 22.0 * s,
-                dwell.at.1 - 22.0 * s,
-                44.0 * s,
-                44.0 * s,
-            );
-            let factory = &self.factory;
+        } else if let Some(ring) = self.dwell_ring() {
+            let r = ring.block;
+            let out = 4.0 * s;
+            let area = Rect::new(r.x - out, r.y - out, r.w + 2.0 * out, r.h + 2.0 * out);
             let _ = unsafe {
-                over.paint(r, at, 1.0, |target, origin| {
-                    let r = r.moved(-origin.0, -origin.1);
-                    let (cx, cy, rad) = (r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0);
-                    let brush = target.CreateSolidColorBrush(&tone(0.1, 0.95, 0.85), None)?;
-                    target.FillRoundedRectangle(&rounded(r, rad), &brush);
-                    let inner = rad - 7.0 * s;
-                    let point = |turn: f32| {
-                        let a = turn * std::f32::consts::TAU;
-                        D2D_POINT_2F {
-                            x: cx + inner * a.sin(),
-                            y: cy - inner * a.cos(),
-                        }
-                    };
-                    let path = factory.CreatePathGeometry()?;
-                    let sink = path.Open()?;
-                    sink.BeginFigure(point(0.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                    for i in 1..=60 {
-                        sink.AddLine(point(part * i as f32 / 60.0));
-                    }
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    sink.Close()?;
-                    brush.SetColor(&mark);
-                    target.DrawGeometry(&path, &brush, 4.0 * s, None);
-                    Ok(())
+                over.paint(area, at, 1.0, |target, origin| {
+                    layer::ring(target, &ring, mark, s, origin)
                 })
             };
         } else {
@@ -1338,7 +1346,7 @@ impl App {
             since: Instant::now(),
         });
         unsafe {
-            SetTimer(self.hwnd, TIMER_DWELL, 30, None);
+            SetTimer(self.hwnd, TIMER_DWELL, 15, None);
         }
         self.show_over();
     }
@@ -1504,7 +1512,12 @@ impl App {
         let mut lit = Vec::new();
         for (at, (_, space)) in v.spaces.iter().enumerate() {
             for (w, window) in space.windows.iter().enumerate() {
-                if picked(v, at) == Some(w) || (window.drawer && window.rect.is_some()) {
+                let waited = self.dwell.as_ref().is_some_and(|d| {
+                    d.on.0
+                        .is_some_and(|i| v.list[i].space == at && v.list[i].window == Some(w))
+                });
+                if !waited && (picked(v, at) == Some(w) || (window.drawer && window.rect.is_some()))
+                {
                     lit.push(window.handle);
                 }
             }
@@ -1548,6 +1561,7 @@ impl App {
             clip_radius: clip_radius * self.scale,
             out: glow.out.at(now),
             alpha: glow.alpha.at(now),
+            part: 1.0,
         })
     }
 

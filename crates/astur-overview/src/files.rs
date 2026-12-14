@@ -5,9 +5,12 @@
 use windows::core::implement;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+use windows::Win32::System::Com::{
+    CoCreateInstance, IDataObject, CLSCTX_INPROC_SERVER, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL,
+};
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDropTargetHelper};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_FILES: u32 = WM_APP + 2;
@@ -16,6 +19,13 @@ pub const WM_FILES: u32 = WM_APP + 2;
 struct Target {
     window: HWND,
     files: std::cell::Cell<bool>,
+    /// Draws what the source carries over this window: a target that does not
+    /// pass the drag on to it has no picture nor label under the pointer.
+    image: Option<IDropTargetHelper>,
+}
+
+fn image() -> Option<IDropTargetHelper> {
+    unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() }
 }
 
 impl Target {
@@ -54,7 +64,13 @@ impl IDropTarget_Impl for Target_Impl {
         if files {
             self.tell(Some(at));
         }
-        unsafe { *effect = DROPEFFECT_NONE };
+        unsafe {
+            *effect = DROPEFFECT_NONE;
+            if let (Some(image), Some(data)) = (&self.image, data) {
+                let p = POINT { x: at.x, y: at.y };
+                let _ = image.DragEnter(self.window, data, &p, DROPEFFECT_NONE);
+            }
+        }
         Ok(())
     }
 
@@ -67,24 +83,37 @@ impl IDropTarget_Impl for Target_Impl {
         if self.files.get() {
             self.tell(Some(at));
         }
-        unsafe { *effect = DROPEFFECT_NONE };
+        unsafe {
+            *effect = DROPEFFECT_NONE;
+            if let Some(image) = &self.image {
+                let _ = image.DragOver(&POINT { x: at.x, y: at.y }, DROPEFFECT_NONE);
+            }
+        }
         Ok(())
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
         self.tell(None);
+        if let Some(image) = &self.image {
+            let _ = unsafe { image.DragLeave() };
+        }
         Ok(())
     }
 
     fn Drop(
         &self,
-        _data: Option<&IDataObject>,
+        data: Option<&IDataObject>,
         _keys: MODIFIERKEYS_FLAGS,
-        _at: &POINTL,
+        at: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         self.tell(None);
-        unsafe { *effect = DROPEFFECT_NONE };
+        unsafe {
+            *effect = DROPEFFECT_NONE;
+            if let (Some(image), Some(data)) = (&self.image, data) {
+                let _ = image.Drop(data, &POINT { x: at.x, y: at.y }, DROPEFFECT_NONE);
+            }
+        }
         Ok(())
     }
 }
@@ -93,6 +122,7 @@ pub unsafe fn register(window: HWND) -> windows::core::Result<()> {
     let target: IDropTarget = Target {
         window,
         files: Default::default(),
+        image: image(),
     }
     .into();
     RegisterDragDrop(window, &target)
@@ -118,6 +148,7 @@ mod tests {
             let target: IDropTarget = Target {
                 window: HWND::default(),
                 files: Default::default(),
+                image: image(),
             }
             .into();
             let next = || {
