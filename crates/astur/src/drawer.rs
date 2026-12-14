@@ -599,10 +599,12 @@ unsafe fn place(shown: &Shown, at: f64, park: bool) {
     let fade = at.clamp(0.0, 1.0);
     let alpha = (f64::from(shown.dim) * fade).round() as u8;
     // Blurred, the picture is darkened already and the window only fades.
-    let main = if *BACKDROP.lock().unwrap() != 0 {
-        (255.0 * fade).round() as u8
+    // The row under the edge window is darkened like the picture.
+    let (main, alpha) = if *BACKDROP.lock().unwrap() != 0 {
+        let edge = (f64::from(shown.dim.min(BLUR_DIM_MAX)) * fade).round() as u8;
+        ((255.0 * fade).round() as u8, edge)
     } else {
-        alpha
+        (alpha, alpha)
     };
     let dim = hwnd_from(DIM.load(Ordering::Relaxed));
     let _ = SetLayeredWindowAttributes(dim, COLORREF(0), main, LWA_ALPHA);
@@ -613,6 +615,8 @@ unsafe fn place(shown: &Shown, at: f64, park: bool) {
 /// The dim is shrunk this much before it is blurred: cheaper, and softer.
 const BLUR_SHRINK: usize = 8;
 const BLUR_RADIUS: usize = 3;
+/// A blurred backdrop is darkened by half at most: more leaves it black.
+const BLUR_DIM_MAX: u8 = 128;
 
 /// Soften `px` (`w` x `h`, 0RGB) and keep `keep`/255 of its light: the screen
 /// shrunk, box-blurred three times, and stretched back.
@@ -737,7 +741,7 @@ unsafe fn blurred(area: RECT, alpha: u8) -> Option<HBITMAP> {
         if copied && !bits.is_null() {
             let (w, h) = (w as usize, h as usize);
             let px = core::slice::from_raw_parts_mut(bits.cast::<u32>(), w * h);
-            soften(px, w, h, 255 - u32::from(alpha));
+            soften(px, w, h, 255 - u32::from(alpha.min(BLUR_DIM_MAX)));
             out = Some(bitmap);
         } else {
             let _ = DeleteObject(HGDIOBJ(bitmap.0));
@@ -1933,6 +1937,13 @@ pub(super) fn dim_thread() {
             hInstance: module.into(),
             lpszClassName: class,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            // With none, the pointer keeps the last window's shape over the
+            // dim, a busy one included.
+            hCursor: windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                None,
+                windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+            )
+            .unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);

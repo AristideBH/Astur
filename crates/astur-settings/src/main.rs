@@ -3130,7 +3130,7 @@ impl App {
                 f,
                 (
                     "Blur the background",
-                    "Blurs the workspace behind the drawer. Lower Dimming to see more of it.",
+                    "Blurs the workspace behind the drawer. Dimming then stops at 50%.",
                     "drawer_blur",
                 ),
                 &mut c.drawer_blur,
