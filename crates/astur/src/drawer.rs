@@ -247,6 +247,10 @@ pub(super) fn drag_from() -> bool {
         && unsafe { vk_down(VK_LBUTTON) || vk_down(VK_RBUTTON) }
 }
 
+pub(super) fn open_now() -> bool {
+    OPEN.load(Ordering::Relaxed)
+}
+
 pub(super) fn is_member(h: isize) -> bool {
     h != 0 && MEMBERS.lock().unwrap().contains(&h)
 }

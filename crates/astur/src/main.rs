@@ -2768,7 +2768,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let suppress = LRESULT(1);
     // Before anything may take the click: where a drag starts.
     match msg {
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN => drawer::button(true, pt),
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            drawer::button(true, pt);
+            push_cmd(Cmd::ClickAt(pt.x, pt.y));
+        }
         WM_LBUTTONUP | WM_RBUTTONUP => drawer::button(false, pt),
         _ => {}
     }
@@ -3256,6 +3259,8 @@ enum Cmd {
     DrawerStretch(Option<u8>),
     /// A button went down at this point while the drawer was open.
     DrawerPress(i32, i32, u32),
+    /// A left or right button went down at this point.
+    ClickAt(i32, i32),
     /// Config changed; apply live. true = full (an explicit reload redoes
     /// everything), false = only the groups that differ from mgr.cfg.
     Reload(Box<Config>, bool),
@@ -3357,6 +3362,7 @@ impl Cmd {
             Cmd::DrawerRelease(..) => "DrawerRelease",
             Cmd::DrawerStretch(..) => "DrawerStretch",
             Cmd::DrawerPress(..) => "DrawerPress",
+            Cmd::ClickAt(..) => "ClickAt",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
             Cmd::AccentChanged => "AccentChanged",
@@ -6922,6 +6928,36 @@ unsafe fn monitor_index_for_point(mgr: &Manager, pt: POINT) -> usize {
     let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST).0 as isize;
     mgr.mon_by_hmon(hmon)
         .unwrap_or_else(|| mgr.focused_mon.min(mgr.monitors.len().saturating_sub(1)))
+}
+
+/// Whether a click there says which screen is in use: on the desktop, or on a
+/// bar, which is what lies outside the tiling area. A window's click does that
+/// itself, by taking the focus.
+fn says_screen(class: &str, over_bar: bool, pt: POINT, tiling: RECT) -> bool {
+    let tiled =
+        pt.x >= tiling.left && pt.x < tiling.right && pt.y >= tiling.top && pt.y < tiling.bottom;
+    over_bar || !tiled || matches!(class, "Progman" | "WorkerW")
+}
+
+/// A click on another screen's desktop or bar makes that screen the focused
+/// one, for the keys, the overview and the drawer. The keyboard's own window is
+/// left alone, or the desktop's icons would lose it.
+unsafe fn screen_clicked(mgr: &mut Manager, pt: POINT) {
+    if mgr.monitors.len() < 2 || drawer::open_now() {
+        return;
+    }
+    let mi = monitor_index_for_point(mgr, pt);
+    if mi == mgr.focused_mon {
+        return;
+    }
+    let at = WindowFromPoint(pt);
+    if at.0.is_null() {
+        return;
+    }
+    let class = window_class(GetAncestor(at, GA_ROOT));
+    if says_screen(&class, wheel_over_bar(pt), pt, mgr.monitors[mi].work_area) {
+        mgr.focused_mon = mi;
+    }
 }
 
 /// The tiled (non-floating) window on monitor `mi`'s active workspace whose
@@ -15867,6 +15903,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         Cmd::DrawerRelease(opening, commit) => drawer::release(mgr, opening, commit),
         Cmd::DrawerStretch(percent) => drawer::stretch(mgr, percent),
         Cmd::DrawerPress(x, y, press) => drawer::pressed(x, y, press),
+        Cmd::ClickAt(x, y) => screen_clicked(mgr, POINT { x, y }),
         Cmd::Swipe(dir) => swipe_start(mgr, dir),
         Cmd::SwipeEnd(commit) => swipe_end(mgr, commit),
         Cmd::BarCycle(hmon, dir) => {
@@ -29172,6 +29209,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_click_on_the_desktop_or_a_bar_says_which_screen() {
+        let tiling = RECT {
+            left: 0,
+            top: 60,
+            right: 1000,
+            bottom: 800,
+        };
+        let at = |x, y| POINT { x, y };
+        assert!(says_screen("WorkerW", false, at(5, 100), tiling));
+        assert!(says_screen("Qt6QWindow", false, at(5, 10), tiling));
+        assert!(says_screen("Qt6QWindow", true, at(5, 100), tiling));
+        assert!(!says_screen("Notepad", false, at(5, 100), tiling));
+    }
 
     #[test]
     fn only_a_session_that_really_ends_runs_the_exit_restore() {
