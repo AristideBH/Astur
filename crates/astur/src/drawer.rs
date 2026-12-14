@@ -228,11 +228,15 @@ pub(super) fn apps(text: &str) -> Vec<App> {
 
 impl App {
     fn takes(&self, exe: &str, class: &str) -> bool {
-        if self.pattern.to_ascii_lowercase().ends_with(".exe") {
-            rule_field(&self.pattern, exe, false)
-        } else {
-            rule_field(&self.pattern, class, false)
-        }
+        takes(&self.pattern, exe, class)
+    }
+}
+
+fn takes(pattern: &str, exe: &str, class: &str) -> bool {
+    if pattern.to_ascii_lowercase().ends_with(".exe") {
+        rule_field(pattern, exe, false)
+    } else {
+        rule_field(pattern, class, false)
     }
 }
 
@@ -566,6 +570,10 @@ pub(super) unsafe fn launch_missing(cfg: &Config, startup_only: bool) {
             Mode::Demand => !startup_only,
         };
         if wanted && !app.command.is_empty() && !here.iter().any(|(e, c)| app.takes(e, c)) {
+            LAUNCHED
+                .lock()
+                .unwrap()
+                .push((app.pattern.clone(), Instant::now()));
             launch(&app.command);
         }
     }
@@ -1216,16 +1224,62 @@ pub(super) unsafe fn focused(mgr: &mut Manager, h: isize) -> bool {
 
 /// A new window of a drawer app, already tracked on a workspace.
 pub(super) unsafe fn adopt(mgr: &mut Manager, h: isize) {
+    let ours = astur_started(h);
     enrol(mgr, h);
     if OPEN.load(Ordering::Relaxed) {
         unmark_hidden_by_us(h);
         let _ = ShowWindow(hwnd_from(h), SW_SHOWNA);
         relayout(mgr, None);
         focus(mgr, h);
-    } else {
-        put_away(h);
-        refocus(mgr, h);
+        return;
     }
+    // Opened by the user (it has the keyboard): the drawer comes up on it.
+    // One Astur started itself, or a background one, goes away quietly.
+    let asked = !ours && GetForegroundWindow() == hwnd_from(h);
+    refocus(mgr, h);
+    if !(asked && summon(mgr, h)) {
+        put_away(h);
+    }
+}
+
+/// The user opened or picked `h`: the drawer comes up with it focused. False
+/// when the drawer cannot open now.
+pub(super) unsafe fn summon(mgr: &mut Manager, h: isize) -> bool {
+    mgr.drawer.ws.focused = h;
+    let hwnd = hwnd_from(h);
+    if IsIconic(hwnd).as_bool() {
+        SUPPRESS.store(true, Ordering::Relaxed);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SUPPRESS.store(false, Ordering::Relaxed);
+    }
+    open(mgr);
+    OPEN.load(Ordering::Relaxed)
+}
+
+/// Apps Astur started that have not shown a window yet.
+static LAUNCHED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+/// Longer than a slow app takes to show its first window.
+const LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Is `h` the window of an app Astur started (once per start).
+fn astur_started(h: isize) -> bool {
+    let mut launched = LAUNCHED.lock().unwrap();
+    launched.retain(|(_, at)| at.elapsed() < LAUNCH_WAIT);
+    if launched.is_empty() {
+        return false;
+    }
+    let (exe, class) = exe_and_class(h);
+    take_launched(&mut launched, &exe, &class)
+}
+
+fn take_launched(launched: &mut Vec<(String, Instant)>, exe: &str, class: &str) -> bool {
+    let found = launched
+        .iter()
+        .position(|(pattern, _)| takes(pattern, exe, class));
+    if let Some(i) = found {
+        launched.remove(i);
+    }
+    found.is_some()
 }
 
 /// Tracked and hidden because Astur put it away: its own HIDE event is no
@@ -1985,6 +2039,14 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn a_window_astur_started_is_taken_once() {
+        let mut launched = vec![("wt*.exe".to_string(), Instant::now())];
+        assert!(!take_launched(&mut launched, "notepad.exe", "Edit"));
+        assert!(take_launched(&mut launched, "wt.exe", "x"));
+        assert!(!take_launched(&mut launched, "wt.exe", "x"));
     }
 
     #[test]

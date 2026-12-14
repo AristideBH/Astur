@@ -15194,6 +15194,16 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                     {
                         SCRATCHPAD_HIDDEN.store(false, Ordering::Relaxed);
                     }
+                    // A put-away drawer window its app just showed and gave
+                    // the keyboard: the drawer comes up on it.
+                    if drawer::is_member(h)
+                        && !drawer::OPEN.load(Ordering::Relaxed)
+                        && IsWindowVisible(hwnd_from(h)).as_bool()
+                        && GetForegroundWindow() == hwnd_from(h)
+                    {
+                        drawer::summon(mgr, h);
+                        return;
+                    }
                     // Already tracked. If an app just surfaced it on a HIDDEN
                     // workspace (link click opening the browser, taskbar
                     // activation, …), FOLLOW it: switch to its workspace. Never
@@ -15431,7 +15441,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
                 // without) showing it: a summon, so it shows and `focused`
                 // never holds a hidden window (#22).
                 if drawer::hidden(h) {
-                    drawer::open(mgr);
+                    drawer::summon(mgr, h);
                     return;
                 }
                 if drawer::focused(mgr, h) {
@@ -15483,7 +15493,12 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         Cmd::ActivateWindow(h) => {
             // A launcher list opened before the scratchpad went away.
             if drawer::hidden(h) {
-                drawer::open(mgr);
+                drawer::summon(mgr, h);
+                return;
+            }
+            // The drawer is up and holds it: select it there.
+            if drawer::focused(mgr, h) {
+                focus_window(h);
                 return;
             }
             if scratch_hidden(h) {
