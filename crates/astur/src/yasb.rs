@@ -21,6 +21,9 @@ const IO_TICK: Duration = Duration::from_millis(16);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 const KEEP_CURSOR: &str = "--keep-cursor";
+/// Astur's own option too: the switch without its animation, for a view that
+/// has just played its own.
+const INSTANT: &str = "--instant";
 /// A client's bar keeps this much of one screen edge: tiling and the
 /// workspace slide stop before it. Maximized windows still take the screen,
 /// unless the client declared `--maximized on` for the strip.
@@ -96,6 +99,64 @@ impl Held {
     }
 }
 
+/// Whether the view that claimed Win+Tab is on screen.
+static OVERVIEW_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// The bar's button a panel comes out of: rectangles as x, y, w, h in
+/// physical pixels of the desktop, and the screen edge the bar is on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anchor {
+    button: [i32; 4],
+    bar: Option<[i32; 4]>,
+    edge: &'static str,
+}
+
+/// What follows `command overview open|toggle`.
+fn overview_options<'a>(
+    mut rest: &[&'a str],
+) -> Result<(Option<&'a str>, Option<Anchor>), &'static str> {
+    let rect = |text: &str| {
+        let mut parts = text.split(',').map(|n| n.parse::<i32>().ok());
+        let mut r = [0; 4];
+        for n in &mut r {
+            *n = parts.next()??;
+        }
+        (parts.next().is_none() && r[2] > 0 && r[3] > 0).then_some(r)
+    };
+    let (mut workspace, mut button, mut bar, mut edge, mut size) = (None, None, None, None, None);
+    while let [option, value, more @ ..] = rest {
+        match *option {
+            "--workspace" if workspace.is_none() => workspace = Some(*value),
+            "--anchor" if button.is_none() => button = Some(rect(value).ok_or("bad anchor")?),
+            "--bar" if bar.is_none() => bar = Some(rect(value).ok_or("bad bar")?),
+            "--edge" if edge.is_none() => {
+                edge = Some(
+                    ["top", "bottom", "left", "right"]
+                        .into_iter()
+                        .find(|e| e == value)
+                        .ok_or("bad edge")?,
+                )
+            }
+            "--size" if size.is_none() && matches!(*value, "panel" | "full") => size = Some(*value),
+            _ => return Err("unknown option"),
+        }
+        rest = more;
+    }
+    if !rest.is_empty() {
+        return Err("unknown option");
+    }
+    let panel = match (size, button) {
+        (Some("full"), _) | (None, None) => None,
+        (_, None) => return Err("missing anchor"),
+        (_, Some(button)) => Some(Anchor {
+            button,
+            bar,
+            edge: edge.unwrap_or("top"),
+        }),
+    };
+    Ok((workspace, panel))
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Focus {
     Workspace {
@@ -116,6 +177,16 @@ pub(super) enum Focus {
     /// A focus action asked with `--keep-cursor`: cursor_follows_focus does
     /// not move the pointer for it. For clicks and wheels on an external bar.
     KeepCursor(Box<Focus>),
+    /// A focus action asked with `--instant`.
+    Instant(Box<Focus>),
+    /// `command overview open|toggle`. The server hands it to the view that
+    /// claimed Win+Tab; the manager never sees it.
+    Overview {
+        toggle: bool,
+        workspace: Option<String>,
+        /// The button the view comes out of as a panel; None: full screen.
+        panel: Option<Anchor>,
+    },
     /// Open or close the drawer (`command drawer open` / `close`).
     DrawerShow(bool),
     /// Put a window in the drawer (`add`) or take it out.
@@ -477,7 +548,7 @@ impl Snapshot {
         // `focus_flags` and `reserve_edges`: what this build takes, so that a
         // widget sends neither to GlazeWM or to an older Astur, which refuse.
         json!({"monitors": monitors, "layout_cycle": self.cycle(), "drawer_state": self.drawer.json(),
-            "focus_flags": [KEEP_CURSOR], "reserve_edges": EDGES, "reserve_maximized": true, "maximized_events": true, "window_focus": true, "window_move": true})
+            "focus_flags": [KEEP_CURSOR, INSTANT], "reserve_edges": EDGES, "reserve_maximized": true, "maximized_events": true, "window_focus": true, "window_move": true})
     }
 }
 
@@ -558,6 +629,23 @@ pub(super) enum Switcher {
     SwipeProgress(i32, u8),
     /// That swipe was let go short of committing: the view goes back.
     SwipeCancel(i32),
+    /// The layout shortcut with the view up: `next`, `previous` or a name,
+    /// for the workspace the view has in hand.
+    Layout(&'static str),
+    /// The drawer's shortcut with the view up: the view leaves, then asks.
+    Drawer,
+}
+
+/// A client's view is on screen: Astur's own strip scroll, active border and
+/// layout shortcut stand aside.
+pub(super) fn overview_open() -> bool {
+    OVERVIEW_OPEN.load(Ordering::Relaxed)
+}
+
+fn set_overview_open(open: bool) {
+    if OVERVIEW_OPEN.swap(open, Ordering::Relaxed) != open {
+        super::push_cmd(super::Cmd::OverviewShown);
+    }
 }
 
 /// A client's view takes the four-finger swipes (`command swipe_capture on`).
@@ -693,6 +781,10 @@ fn switcher_message(key: Switcher) -> Message {
             json!({"eventType": "task_switcher", "action": "swipe_progress",
                 "direction": vertical_name(dir), "progress": f64::from(percent) / 100.0})
         }
+        Switcher::Drawer => json!({"eventType": "task_switcher", "action": "drawer"}),
+        Switcher::Layout(layout) => {
+            json!({"eventType": "task_switcher", "action": "layout", "layout": layout})
+        }
         Switcher::SwipeCancel(dir) => {
             json!({"eventType": "task_switcher", "action": "swipe_cancel",
                 "direction": vertical_name(dir)})
@@ -774,9 +866,17 @@ pub(super) unsafe fn focus_workspace(mgr: &mut Manager, focus: Focus) {
     }
     let target = match focus {
         Focus::KeepCursor(inner) => return keeping_cursor(mgr, |mgr| focus_workspace(mgr, *inner)),
-        Focus::Reserve(_) | Focus::Reserved(_) | Focus::Drawer { .. } | Focus::DrawerShow(_) => {
-            None
+        Focus::Instant(inner) => {
+            let animations = std::mem::replace(&mut mgr.cfg.animations, false);
+            focus_workspace(mgr, *inner);
+            mgr.cfg.animations = animations;
+            return;
         }
+        Focus::Reserve(_)
+        | Focus::Reserved(_)
+        | Focus::Drawer { .. }
+        | Focus::DrawerShow(_)
+        | Focus::Overview { .. } => None,
         Focus::Layout { target, layout } => return change_layout(mgr, target, &layout),
         Focus::Move {
             window,
@@ -829,7 +929,12 @@ unsafe fn change_layout(mgr: &mut Manager, target: Option<(isize, usize)>, layou
             .map(|m| (mgr.focused_mon, m.active)),
     };
     if let Some((mi, wi)) = at {
+        // Under the view nothing is seen to glide, and the view asks for the
+        // new places at once.
+        let animations = mgr.cfg.animations;
+        mgr.cfg.animations = animations && !overview_open();
         super::set_layout_of(mgr, mi, wi, layout);
+        mgr.cfg.animations = animations;
     }
 }
 
@@ -872,20 +977,28 @@ fn dispatch(
     snapshot: &Snapshot,
     monitors: &Value,
     subscribed: &mut bool,
+    claimed: bool,
     enqueue: &mut impl FnMut(Focus),
 ) -> Message {
     let mut parts: Vec<_> = command.split_whitespace().collect();
-    // Astur's own option, last on any `command focus` form.
-    let keep = matches!(parts[..], ["command", "focus", .., KEEP_CURSOR]);
-    if keep {
+    // Astur's own options, last on any `command focus` form, each once.
+    let (mut keep, mut instant) = (false, false);
+    loop {
+        match parts[..] {
+            ["command", "focus", .., KEEP_CURSOR] if !keep => keep = true,
+            ["command", "focus", .., INSTANT] if !instant => instant = true,
+            _ => break,
+        }
         parts.pop();
     }
-    let mut focus = |f: Focus| {
-        enqueue(if keep {
-            Focus::KeepCursor(Box::new(f))
-        } else {
-            f
-        })
+    let mut focus = |mut f: Focus| {
+        if instant {
+            f = Focus::Instant(Box::new(f));
+        }
+        if keep {
+            f = Focus::KeepCursor(Box::new(f));
+        }
+        enqueue(f)
     };
     let result = match parts.as_slice() {
         ["query", "monitors"] => Ok(describe_windows(
@@ -897,6 +1010,16 @@ fn dispatch(
             data["task_switcher"] = SWITCHER_WANTED.load(Ordering::Relaxed).into();
             data["swipe_capture"] = super::touchpad::enabled().into();
             data["drawer"] = super::drawer::enabled().into();
+            // Whether what is dragged now was taken from a drawer window.
+            data["drawer_state"]["drag_from_drawer"] = super::drawer::drag_from().into();
+            // Up and down swipes go to the claimant of Win+Tab alone.
+            data["claim_swipes"] = true.into();
+            // Whether `command overview` has a view to open, and what that
+            // view shows.
+            data["overview"] = json!({"ready": claimed, "flyout": true,
+                "open": OVERVIEW_OPEN.load(Ordering::Relaxed),
+                "hidden_count": super::overview::HIDDEN_COUNT.load(Ordering::Relaxed),
+                "minimized": super::overview::MINIMIZED.load(Ordering::Relaxed)});
             let apps = &snapshot.drawer.apps;
             for window in data["drawer_state"]["windows"]
                 .as_array_mut()
@@ -920,6 +1043,21 @@ fn dispatch(
             *subscribed = true;
             Ok(json!({"subscriptionId": "astur-workspaces"}))
         }
+        ["command", "overview", verb @ ("open" | "toggle"), rest @ ..] => overview_options(rest)
+            .and_then(|(workspace, panel)| {
+                if workspace.is_some_and(|name| snapshot.workspace(name).is_none()) {
+                    return Err("unknown workspace");
+                }
+                if !claimed {
+                    return Err("the overview is off");
+                }
+                enqueue(Focus::Overview {
+                    toggle: *verb == "toggle",
+                    workspace: workspace.map(str::to_string),
+                    panel,
+                });
+                Ok(json!({}))
+            }),
         ["command", "overview_swipe", way @ ("up" | "down" | "off")] => {
             super::drawer::set_view_swipe(match *way {
                 "down" => 1,
@@ -929,7 +1067,8 @@ fn dispatch(
             Ok(json!({}))
         }
         // Kept on the peer by `Peer::tick`, so it ends with the connection.
-        ["command", "swipe_capture", "on" | "off"] => Ok(json!({})),
+        ["command", "swipe_capture", "on" | "off"]
+        | ["command", "task_switcher", "claim" | "release"] => Ok(json!({})),
         ["unsub", "astur-workspaces"] => {
             *subscribed = false;
             Ok(json!({}))
@@ -1092,6 +1231,8 @@ struct Peer {
     switcher: bool,
     /// Sent `command swipe_capture on`.
     capture: bool,
+    /// Sent `command task_switcher claim`: Win+Tab is this client's alone.
+    claim: bool,
 }
 
 fn handshake_result(
@@ -1123,6 +1264,7 @@ impl Peer {
         revision: u64,
         snapshot: &Snapshot,
         monitors: &Value,
+        claimed: bool,
         enqueue: &mut impl FnMut(Focus),
     ) -> bool {
         let Some(connection) = self.connection.take() else {
@@ -1151,13 +1293,17 @@ impl Peer {
                         Ok(Message::Text(text)) => {
                             let own = &mut self.reserved;
                             let words: Vec<&str> = text.split_whitespace().collect();
-                            let reply =
-                                dispatch(&text, snapshot, monitors, &mut subscribed, &mut |f| {
-                                    match f {
-                                        Focus::Reserve(r) => declare(own, r),
-                                        other => enqueue(other),
-                                    }
-                                });
+                            let reply = dispatch(
+                                &text,
+                                snapshot,
+                                monitors,
+                                &mut subscribed,
+                                claimed,
+                                &mut |f| match f {
+                                    Focus::Reserve(r) => declare(own, r),
+                                    other => enqueue(other),
+                                },
+                            );
                             // `maximized_changed` and `task_switcher` ride their own
                             // flags: asking only for them must not turn
                             // workspace_updated on.
@@ -1188,6 +1334,8 @@ impl Peer {
                                 }
                                 ["command", "swipe_capture", "on"] => self.capture = true,
                                 ["command", "swipe_capture", "off"] => self.capture = false,
+                                ["command", "task_switcher", "claim"] => self.claim = true,
+                                ["command", "task_switcher", "release"] => self.claim = false,
                                 _ => {}
                             }
                             if !pending_io(socket.send(reply)) {
@@ -1305,17 +1453,36 @@ impl Server {
                     reserved: Vec::new(),
                     switcher: false,
                     capture: false,
+                    claim: false,
                 });
             }
         }
         let (held, now) = (&mut self.held, Instant::now());
+        let claimed = self.peers.iter().any(|p| p.switcher && p.claim);
+        // A view that claimed the keys takes the swipes while it is on screen.
+        let open = self
+            .peers
+            .iter()
+            .any(|p| p.switcher && p.claim && p.capture);
+        set_overview_open(open);
+        let mut opens = Vec::new();
         self.peers.retain_mut(|p| {
-            let alive = p.tick(revision, snapshot, monitors, &mut enqueue);
+            let alive = p.tick(revision, snapshot, monitors, claimed, &mut |f| match f {
+                Focus::Overview {
+                    toggle,
+                    workspace,
+                    panel,
+                } => opens.push((toggle, workspace, panel)),
+                other => enqueue(other),
+            });
             if !alive {
                 held.orphan(&p.reserved, now);
             }
             alive
         });
+        for (toggle, workspace, panel) in opens {
+            self.send_open(toggle, workspace.as_deref(), panel.as_ref());
+        }
         let live: Vec<_> = self
             .peers
             .iter()
@@ -1329,7 +1496,13 @@ impl Server {
 
 impl Server {
     /// Hand the hook's Win+Tab keys to the clients that asked; how many did.
+    /// While one of them has claimed them it gets them alone, so two views do
+    /// not open at once, the swipes up and down that open one included; the
+    /// swipes sideways only while its view is up.
     fn send_switcher(&mut self, keys: &[Switcher]) -> usize {
+        let claims = |p: &Peer| p.switcher && p.claim;
+        let claimed = self.peers.iter().any(claims);
+        let shown = self.peers.iter().any(|p| claims(p) && p.capture);
         self.peers.retain_mut(|p| {
             if !p.switcher {
                 return true;
@@ -1337,10 +1510,42 @@ impl Server {
             let Some(Connection::Open { socket, .. }) = p.connection.as_mut() else {
                 return true;
             };
+            let claim = p.claim;
             keys.iter()
+                .filter(|key| {
+                    let sideways = matches!(key, Switcher::Swipe(_));
+                    claim || !if sideways { shown } else { claimed }
+                })
                 .all(|key| pending_io(socket.send(switcher_message(*key))))
         });
         self.peers.iter().filter(|p| p.switcher).count()
+    }
+
+    /// `command overview`, to the views that claimed Win+Tab alone.
+    fn send_open(&mut self, toggle: bool, workspace: Option<&str>, panel: Option<&Anchor>) {
+        let action = if toggle { "toggle" } else { "open" };
+        let mut data =
+            json!({"eventType": "task_switcher", "action": action, "workspace": workspace});
+        if let Some(panel) = panel {
+            data["size"] = "panel".into();
+            data["anchor"] = json!(panel.button);
+            data["bar"] = json!(panel.bar);
+            data["edge"] = panel.edge.into();
+        }
+        let message = Message::Text(
+            json!({
+                "messageType": "event_subscription", "subscriptionId": "astur-workspaces",
+                "success": true, "error": null, "data": data,
+            })
+            .to_string()
+            .into(),
+        );
+        for p in self.peers.iter_mut().filter(|p| p.switcher && p.claim) {
+            if let Some(Connection::Open { socket, .. }) = p.connection.as_mut() {
+                // A dead connection is dropped at its next tick.
+                let _ = pending_io(socket.send(message.clone()));
+            }
+        }
     }
 
     /// Swipes are taken only while a client asks and another, or the same,
@@ -1355,6 +1560,7 @@ impl Server {
 fn close(server: &mut Option<Server>) {
     SWITCHER_LISTENERS.store(0, Ordering::Relaxed);
     SWIPE_CAPTURED.store(false, Ordering::Relaxed);
+    set_overview_open(false);
     if server.take().is_some_and(|s| !s.held.applied.is_empty()) {
         super::push_cmd(Cmd::YasbFocus(Focus::Reserved(Vec::new())));
     }
@@ -1552,7 +1758,7 @@ mod tests {
             "sub -e unsupported",
             "query monitors extra",
         ] {
-            let reply = dispatch(bad, &state, &monitors, &mut subscribed, &mut |f| {
+            let reply = dispatch(bad, &state, &monitors, &mut subscribed, false, &mut |f| {
                 commands.push(f)
             });
             let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
@@ -1565,9 +1771,14 @@ mod tests {
             "command focus --next-active-workspace-on-monitor",
             "command focus --prev-active-workspace",
         ] {
-            let reply = dispatch(command, &state, &monitors, &mut subscribed, &mut |f| {
-                commands.push(f)
-            });
+            let reply = dispatch(
+                command,
+                &state,
+                &monitors,
+                &mut subscribed,
+                false,
+                &mut |f| commands.push(f),
+            );
             let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
             assert_eq!(reply["success"], true);
         }
@@ -1590,7 +1801,7 @@ mod tests {
         );
         // YASB 3's GlazewmWorkspaceList line, word for word.
         let yasb3 = "sub -e workspace_activated workspace_deactivated workspace_updated focus_changed focused_container_moved window_managed window_unmanaged monitor_added monitor_removed monitor_updated user_config_changed";
-        let reply = dispatch(yasb3, &state, &monitors, &mut subscribed, &mut |f| {
+        let reply = dispatch(yasb3, &state, &monitors, &mut subscribed, false, &mut |f| {
             commands.push(f)
         });
         let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
@@ -1637,7 +1848,7 @@ mod tests {
         let mut commands = Vec::new();
         for (id, ok) in [("window-456", true), ("window-999", false), ("456", false)] {
             let command = format!("command focus --container-id {id}");
-            let reply = dispatch(&command, &state, &monitors, &mut false, &mut |f| {
+            let reply = dispatch(&command, &state, &monitors, &mut false, false, &mut |f| {
                 commands.push(f)
             });
             let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
@@ -1707,6 +1918,100 @@ mod tests {
         assert_eq!(drawer["windows"][0]["id"], "window-77");
         assert_eq!(drawer["windows"][0]["processName"], "notepad");
         assert_eq!(drawer["windows"][0]["focusOrder"], 1);
+    }
+
+    #[test]
+    fn the_overview_command_needs_a_claimant_and_knows_its_workspaces() {
+        let state = Snapshot::from_manager(&manager(false));
+        let monitors = state.monitors_json();
+        let send = |command: &str, claimed| {
+            let mut commands = Vec::new();
+            let reply = dispatch(command, &state, &monitors, &mut false, claimed, &mut |f| {
+                commands.push(f)
+            });
+            let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            (reply["error"].as_str().map(str::to_string), commands.len())
+        };
+        assert_eq!(send("command overview open", true), (None, 1));
+        assert_eq!(
+            send("command overview toggle --workspace 1", true),
+            (None, 1)
+        );
+        let off = Some("the overview is off".to_string());
+        assert_eq!(send("command overview toggle", false), (off, 0));
+        assert_eq!(send("command overview open --workspace 999", true).1, 0);
+        assert_eq!(send("command overview open now", true).1, 0);
+        let panel = "command overview toggle --anchor -1920,8,40,40 --edge bottom --size panel";
+        assert_eq!(send(panel, true), (None, 1));
+        let lacking = Some("missing anchor".to_string());
+        assert_eq!(
+            send("command overview open --size panel", true),
+            (lacking, 0)
+        );
+        assert_eq!(send("command overview open --anchor 1,2,3", true).1, 0);
+        let (_, anchor) = overview_options(&["--anchor", "1,2,3,4"]).unwrap();
+        assert_eq!(anchor.unwrap().edge, "top");
+        let full = overview_options(&["--anchor", "1,2,3,4", "--size", "full"]).unwrap();
+        assert_eq!(full.1, None);
+        assert_eq!(
+            send("command focus --workspace 1 --instant --keep-cursor", false),
+            (None, 1)
+        );
+        assert!(
+            send("command focus --workspace 1 --instant --instant", false)
+                .0
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_claimed_win_tab_goes_to_the_claimant_alone_until_it_leaves() {
+        let mut server = Server::bind(0).unwrap();
+        let port = server.listener.local_addr().unwrap().port();
+        let (ready, ran) = mpsc::channel::<()>();
+        let client = move |claim: bool, ready: mpsc::Sender<()>| {
+            std::thread::spawn(move || {
+                let (mut socket, _) =
+                    tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
+                let mut say = |command: &str| {
+                    socket.send(Message::text(command)).unwrap();
+                    let reply = socket.read().unwrap();
+                    let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+                    assert_eq!(reply["success"], true, "{command}");
+                };
+                if claim {
+                    say("command task_switcher claim");
+                }
+                say("sub -e task_switcher");
+                ready.send(()).unwrap();
+                let event = socket.read().unwrap();
+                let event: Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+                event["data"]["action"].as_str().unwrap().to_string()
+            })
+        };
+        let snapshot = Snapshot::from_manager(&manager(false));
+        let monitors = snapshot.monitors_json();
+        let start = Instant::now();
+        let pump = |server: &mut Server| {
+            assert!(start.elapsed() < Duration::from_secs(10), "stuck");
+            server.tick(1, &snapshot, &monitors, |_| {});
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let bar = client(false, ready.clone());
+        let view = client(true, ready);
+        let mut subscribed = 0;
+        while subscribed < 2 {
+            pump(&mut server);
+            subscribed += ran.try_iter().count();
+        }
+        server.send_switcher(&[Switcher::SwipeVertical(1)]);
+        assert_eq!(view.join().unwrap(), "swipe_down");
+        // The claimant gone, the bar has Win+Tab again: its first event.
+        while server.peers.len() > 1 {
+            pump(&mut server);
+        }
+        server.send_switcher(&[Switcher::Cancel]);
+        assert_eq!(bar.join().unwrap(), "cancel");
     }
 
     #[test]
@@ -1795,7 +2100,7 @@ mod tests {
             let monitors = state.monitors_json();
             assert_eq!(monitors["window_move"], true);
             let mut commands = Vec::new();
-            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+            let reply = dispatch(command, &state, &monitors, &mut false, false, &mut |f| {
                 commands.push(f)
             });
             let reply: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
@@ -1855,7 +2160,7 @@ mod tests {
         let monitors = state.monitors_json();
         let mut commands = Vec::new();
         let mut send = |command: &str| {
-            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+            let reply = dispatch(command, &state, &monitors, &mut false, false, &mut |f| {
                 commands.push(f)
             });
             serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true
@@ -1952,7 +2257,7 @@ mod tests {
         );
         let mut commands = Vec::new();
         let mut send = |command: &str| {
-            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+            let reply = dispatch(command, &state, &monitors, &mut false, false, &mut |f| {
                 commands.push(f)
             });
             serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true
@@ -2197,7 +2502,7 @@ mod tests {
         assert_eq!(monitors["reserve_maximized"], json!(true));
         let mut commands = Vec::new();
         let mut send = |command: &str| {
-            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+            let reply = dispatch(command, &state, &monitors, &mut false, false, &mut |f| {
                 commands.push(f)
             });
             serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true
@@ -2238,10 +2543,13 @@ mod tests {
     fn keep_cursor_is_asked_per_focus_command_and_advertised() {
         let state = Snapshot::from_manager(&manager(false));
         let monitors = state.monitors_json();
-        assert_eq!(monitors["focus_flags"], json!(["--keep-cursor"]));
+        assert_eq!(
+            monitors["focus_flags"],
+            json!(["--keep-cursor", "--instant"])
+        );
         let mut commands = Vec::new();
         let mut send = |command: &str| {
-            let reply = dispatch(command, &state, &monitors, &mut false, &mut |f| {
+            let reply = dispatch(command, &state, &monitors, &mut false, false, &mut |f| {
                 commands.push(f)
             });
             serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["success"] == true

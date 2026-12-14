@@ -376,6 +376,11 @@ macro_rules! log_debug {
     };
 }
 
+// Declared here to see the log macros.
+mod drag_card;
+mod drop_image;
+mod overview;
+
 // =========================================================================
 // Latency probes and counters
 // =========================================================================
@@ -2745,7 +2750,11 @@ unsafe fn work_area_at(pt: POINT) -> RECT {
 /// published rects. Hook-legal.
 #[inline]
 unsafe fn alt_wheel_scrolls(pt: POINT) -> bool {
-    SCROLLMON_N.load(Ordering::Relaxed) != 0 && !drag_active() && main_held() && scrollmon_at(pt)
+    SCROLLMON_N.load(Ordering::Relaxed) != 0
+        && !yasb::overview_open()
+        && !drag_active()
+        && main_held()
+        && scrollmon_at(pt)
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -2762,6 +2771,15 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let pt = info.pt;
     let msg = wparam.0 as u32;
     let suppress = LRESULT(1);
+    // Before anything may take the click: where a drag starts.
+    match msg {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            drawer::button(true, pt);
+            push_cmd(Cmd::ClickAt(pt.x, pt.y));
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP => drawer::button(false, pt),
+        _ => {}
+    }
     // A click (any button) or the wheel (either axis) reveals a running motion
     // now, except an Alt+wheel that scrolls a strip: the command it queues
     // re-aims the motion. Nor a wheel over a bar (Astur's, or a client's
@@ -3235,6 +3253,8 @@ enum Cmd {
     /// Alt+Y / Alt+Shift+Y: this workspace's next (> 0) / previous layout.
     /// Not SetLayout("next"): that String would allocate on the hook path.
     CycleLayout(i8),
+    /// A client's view came up or left: the active border goes or comes back.
+    OverviewShown,
     ToggleScratchpad,
     /// The drawer: close (a click outside), the focused window in or out, and
     /// a vertical swipe following the fingers (opening, percent / commit).
@@ -3244,6 +3264,10 @@ enum Cmd {
     DrawerDrag(bool, u8),
     DrawerRelease(bool, bool),
     DrawerStretch(Option<u8>),
+    /// A button went down at this point while the drawer was open.
+    DrawerPress(i32, i32, u32),
+    /// A left or right button went down at this point.
+    ClickAt(i32, i32),
     /// Config changed; apply live. true = full (an explicit reload redoes
     /// everything), false = only the groups that differ from mgr.cfg.
     Reload(Box<Config>, bool),
@@ -3337,6 +3361,7 @@ impl Cmd {
             Cmd::Extra(_) => "Extra",
             Cmd::SetLayout(_) => "SetLayout",
             Cmd::CycleLayout(_) => "CycleLayout",
+            Cmd::OverviewShown => "OverviewShown",
             Cmd::ToggleScratchpad => "ToggleScratchpad",
             Cmd::DrawerClose => "DrawerClose",
             Cmd::DrawerDismiss => "DrawerDismiss",
@@ -3344,6 +3369,8 @@ impl Cmd {
             Cmd::DrawerDrag(..) => "DrawerDrag",
             Cmd::DrawerRelease(..) => "DrawerRelease",
             Cmd::DrawerStretch(..) => "DrawerStretch",
+            Cmd::DrawerPress(..) => "DrawerPress",
+            Cmd::ClickAt(..) => "ClickAt",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
             Cmd::AccentChanged => "AccentChanged",
@@ -6911,6 +6938,36 @@ unsafe fn monitor_index_for_point(mgr: &Manager, pt: POINT) -> usize {
         .unwrap_or_else(|| mgr.focused_mon.min(mgr.monitors.len().saturating_sub(1)))
 }
 
+/// Whether a click there says which screen is in use: on the desktop, or on a
+/// bar, which is what lies outside the tiling area. A window's click does that
+/// itself, by taking the focus.
+fn says_screen(class: &str, over_bar: bool, pt: POINT, tiling: RECT) -> bool {
+    let tiled =
+        pt.x >= tiling.left && pt.x < tiling.right && pt.y >= tiling.top && pt.y < tiling.bottom;
+    over_bar || !tiled || matches!(class, "Progman" | "WorkerW")
+}
+
+/// A click on another screen's desktop or bar makes that screen the focused
+/// one, for the keys, the overview and the drawer. The keyboard's own window is
+/// left alone, or the desktop's icons would lose it.
+unsafe fn screen_clicked(mgr: &mut Manager, pt: POINT) {
+    if mgr.monitors.len() < 2 || drawer::open_now() {
+        return;
+    }
+    let mi = monitor_index_for_point(mgr, pt);
+    if mi == mgr.focused_mon {
+        return;
+    }
+    let at = WindowFromPoint(pt);
+    if at.0.is_null() {
+        return;
+    }
+    let class = window_class(GetAncestor(at, GA_ROOT));
+    if says_screen(&class, wheel_over_bar(pt), pt, mgr.monitors[mi].work_area) {
+        mgr.focused_mon = mi;
+    }
+}
+
 /// The tiled (non-floating) window on monitor `mi`'s active workspace whose
 /// current rectangle contains `pt`, ignoring `exclude`.
 unsafe fn window_under_point(mgr: &Manager, mi: usize, pt: POINT, exclude: isize) -> Option<isize> {
@@ -9621,7 +9678,8 @@ unsafe fn set_border(hwnd: HWND, focused: bool, cfg: &Config) {
     }
     let color = COLORREF(border_color(
         cfg,
-        focused,
+        // Nothing is marked active behind a client's view.
+        focused && !yasb::overview_open(),
         sys_accent(APPS_LIGHT.load(Ordering::Relaxed)),
     ));
     let _ = DwmSetWindowAttribute(
@@ -15833,10 +15891,30 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         } => run_bar_action(mgr, hmon, wgt, button, sub),
         // The focused monitor's active workspace only (#28). The extra
         // hotkey `layout` and the IPC verb both arrive here.
+        // With a client's view up, the card in hand is what changes, and only
+        // the view knows which one that is.
+        Cmd::SetLayout(layout) if yasb::overview_open() => {
+            if let Some(name) = config::layout_step(&mgr.cfg.layout_cycle, "", &layout) {
+                yasb::switcher_key(yasb::Switcher::Layout(name));
+            }
+        }
+        Cmd::CycleLayout(d) if yasb::overview_open() => {
+            let step = if d > 0 { "next" } else { "previous" };
+            yasb::switcher_key(yasb::Switcher::Layout(step));
+        }
         Cmd::SetLayout(layout) => set_workspace_layout(mgr, mgr.focused_mon, &layout),
         Cmd::CycleLayout(d) => {
             let step = if d > 0 { "next" } else { "previous" };
             set_workspace_layout(mgr, mgr.focused_mon, step);
+        }
+        Cmd::OverviewShown => {
+            let f = STYLED_FOCUS.load(Ordering::Relaxed);
+            if mgr.cfg.border_enabled
+                && mgr.locate(f).is_some()
+                && !IsHungAppWindow(hwnd_from(f)).as_bool()
+            {
+                set_border(hwnd_from(f), true, &mgr.cfg);
+            }
         }
         Cmd::ToggleScratchpad => toggle_scratchpad(mgr),
         Cmd::DrawerClose => drawer::close(mgr, true),
@@ -15853,6 +15931,8 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         Cmd::DrawerDrag(opening, percent) => drawer::drag(mgr, opening, percent),
         Cmd::DrawerRelease(opening, commit) => drawer::release(mgr, opening, commit),
         Cmd::DrawerStretch(percent) => drawer::stretch(mgr, percent),
+        Cmd::DrawerPress(x, y, press) => drawer::pressed(x, y, press),
+        Cmd::ClickAt(x, y) => screen_clicked(mgr, POINT { x, y }),
         Cmd::Swipe(dir) => swipe_start(mgr, dir),
         Cmd::SwipeEnd(commit) => swipe_end(mgr, commit),
         Cmd::BarCycle(hmon, dir) => {
@@ -23430,6 +23510,13 @@ fn apply_theme(cfg: &Config) {
         cfg.yasb_win_tab && cfg.workspace_server(),
         Ordering::Relaxed,
     );
+    overview::HIDDEN_COUNT.store(cfg.overview_hidden_count, Ordering::Relaxed);
+    overview::MINIMIZED.store(cfg.overview_minimized, Ordering::Relaxed);
+    overview::want(if cfg.workspace_server() {
+        &cfg.overview_program
+    } else {
+        ""
+    });
     LA_W_CFG.store(cfg.launcher_width, Ordering::Relaxed);
     LA_WIDE_W_CFG.store(cfg.launcher_wide_width, Ordering::Relaxed);
     LA_H_CFG.store(cfg.launcher_height, Ordering::Relaxed);
@@ -29151,6 +29238,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_click_on_the_desktop_or_a_bar_says_which_screen() {
+        let tiling = RECT {
+            left: 0,
+            top: 60,
+            right: 1000,
+            bottom: 800,
+        };
+        let at = |x, y| POINT { x, y };
+        assert!(says_screen("WorkerW", false, at(5, 100), tiling));
+        assert!(says_screen("Qt6QWindow", false, at(5, 10), tiling));
+        assert!(says_screen("Qt6QWindow", true, at(5, 100), tiling));
+        assert!(!says_screen("Notepad", false, at(5, 100), tiling));
+    }
 
     #[test]
     fn only_a_session_that_really_ends_runs_the_exit_restore() {

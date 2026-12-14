@@ -248,6 +248,17 @@ up|down|off`; `drawer_swipe = auto` then opens the drawer the other way. The
 drawer does not open while the view is up (`swipe_capture on`), and closes when
 the view opens.
 
+## Taking Win+Tab over
+
+A second view can have Win+Tab to itself while another client, the bar, keeps
+listening: it sends `command task_switcher claim`, and `sub -e task_switcher`.
+Once claimed, `press`, `release`, `close`, `cancel` and the swipes up and down
+(`query monitors` then has `claim_swipes`) go to the claiming client only;
+swipes sideways still go to everyone, except while its view is up
+(`swipe_capture on`), when they are its own too. `command task_switcher release` or
+disconnecting gives Win+Tab back. A server without it answers `claim` with an
+error: do not subscribe then, or both views would open.
+
 ## Four-finger swipes for the bar's own view
 
 `query monitors` has `swipe_capture` (`true` while `touchpad_swipe` is on). A

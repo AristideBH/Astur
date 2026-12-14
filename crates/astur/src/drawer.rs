@@ -59,6 +59,8 @@ struct Shown {
     rects: Vec<(isize, RECT)>,
     /// From its place to just off the screen; negative comes from the top.
     travel: i32,
+    /// Where the way out is short, the windows fade over it too.
+    fade: Vec<Faded>,
     dim: u8,
     /// How far out it is drawn, 0 = away, 1 = in place.
     at: f64,
@@ -66,6 +68,48 @@ struct Shown {
     previous: isize,
 }
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+
+/// A window's own opacity, to be given back once it is away or in place.
+#[derive(Clone, Copy)]
+struct Faded {
+    window: isize,
+    alpha: u8,
+    /// It was not layered: the style goes again.
+    added: bool,
+}
+
+/// None for a window that draws its own transparency: it is left as it is.
+unsafe fn faded(h: isize) -> Option<Faded> {
+    let hwnd = hwnd_from(h);
+    let added = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0;
+    let (mut alpha, mut flags) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    if !added {
+        GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).ok()?;
+        if flags.0 & LWA_ALPHA.0 == 0 {
+            return None;
+        }
+    }
+    Some(Faded {
+        window: h,
+        alpha,
+        added,
+    })
+}
+
+/// `share` of the window's own opacity; 1 puts it back as it was.
+unsafe fn fade_to(f: Faded, share: f64) {
+    let hwnd = hwnd_from(f.window);
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let whole = share >= 1.0;
+    if f.added && !whole && ex & WS_EX_LAYERED.0 == 0 {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as i32);
+    }
+    let alpha = (f64::from(f.alpha) * share.clamp(0.0, 1.0)).round() as u8;
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    if f.added && whole && ex & WS_EX_LAYERED.0 != 0 {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as i32);
+    }
+}
 
 /// What the drawer keeps between two openings, as a workspace does. Lives in
 /// the Manager.
@@ -173,6 +217,38 @@ fn opening_dir(set: i32, view: i32) -> i32 {
 
 pub(super) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// Button presses counted, releases too: an even number apart, never equal to
+/// an older press.
+static PRESS: AtomicU32 = AtomicU32::new(0);
+/// The press that went down on a drawer window.
+static PRESS_FROM: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// From the mouse hook: atomics only. A press while the drawer is open is
+/// handed to the manager, which may look what it went down on.
+pub(super) fn button(down: bool, pt: POINT) {
+    let press = PRESS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if down && OPEN.load(Ordering::Relaxed) {
+        push_cmd(Cmd::DrawerPress(pt.x, pt.y, press));
+    }
+}
+
+pub(super) unsafe fn pressed(x: i32, y: i32, press: u32) {
+    let at = WindowFromPoint(POINT { x, y });
+    if !at.0.is_null() && is_member(GetAncestor(at, GA_ROOT).0 as isize) {
+        PRESS_FROM.store(press, Ordering::Relaxed);
+    }
+}
+
+/// The button now held went down on a drawer window, closed since or not.
+pub(super) fn drag_from() -> bool {
+    PRESS_FROM.load(Ordering::Relaxed) == PRESS.load(Ordering::Relaxed)
+        && unsafe { vk_down(VK_LBUTTON) || vk_down(VK_RBUTTON) }
+}
+
+pub(super) fn open_now() -> bool {
+    OPEN.load(Ordering::Relaxed)
 }
 
 pub(super) fn is_member(h: isize) -> bool {
@@ -634,6 +710,11 @@ unsafe fn place(shown: &Shown, at: f64, park: bool) {
     }
     SUPPRESS.store(false, Ordering::Relaxed);
     let fade = at.clamp(0.0, 1.0);
+    for &f in &shown.fade {
+        if is_member(f.window) {
+            fade_to(f, fade);
+        }
+    }
     let alpha = (f64::from(shown.dim) * fade).round() as u8;
     // Blurred, the picture is darkened already and the window only fades.
     // The row under the edge window is darkened like the picture.
@@ -924,6 +1005,13 @@ unsafe fn prepare(mgr: &mut Manager) -> bool {
     }
     collect(mgr);
     let previous = mgr.focused().2;
+    // A file in hand: the screen it is over, whatever has the focus.
+    let carried = (vk_down(VK_LBUTTON) || vk_down(VK_RBUTTON))
+        && !ANY_DRAG.load(Ordering::Relaxed)
+        && NATIVE_DRAG.load(Ordering::Relaxed) == 0;
+    if let Some(under) = carried.then(|| mgr.mon_by_hmon(cursor_hmon())).flatten() {
+        mgr.focused_mon = under;
+    }
     let mi = mgr.focused_mon.min(mgr.monitors.len() - 1);
     let wi = mgr.monitors[mi].active;
     let list: Vec<isize> = members()
@@ -977,6 +1065,11 @@ unsafe fn prepare(mgr: &mut Manager) -> bool {
         others,
         strip: config::is_strip(layout_name(mgr)),
         travel,
+        fade: if beyond {
+            rects.iter().filter_map(|&(h, _)| faded(h)).collect()
+        } else {
+            Vec::new()
+        },
         dim: (mgr.cfg.drawer_dim.clamp(0, 90) * 255 / 100) as u8,
         rects,
         at: 0.0,
@@ -1069,6 +1162,9 @@ unsafe fn gone(mgr: &mut Manager, restore_focus: bool) {
             put_away(h);
         }
     }
+    for &f in &shown.fade {
+        fade_to(f, 1.0);
+    }
     let _ = ShowWindow(hwnd_from(DIM.load(Ordering::Relaxed)), SW_HIDE);
     let _ = ShowWindow(hwnd_from(DIM_EDGE.load(Ordering::Relaxed)), SW_HIDE);
     for &(h, _) in &shown.rects {
@@ -1121,6 +1217,8 @@ pub(super) unsafe fn dismiss(mgr: &mut Manager) {
 pub(super) unsafe fn toggle(mgr: &mut Manager) {
     if OPEN.load(Ordering::Relaxed) {
         close(mgr, true);
+    } else if yasb::overview_open() {
+        yasb::switcher_key(yasb::Switcher::Drawer);
     } else {
         open(mgr);
     }
@@ -1449,7 +1547,8 @@ pub(super) unsafe fn put_in(mgr: &mut Manager, h: isize) {
             retile_monitor(mgr, mi);
         }
         let next = mgr.focused().2;
-        if next != 0 {
+        // The keyboard stays with a client's view: Escape still closes it.
+        if next != 0 && !yasb::overview_open() {
             focus_window(next);
         }
     }
@@ -2082,6 +2181,11 @@ static DRAG_SINCE: AtomicU64 = AtomicU64::new(0);
 /// on its way to a window. Dim thread only.
 static DRAG_ARMED: AtomicBool = AtomicBool::new(false);
 
+/// A file carried has been on a drawer window: resting on the dim closes it.
+pub(crate) fn drag_armed() -> bool {
+    DRAG_ARMED.load(Ordering::Relaxed)
+}
+
 fn armed(was: bool, carried: bool, on_window: bool) -> bool {
     carried && (was || on_window)
 }
@@ -2203,6 +2307,7 @@ pub(super) fn dim_thread() {
                 return;
             };
             slot.store(hwnd.0 as isize, Ordering::Relaxed);
+            crate::drop_image::keep_over(hwnd);
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
