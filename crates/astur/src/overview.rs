@@ -5,7 +5,7 @@
 
 use crate::{log_on, log_push, LOG_ERROR};
 use std::process::{Child, Command};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,39 @@ static WANTED: Mutex<String> = Mutex::new(String::new());
 pub(crate) static HIDDEN_COUNT: AtomicBool = AtomicBool::new(false);
 pub(crate) static MINIMIZED: AtomicBool = AtomicBool::new(false);
 
+/// Switched off from a bar (`command overview program off`): the setting stays,
+/// the program does not run. Kept as a file next to state.conf.
+static OFF: AtomicBool = AtomicBool::new(false);
+
+fn off_mark() -> std::path::PathBuf {
+    crate::config_path("ASTUR_STATE", "state.conf").with_file_name("overview.off")
+}
+
+/// Whether the configured program is to run; None with none configured.
+pub(crate) fn switched() -> Option<bool> {
+    let wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
+    (!wanted.is_empty()).then(|| !OFF.load(Ordering::Relaxed))
+}
+
+/// Run the configured program or leave the view to the bar, from now on.
+pub(crate) fn switch(on: bool) {
+    OFF.store(!on, Ordering::Relaxed);
+    let done = if on {
+        match std::fs::remove_file(off_mark()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        std::fs::write(off_mark(), "")
+    };
+    if let Err(e) = done {
+        log_error!("overview: the switch will not outlive a restart: {e}");
+    }
+}
+
 /// The program to keep running, "" for none.
 pub(crate) fn want(program: &str) {
+    OFF.store(off_mark().exists(), Ordering::Relaxed);
     let program = program.trim().trim_matches('"');
     let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
     if *wanted != program {
@@ -52,7 +83,11 @@ fn supervise() {
     let mut next = Instant::now();
     let mut last = String::new();
     loop {
-        let wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let wanted = if OFF.load(Ordering::Relaxed) {
+            String::new()
+        } else {
+            WANTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        };
         if wanted != last {
             // Another program, or none: the old one goes, and no waiting.
             if let Some(mut old) = run.take() {

@@ -1019,7 +1019,10 @@ fn dispatch(
             data["overview"] = json!({"ready": claimed, "flyout": true,
                 "open": OVERVIEW_OPEN.load(Ordering::Relaxed),
                 "hidden_count": super::overview::HIDDEN_COUNT.load(Ordering::Relaxed),
-                "minimized": super::overview::MINIMIZED.load(Ordering::Relaxed)});
+                "minimized": super::overview::MINIMIZED.load(Ordering::Relaxed),
+                // `overview_program`: "on", "off", or null with none set.
+                "program": super::overview::switched()
+                    .map(|on| if on { "on" } else { "off" })});
             let apps = &snapshot.drawer.apps;
             for window in data["drawer_state"]["windows"]
                 .as_array_mut()
@@ -1042,6 +1045,15 @@ fn dispatch(
         {
             *subscribed = true;
             Ok(json!({"subscriptionId": "astur-workspaces"}))
+        }
+        // A bar's choice between the program's view and its own.
+        ["command", "overview", "program", verb @ ("on" | "off")] => {
+            if super::overview::switched().is_none() {
+                Err("no overview_program is set")
+            } else {
+                super::overview::switch(*verb == "on");
+                Ok(json!({}))
+            }
         }
         ["command", "overview", verb @ ("open" | "toggle"), rest @ ..] => overview_options(rest)
             .and_then(|(workspace, panel)| {
