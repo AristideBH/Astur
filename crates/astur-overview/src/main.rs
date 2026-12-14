@@ -85,6 +85,11 @@ const TIMER_MOVED: usize = 3;
 const TIMER_DWELL: usize = 4;
 /// Files resting this long on a window or a card open it.
 const DWELL_MS: f32 = 800.0;
+/// A ring takes this long to grow out.
+const GROW_MS: f32 = 180.0;
+/// Escape, ours while the view is up, whoever has the keyboard.
+const ESCAPE_KEY: i32 = 0x5E5C;
+const DRAWER_OPEN: &str = "command drawer open";
 /// A swipe that says nothing more for this long closes the view.
 const STALE_S: u64 = 5;
 /// The card's ground takes this long to the next, as the bar's plate.
@@ -165,6 +170,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_ACTIVATE if w.0 & 0xffff == 0 => push(Event::Inactive),
         WM_HOTKEY => push(match w.0 as i32 {
             CHORD => Event::Chord(1),
+            ESCAPE_KEY => Event::Key(VK_ESCAPE.0, false),
             n if n == CHORD + 1 => Event::Chord(-1),
             _ => Event::Hotkey,
         }),
@@ -444,6 +450,8 @@ struct App {
     held_at: Option<(f32, f32)>,
     /// Over the thumbnails too: the layouts' list, the files' ring.
     over: Option<layer::Layer>,
+    /// The screen's last row, which the view leaves free.
+    edge: Option<layer::Layer>,
     /// The rings over the thumbnails, and what they were drawn for.
     ring_layer: Option<layer::Layer>,
     ringed: Vec<u32>,
@@ -773,6 +781,10 @@ impl App {
         if !self.away && !take_focus(self.hwnd) {
             self.note("Windows refused the focus: the keys go elsewhere");
         }
+        if !self.away {
+            let key = u32::from(VK_ESCAPE.0);
+            let _ = RegisterHotKey(self.hwnd, ESCAPE_KEY, MOD_NOREPEAT, key);
+        }
         raise_drag_image();
         self.watch_outside(self.panel.is_some());
         signals::say(&self.writer, "command swipe_capture on");
@@ -1072,6 +1084,11 @@ impl App {
             }
             Signal::Close => self.close_chosen(),
             Signal::Layout(layout) => self.shortcut_layout(&layout),
+            Signal::Drawer => {
+                if self.shown() {
+                    self.send_away(Some(DRAWER_OPEN.into()), None);
+                }
+            }
             Signal::Swipe(by) => {
                 if !self.shown() || self.grab.as_ref().is_some_and(|g| g.dragging) {
                     return;
@@ -1546,11 +1563,8 @@ impl App {
     /// the same round a card's box.
     fn dwell_ring(&self) -> Option<layer::Ring> {
         let v = self.view.as_ref()?;
-        let ((item, space), since) = match (&self.dwell, self.aim) {
-            (Some(dwell), _) => (dwell.on, dwell.since),
-            (None, Some((space, since))) => ((None, space), since),
-            _ => return None,
-        };
+        let dwell = self.dwell.as_ref()?;
+        let ((item, space), since) = (dwell.on, dwell.since);
         let part = (since.elapsed().as_secs_f32() * 1000.0 / DWELL_MS).min(1.0);
         // Slow off, quick in the middle, settling into its end.
         let part = (1.0 - (std::f32::consts::PI * part).cos()) / 2.0;
@@ -2021,6 +2035,12 @@ impl App {
                 let flying = self.flying(v, window.handle);
                 let (block, _) = self.block_of(v, at, w);
                 let rect = block.shared(&self.room_of(v, at, w, inner)).shared(&screen);
+                // A side that is cut goes on past the box: only the box's own
+                // corner shapes it.
+                let left = rect.x > block.x + 0.5;
+                let top = rect.y > block.y + 0.5;
+                let right = rect.x + rect.w < block.x + block.w - 0.5;
+                let bottom = rect.y + rect.h < block.y + block.h - 0.5;
                 if rect.w <= 0.0 || rect.h <= 0.0 {
                     continue;
                 }
@@ -2044,6 +2064,13 @@ impl App {
                 rounds.push(layer::Round {
                     rect,
                     radius,
+                    corners: [
+                        !(left || top),
+                        !(right || top),
+                        !(left || bottom),
+                        !(right || bottom),
+                    ],
+                    full: false,
                     paint,
                 });
             }
@@ -2052,6 +2079,8 @@ impl App {
                 boxes.push(layer::Round {
                     rect: inner,
                     radius: box_radius,
+                    corners: [true; 4],
+                    full: false,
                     paint: self.behind(v),
                 });
             }
@@ -2446,6 +2475,14 @@ impl App {
             let topmost = GetWindowLongW(top, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
             if topmost && height > 0.0 && height < 100.0 * self.scale {
                 bar = height;
+            }
+        }
+        // A bar with room round it is not under that point: ask for it.
+        for r in window::work_and_bars(monitor).1 {
+            let height = r.y + r.h - monitor.y;
+            let across = r.x < monitor.x + monitor.w && r.x + r.w > monitor.x;
+            if across && r.y <= monitor.y + 16.0 && height > 0.0 && height < 100.0 * self.scale {
+                bar = bar.max(height);
             }
         }
         self.bar_height = bar;
@@ -3302,6 +3339,18 @@ impl App {
             }
             if over == Some(model::Drop::Space(at)) && drag.is_some_and(|g| g.space != at) {
                 fill(frame, radius, white(0.06));
+                // Its outline grows out of the card's edge, no gap, as a
+                // chosen window's ring does.
+                let e = self.aim.map_or(1.0, |a| self.eased(a.1, GROW_MS));
+                let width = 2.0 * s * e;
+                let half = width / 2.0;
+                let ring = Rect::new(
+                    frame.x - half,
+                    frame.y - half,
+                    frame.w + width,
+                    frame.h + width,
+                );
+                line(ring, radius + half, width, D2D1_COLOR_F { a: e, ..accent });
             }
             let name = model::title(&space.label, self.settings.numbers);
             let badge = self.badge(frame, &space.name, &space.layout);
@@ -3551,7 +3600,13 @@ impl App {
                 white(0.09 * shown)
             };
             line(tray, corner, s, edge);
-            let text = Rect::new(tray.x, tray.y + 13.0 * s, tray.w, 20.0 * s);
+            // The icon and the words, centred together.
+            let x = tray.x + (tray.w - 114.0 * s) / 2.0;
+            if let Some(icon) = self.glyphs.get("drawer") {
+                brush.SetColor(&ink(0.95 * shown));
+                symbol(&target, icon, &brush, x, tray.y + 14.0 * s, 0.8 * s);
+            }
+            let text = Rect::new(x + 22.0 * s, tray.y + 13.0 * s, 92.0 * s, 20.0 * s);
             write("Move to drawer", text, &self.centred, ink(0.95 * shown));
         }
         if self.render && p >= 1.0 {
@@ -3671,20 +3726,63 @@ impl App {
         if self.panel.is_some() {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        let _ = UnregisterHotKey(self.hwnd, ESCAPE_KEY);
+        if let Some(edge) = &self.edge {
+            edge.hide();
+        }
+        // Astur keeps the drawer shut under a view: gone first, and the drawer
+        // then slides up over the screen as it is.
+        let drawer = command.as_deref() == Some(DRAWER_OPEN);
+        if drawer {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            signals::say(&self.writer, "command swipe_capture off");
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
         if let Some(command) = command {
             self.note(&format!("sent: {command}"));
             let _ = self.ask(&command);
-            // Astur moves under the last picture, unseen.
-            std::thread::sleep(std::time::Duration::from_millis(90));
+            if !drawer {
+                // Astur moves under the last picture, unseen.
+                std::thread::sleep(std::time::Duration::from_millis(90));
+            }
         }
-        let _ = ShowWindow(self.hwnd, SW_HIDE);
-        signals::say(&self.writer, "command swipe_capture off");
+        if !drawer {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            signals::say(&self.writer, "command swipe_capture off");
+        }
         let _ = KillTimer(self.hwnd, TIMER_RETURN);
         self.gone.clear();
         self.view = None;
         self.asked = None;
         self.phase = Phase::Open;
         self.note("hidden");
+    }
+
+    /// The row under the view, painted as the view's ground: the view itself
+    /// stops short of it, or Windows takes it for a game and the bar hides.
+    unsafe fn paint_edge(&mut self, raw: f32) {
+        let Some(mut edge) = self.edge.take() else {
+            return;
+        };
+        let alpha = raw.clamp(0.0, 1.0);
+        match self.view.as_ref() {
+            Some(v) if self.panel.is_none() && alpha > 0.0 => {
+                let rect = Rect::new(0.0, self.screen.h, self.screen.w, 1.0);
+                let ground = [layer::Round {
+                    rect,
+                    radius: 0.0,
+                    corners: [false; 4],
+                    full: true,
+                    paint: self.behind(v),
+                }];
+                let at = (self.screen.x + self.away_by(), self.screen.y);
+                let _ = edge.paint(rect, at, alpha, |target, origin| {
+                    layer::corners(target, &ground, origin, &mut layer::Cache::default())
+                });
+            }
+            _ => edge.hide(),
+        }
+        self.edge = Some(edge);
     }
 
     /// One frame of whatever moves. False once all is still.
@@ -3741,6 +3839,7 @@ impl App {
             .is_some_and(|m| m.since.elapsed().as_secs_f32() * 1000.0 >= MORPH_MS);
         let sliding = self.reveal_step(false, if step > 0.0 { step.min(0.05) } else { 0.008 });
         self.draw(raw);
+        self.paint_edge(raw);
         self.last_frame = Some(now);
         if done {
             if let Phase::Closing(_, command) = std::mem::replace(&mut self.phase, Phase::Open) {
@@ -3765,10 +3864,7 @@ impl App {
         let up = !gliding && !zooming && matches!(self.phase, Phase::Open);
         let aiming = self
             .aim
-            .is_some_and(|a| a.1.elapsed().as_secs_f32() * 1000.0 < DWELL_MS + 60.0);
-        if aiming {
-            self.show_over();
-        }
+            .is_some_and(|a| a.1.elapsed().as_secs_f32() * 1000.0 < GROW_MS + 60.0);
         let gliding_ground = self
             .plate
             .as_ref()
@@ -3838,11 +3934,17 @@ impl App {
     /// "Move to drawer", above the cards.
     fn tray(&self, v: &View) -> Rect {
         let (w, h) = (240.0 * self.scale, 44.0 * self.scale);
+        // Half way down the room over the cards.
+        let top = v
+            .cards
+            .iter()
+            .map(|c| c.frame.y)
+            .fold(f32::MAX, f32::min);
         Rect::new(
             (self.screen.w - w) / 2.0,
             match &self.panel {
                 Some(_) => v.origin.1,
-                None => (v.origin.1 - h - 12.0 * self.scale).max(0.0),
+                None => ((v.origin.1 + top - h) / 2.0).max(0.0),
             },
             w,
             h,
@@ -3857,11 +3959,11 @@ impl App {
         self.card_at(x, y).map(model::Drop::Space)
     }
 
-    /// The card a carried window would go to: its ring fills as for files.
+    /// The card a carried window would go to.
     fn aim_at(&mut self, over: Option<usize>) {
         if self.aim.map(|a| a.0) != over {
             self.aim = over.map(|space| (space, Instant::now()));
-            self.show_over();
+            self.last_frame = None;
         }
     }
 
@@ -4019,6 +4121,10 @@ impl App {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_MOVED);
                     self.rebuild(None);
+                    // What Astur moved may have taken the keyboard.
+                    if !self.away && GetForegroundWindow() != self.hwnd {
+                        take_focus(self.hwnd);
+                    }
                 }
                 return;
             }
@@ -4749,6 +4855,7 @@ fn symbols(factory: &ID2D1Factory) -> std::collections::HashMap<&'static str, ID
         "scrolling_vertical",
         "mosaic",
         "floating",
+        "drawer",
     ]
     .into_iter()
     .filter_map(|name| Some((name, build(model::glyph(name)?).ok()?)))
@@ -5045,6 +5152,7 @@ unsafe fn start(
         &factory,
         "Workspace overview list",
     );
+    let edge = layer::Layer::new(hwnd, instance.into(), &factory, "Workspace overview edge");
     let dropping = files::register(hwnd);
     let mut app = App {
         hwnd,
@@ -5073,6 +5181,7 @@ unsafe fn start(
         log: value("--log"),
         layer: labels.ok(),
         over: over.ok(),
+        edge: edge.ok(),
         ring_layer: rings.ok(),
         ringed: Vec::new(),
         glows: Vec::new(),

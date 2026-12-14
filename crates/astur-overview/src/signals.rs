@@ -33,6 +33,8 @@ pub enum Signal {
     SwipeCancel(isize),
     /// The layout shortcut: `next`, `previous` or a layout's name.
     Layout(String),
+    /// The drawer's shortcut with the view up.
+    Drawer,
     Close,
     Cancel,
     /// `command overview open|toggle`, from the bar.
@@ -73,6 +75,7 @@ fn signal(text: &str) -> Option<Signal> {
         "swipe" => Some(Signal::Swipe(data["direction"].as_i64()?.signum() as isize)),
         "close" => Some(Signal::Close),
         "layout" => Some(Signal::Layout(data["layout"].as_str()?.to_string())),
+        "drawer" => Some(Signal::Drawer),
         "cancel" => Some(Signal::Cancel),
         action @ ("open" | "toggle") => Some(Signal::Open {
             toggle: action == "toggle",

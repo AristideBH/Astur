@@ -31,6 +31,9 @@ pub struct Chip<'a> {
 pub struct Round<'a> {
     pub rect: Rect,
     pub radius: f32,
+    pub corners: [bool; 4],
+    /// The whole rectangle, not its corners.
+    pub full: bool,
     pub paint: Vec<Paint<'a>>,
 }
 
@@ -80,7 +83,7 @@ pub fn veil(dark: bool) -> D2D1_COLOR_F {
     }
 }
 
-unsafe fn corners(
+pub unsafe fn corners(
     target: &ID2D1RenderTarget,
     rounds: &[Round],
     origin: (f32, f32),
@@ -94,6 +97,13 @@ unsafe fn corners(
         let radius = round.radius.min(r.w / 2.0).min(r.h / 2.0);
         let path = factory.CreatePathGeometry()?;
         let sink = path.Open()?;
+        if round.full {
+            sink.BeginFigure(point(r.x, r.y), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(point(r.x + r.w, r.y));
+            sink.AddLine(point(r.x + r.w, r.y + r.h));
+            sink.AddLine(point(r.x, r.y + r.h));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
         // Each corner: the point of the square, back along one side, and the
         // quarter circle to the other.
         for (x, y, dx, dy, turn) in [
@@ -119,7 +129,11 @@ unsafe fn corners(
                 -1.0,
                 D2D1_SWEEP_DIRECTION_CLOCKWISE,
             ),
-        ] {
+        ]
+        .into_iter()
+        .zip(round.corners)
+        .filter_map(|(corner, on)| on.then_some(corner))
+        {
             // Half a pixel past the edge, so that no seam shows.
             let (cx, cy) = (x - 0.5 * dx, y - 0.5 * dy);
             sink.BeginFigure(point(cx, cy), D2D1_FIGURE_BEGIN_FILLED);
