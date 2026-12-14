@@ -167,7 +167,10 @@ pub fn settings(text: &str) -> Settings {
             .unwrap_or("ctrl+win+tab")
             .to_string(),
         numbers: v["workspaceNumbers"] != false,
-        spring: v["flyoutSpring"].as_f64().map_or(2.0, |n| n.clamp(0.0, 30.0)) as f32 / 100.0,
+        spring: v["flyoutSpring"]
+            .as_f64()
+            .map_or(2.0, |n| n.clamp(0.0, 30.0)) as f32
+            / 100.0,
     }
 }
 
@@ -196,7 +199,12 @@ pub fn levels(windows: &[Window]) -> Vec<usize> {
 /// Wholly behind a window used since, both on the screen.
 pub fn covered(windows: &[Window], screen: Rect) -> Vec<bool> {
     let order = levels(windows);
-    let on = |i: usize| windows[i].rect.filter(|r| !off(*r, screen)).map(|r| r.shared(&screen));
+    let on = |i: usize| {
+        windows[i]
+            .rect
+            .filter(|r| !off(*r, screen))
+            .map(|r| r.shared(&screen))
+    };
     let (dx, dy) = (screen.w * 0.01, screen.h * 0.01);
     let mut out = vec![false; windows.len()];
     for (level, &i) in order.iter().enumerate() {
@@ -892,7 +900,9 @@ mod tests {
     fn the_spring_starts_whole_overshoots_a_little_and_ends() {
         assert!((left(0.0, 0.02) - 1.0).abs() < 0.001);
         assert_eq!(left(1.0, 0.02), 0.0);
-        let least = (0..100).map(|i| left(i as f32 / 100.0, 0.02)).fold(1.0, f32::min);
+        let least = (0..100)
+            .map(|i| left(i as f32 / 100.0, 0.02))
+            .fold(1.0, f32::min);
         assert!(least < 0.0 && least > -0.03, "{least}");
     }
 
@@ -904,7 +914,11 @@ mod tests {
             rect: Some(Rect::new(x, 0.0, w, 800.0)),
             ..Window::default()
         };
-        let list = [window(1, 0.0, 1000.0), window(0, 0.0, 1000.0), window(2, 990.0, 500.0)];
+        let list = [
+            window(1, 0.0, 1000.0),
+            window(0, 0.0, 1000.0),
+            window(2, 990.0, 500.0),
+        ];
         assert_eq!(covered(&list, screen), [true, false, false]);
         assert_eq!(levels(&list), [2, 0, 1]);
         assert!(off(list[2].rect.unwrap(), screen));

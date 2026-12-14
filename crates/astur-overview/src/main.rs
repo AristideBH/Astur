@@ -45,7 +45,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
+    WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -1727,7 +1730,10 @@ impl App {
             Some(b) if s.layout == "scrolling_vertical" => b.moved(0.0, -v.slides[space]),
             Some(b) if s.layout == "scrolling" => b.moved(-v.slides[space], 0.0),
             // Parked off its screen: shown inside the box when chosen.
-            Some(b) if picked(v, space) == Some(window) && w.rect.is_some_and(|r| model::off(r, *area)) => {
+            Some(b)
+                if picked(v, space) == Some(window)
+                    && w.rect.is_some_and(|r| model::off(r, *area)) =>
+            {
                 Rect::new(
                     b.x.min(inner.x + inner.w - b.w).max(inner.x),
                     b.y.min(inner.y + inner.h - b.h).max(inner.y),
@@ -1769,8 +1775,8 @@ impl App {
     /// What of a card's box live images may take: not the row at its foot with
     /// the minimised windows and the count.
     fn room(&self, v: &View, space: usize, inner: Rect) -> Rect {
-        let footed = v.spaces[space].1.windows.iter().any(|w| w.rect.is_none())
-            || self.unseen(v, space) > 0;
+        let footed =
+            v.spaces[space].1.windows.iter().any(|w| w.rect.is_none()) || self.unseen(v, space) > 0;
         let foot = if footed { 28.0 * self.scale } else { 0.0 };
         Rect::new(inner.x, inner.y, inner.w, inner.h - foot)
     }
@@ -3209,11 +3215,37 @@ fn main() {
         fake::run(port, value("--out"), flag("--many"), flag("--two"));
         return;
     }
+    // Kept running by Astur (`--parent`): it leaves when Astur does.
+    if let Some(pid) = value("--parent").and_then(|p| p.parse().ok()) {
+        leave_with(pid);
+    }
+    // One resident view at a time; 2 tells Astur another one has the place.
+    if flag("--resident") && !flag("--away") && !unsafe { only_one() } {
+        std::process::exit(2);
+    }
     if let Err(e) = unsafe { start(&value, &flag) } {
         if let Some(path) = value("--log") {
             let _ = std::fs::write(path, format!("failed: {e}\n"));
         }
     }
+}
+
+/// False when another resident view runs. The mutex lasts as the process.
+unsafe fn only_one() -> bool {
+    let made = CreateMutexW(None, true, w!("Local\\astur_overview_resident"));
+    made.is_ok() && GetLastError() != ERROR_ALREADY_EXISTS
+}
+
+/// Ends this process when process `pid` ends.
+fn leave_with(pid: u32) {
+    std::thread::spawn(move || unsafe {
+        let Ok(parent) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            // Gone before we looked, or not ours to watch.
+            return;
+        };
+        WaitForSingleObject(parent, INFINITE);
+        std::process::exit(0);
+    });
 }
 
 unsafe fn start(
