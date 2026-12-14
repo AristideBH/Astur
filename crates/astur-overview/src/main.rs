@@ -91,6 +91,47 @@ const GROW_MS: f32 = 180.0;
 /// Escape, ours while the view is up, whoever has the keyboard.
 const ESCAPE_KEY: i32 = 0x5E5C;
 const DRAWER_OPEN: &str = "command drawer open";
+/// Astur's drawer: the give's way back.
+const SPRING_MS: f32 = 260.0;
+
+struct Stretch {
+    give: f32,
+    let_go: Option<Instant>,
+}
+
+struct Ground {
+    bitmap: ID2D1Bitmap,
+    pixels: Vec<u8>,
+    size: (u32, u32),
+}
+
+/// Let go: back to 0, a little past it, then still. The drawer's own curve.
+fn spring(t: f32) -> f32 {
+    if t >= 1.0 {
+        return 0.0;
+    }
+    (-4.0 * t).exp() * (1.5 * std::f32::consts::PI * t).cos()
+}
+
+/// `drawer_blur` and `drawer_dim` of astur.conf, with Astur's defaults: the
+/// dim as an alpha, None without the blur.
+fn drawer_glass() -> Option<u32> {
+    let text = std::env::var_os("APPDATA")
+        .and_then(|d| std::fs::read_to_string(std::path::Path::new(&d).join("astur/astur.conf")).ok())
+        .unwrap_or_default();
+    let value = |key: &str| {
+        text.lines().rev().find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == key).then(|| v.trim().to_string())
+        })
+    };
+    if value("drawer_blur").is_some_and(|v| v != "true") {
+        return None;
+    }
+    let dim: u32 = value("drawer_dim").and_then(|v| v.parse().ok()).unwrap_or(40);
+    // Darkened by half at most, as Astur does under a blur.
+    Some((dim.min(90) * 255 / 100).min(128))
+}
 /// A swipe that says nothing more for this long closes the view.
 const STALE_S: u64 = 5;
 /// The card's ground takes this long to the next, as the bar's plate.
@@ -453,6 +494,16 @@ struct App {
     over: Option<layer::Layer>,
     /// The screen's last row, which the view leaves free.
     edge: Option<layer::Layer>,
+    /// A swipe to open an open view: the cards give, then spring back.
+    stretch: Option<Stretch>,
+    /// How far the cards now stand from their place for it.
+    stretched: f32,
+    /// The drawer's blur and dim over the screen, shrunk; None without it.
+    ground: Option<Ground>,
+    /// Where YASB's bar is in its picture, to cut the picture to it.
+    bar_shape: Option<Rect>,
+    /// On the way out, fading, while the drawer comes up underneath.
+    to_drawer: bool,
     /// The rings over the thumbnails, and what they were drawn for.
     ring_layer: Option<layer::Layer>,
     ringed: Vec<u32>,
@@ -751,6 +802,14 @@ impl App {
             scale: self.scale,
         });
         self.bar = None;
+        self.bar_shape = None;
+        self.ground = None;
+        self.stretch = None;
+        self.stretched = 0.0;
+        self.to_drawer = false;
+        if self.panel.is_none() && (self.bar_wanted || (!self.render && !self.away)) {
+            self.shoot_ground();
+        }
         if self.panel.is_some() {
             self.shoot_behind();
         } else if (self.bar_wanted || (!self.render && !self.away)) && !self.settings.keep_bar {
@@ -876,6 +935,8 @@ impl App {
             }
         }
         let free = self.dropped.take().map(|d| d.0);
+        // The new view stands in its place: any give is added again from there.
+        self.stretched = 0.0;
         self.drop_grab();
         self.close_menu();
         self.end_dwell();
@@ -1224,14 +1285,60 @@ impl App {
         } else if self.shown() {
             self.send_away(None, None);
         }
+        if opens {
+            self.let_go();
+        }
+    }
+
+    fn let_go(&mut self) {
+        if let Some(s) = self.stretch.as_mut() {
+            s.let_go.get_or_insert_with(Instant::now);
+            self.last_frame = None;
+        }
+    }
+
+    /// The cards where the give has them this frame.
+    fn stretch_step(&mut self) {
+        let offset = match &self.stretch {
+            Some(Stretch { give, let_go: None }) => *give,
+            Some(Stretch {
+                give,
+                let_go: Some(at),
+            }) => {
+                let t = at.elapsed().as_secs_f32() * 1000.0 / SPRING_MS;
+                let offset = give * spring(t);
+                if t >= 1.0 {
+                    self.stretch = None;
+                }
+                offset
+            }
+            None => 0.0,
+        };
+        if let Some(v) = self.view.as_mut() {
+            v.origin.1 += offset - self.stretched;
+            self.stretched = offset;
+        }
     }
 
     unsafe fn swipe_progress(&mut self, dir: isize, value: f32) {
         let Some(opens) = self.opens(dir) else { return };
         let held = matches!(self.phase, Phase::Held(..));
         if opens && !held {
-            // Fingers on an open view change nothing.
-            if self.view.is_some() || !self.swipe_open() {
+            // Fingers again on an open view: it follows them a little, as
+            // the drawer does, the other way.
+            if self.view.is_some() {
+                if self.shown() && matches!(self.phase, Phase::Open) {
+                    let p = value.clamp(0.0, 1.0);
+                    let give = 72.0 * p / (p + 0.5) * self.scale;
+                    self.stretch = Some(Stretch {
+                        give: if dir < 0 { -give } else { give },
+                        let_go: None,
+                    });
+                    self.last_frame = None;
+                }
+                return;
+            }
+            if !self.swipe_open() {
                 return;
             }
         } else if !opens && !self.shown() {
@@ -1248,6 +1355,9 @@ impl App {
         let Some(opens) = self.opens(dir) else { return };
         if let Phase::Held(v, _) = self.phase {
             self.glide(!opens, v);
+        }
+        if opens {
+            self.let_go();
         }
     }
 
@@ -2174,7 +2284,14 @@ impl App {
                     );
                     coats.push(layer::Paint::Placed(source, at));
                 }
-                coats.push(layer::Paint::Fill(self.base(self.settings.backdrop)));
+                match &self.ground {
+                    Some(g) => {
+                        let (w, h) = (g.size.0 as f32 * 8.0, g.size.1 as f32 * 8.0);
+                        let at = Rect::new(0.0, 0.0, w, h);
+                        coats.push(layer::Paint::Pixels(&g.pixels, g.size.0, g.size.1, at));
+                    }
+                    None => coats.push(layer::Paint::Fill(self.base(self.settings.backdrop))),
+                }
             }
         }
         if let Some(plate) = self.plate_now() {
@@ -2431,7 +2548,8 @@ impl App {
         let mut fading = false;
         match self.view.as_ref() {
             Some(v) if still => {
-                let stamp: Vec<u32> = std::iter::once(v.scroll)
+                let stamp: Vec<u32> = [v.scroll, v.origin.1]
+                    .into_iter()
                     .chain(v.slides.iter().copied())
                     .chain(self.morph.as_ref().map(|m| m.since.elapsed().as_secs_f32()))
                     // A window in flight, and the ground under a box's corners.
@@ -2666,6 +2784,63 @@ impl App {
         }
     }
 
+    /// The screen as the drawer's dim has it: blurred and darkened. Taken
+    /// before the view shows.
+    unsafe fn shoot_ground(&mut self) {
+        let Some(dim) = drawer_glass() else { return };
+        let Some(target) = self.render_target() else {
+            return;
+        };
+        // With the last row, which the edge strip paints.
+        let (w, h) = (self.screen.w as i32, self.screen.h as i32 + 1);
+        let Some(mut px) = grab(self.screen.x as i32, self.screen.y as i32, w, h) else {
+            return;
+        };
+        let (w, h) = (w as usize, h as usize);
+        // The bar leaves: what is under it stands in, mirrored, so that no
+        // ghost of it stays in the blur.
+        let bar = if self.settings.keep_bar {
+            0
+        } else {
+            (self.bar_height as usize).min(h / 2)
+        };
+        for y in 0..bar {
+            let from = (2 * bar - 1 - y) * w * 4;
+            px.copy_within(from..from + w * 4, y * w * 4);
+        }
+        let (mut small, sw, sh) = flyout::blurred(&px, w, h, 8);
+        for pixel in small.chunks_exact_mut(4) {
+            for c in &mut pixel[..3] {
+                let v = u32::from(*c);
+                *c = if self.dark {
+                    v * (255 - dim) / 255
+                } else {
+                    v + (255 - v) * dim / 255
+                } as u8;
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U {
+            width: sw as u32,
+            height: sh as u32,
+        };
+        self.ground = target
+            .CreateBitmap(size, Some(small.as_ptr().cast()), sw as u32 * 4, &props)
+            .ok()
+            .map(|bitmap| Ground {
+                bitmap,
+                pixels: small,
+                size: (sw as u32, sh as u32),
+            });
+    }
+
     /// What the cards may show of the window: all of it, or the panel's inside.
     fn seen(&self) -> Rect {
         match &self.panel {
@@ -2737,6 +2912,13 @@ impl App {
             target.CreateBitmapFromWicBitmap(&converter, None).ok()
         };
         self.bar = picture().map(|p| (p, h as f32));
+        self.bar_shape = window::bar_shape(Rect::new(
+            self.screen.x,
+            self.screen.y,
+            self.screen.w,
+            h as f32,
+        ))
+        .map(|r| r.moved(-self.screen.x, -self.screen.y));
         let _ = DeleteObject(bitmap);
         let _ = DeleteDC(to);
         ReleaseDC(None, from);
@@ -3328,11 +3510,23 @@ impl App {
                     None,
                 );
             }
-            fill(
-                Rect::new(0.0, 0.0, screen_w, screen_h),
-                0.0,
-                rgb(base, base, base, self.settings.backdrop * p),
-            );
+            match &self.ground {
+                Some(g) => {
+                    let (w, h) = (g.size.0 as f32 * 8.0, g.size.1 as f32 * 8.0);
+                    target.DrawBitmap(
+                        &g.bitmap,
+                        Some(&d2d(Rect::new(0.0, 0.0, w, h))),
+                        p.clamp(0.0, 1.0),
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                }
+                None => fill(
+                    Rect::new(0.0, 0.0, screen_w, screen_h),
+                    0.0,
+                    rgb(base, base, base, self.settings.backdrop * p),
+                ),
+            }
         }
         let chosen = v.list[v.chosen];
         let accent = self.accent();
@@ -3621,6 +3815,11 @@ impl App {
         if let Some((picture, h)) = &self.bar {
             if p < 1.0 {
                 let place = Rect::new(0.0, -p * h, screen_w, *h);
+                // Its own shape alone: what is round it is the view's ground.
+                let cut = self.bar_shape.map(|r| r.moved(0.0, -p * h));
+                if let Some(cut) = cut {
+                    let _ = push_round(&target, cut, self.settings.look.radius * s, 1.0);
+                }
                 target.DrawBitmap(
                     picture,
                     Some(&d2d(place)),
@@ -3628,6 +3827,9 @@ impl App {
                     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
                     None,
                 );
+                if cut.is_some() {
+                    target.PopLayer();
+                }
             }
         }
         let shown = self.tray_in.at(Instant::now());
@@ -3724,6 +3926,13 @@ impl App {
             }
             c => c,
         };
+        let command = match command {
+            Some(c) if c == DRAWER_OPEN => {
+                unsafe { self.hand_to_drawer() };
+                None
+            }
+            c => c,
+        };
         self.phase = Phase::Closing(Instant::now(), command);
         self.last_frame = None;
         self.held = false;
@@ -3731,6 +3940,26 @@ impl App {
             self.label(false);
             self.show_rings(false);
         }
+    }
+
+    /// The drawer comes up while the view fades over it: asked for at once,
+    /// the view left out of the picture Astur blurs for it.
+    unsafe fn hand_to_drawer(&mut self) {
+        self.to_drawer = true;
+        // The bar comes back through the fade: no second one over it.
+        self.bar = None;
+        let _ = UnregisterHotKey(self.hwnd, ESCAPE_KEY);
+        if let Some(edge) = &self.edge {
+            edge.hide();
+        }
+        let _ = SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
+        signals::say(&self.writer, "command swipe_capture off");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        self.note(&format!("sent: {DRAWER_OPEN}"));
+        let _ = self.ask(DRAWER_OPEN);
     }
 
     /// Ask for the switch while the view still covers it, and take the
@@ -3777,24 +4006,18 @@ impl App {
         if let Some(edge) = &self.edge {
             edge.hide();
         }
-        // Astur keeps the drawer shut under a view: gone first, and the drawer
-        // then slides up over the screen as it is.
-        let drawer = command.as_deref() == Some(DRAWER_OPEN);
-        if drawer {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-            signals::say(&self.writer, "command swipe_capture off");
-            std::thread::sleep(std::time::Duration::from_millis(30));
-        }
         if let Some(command) = command {
             self.note(&format!("sent: {command}"));
             let _ = self.ask(&command);
-            if !drawer {
-                // Astur moves under the last picture, unseen.
-                std::thread::sleep(std::time::Duration::from_millis(90));
-            }
+            // Astur moves under the last picture, unseen.
+            std::thread::sleep(std::time::Duration::from_millis(90));
         }
-        if !drawer {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        let _ = ShowWindow(self.hwnd, SW_HIDE);
+        if std::mem::take(&mut self.to_drawer) {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+            let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
+        } else {
             signals::say(&self.writer, "command swipe_capture off");
         }
         let _ = KillTimer(self.hwnd, TIMER_RETURN);
@@ -3877,6 +4100,7 @@ impl App {
             self.timing.frames_ms.push(step * 1000.0);
         }
         self.restack();
+        self.stretch_step();
         let zooming = self.zoom_step();
         let morphing = self.morph.is_some();
         // This frame is the last: its blocks are drawn in place.
@@ -3886,7 +4110,12 @@ impl App {
             .is_some_and(|m| m.since.elapsed().as_secs_f32() * 1000.0 >= MORPH_MS);
         let sliding = self.reveal_step(false, if step > 0.0 { step.min(0.05) } else { 0.008 });
         self.draw(raw);
-        self.paint_edge(raw);
+        if self.to_drawer {
+            let alpha = (raw.clamp(0.0, 1.0) * 255.0) as u8;
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        } else {
+            self.paint_edge(raw);
+        }
         self.last_frame = Some(now);
         if done {
             if let Phase::Closing(_, command) = std::mem::replace(&mut self.phase, Phase::Open) {
@@ -3935,6 +4164,7 @@ impl App {
             || aiming
             || gliding_ground
             || carrying
+            || self.stretch.is_some()
             || traying;
         if !moving {
             self.last_frame = None;
@@ -5229,6 +5459,11 @@ unsafe fn start(
         layer: labels.ok(),
         over: over.ok(),
         edge: edge.ok(),
+        stretch: None,
+        stretched: 0.0,
+        ground: None,
+        bar_shape: None,
+        to_drawer: false,
         ring_layer: rings.ok(),
         ringed: Vec::new(),
         glows: Vec::new(),

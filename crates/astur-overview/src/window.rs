@@ -55,6 +55,37 @@ pub unsafe fn work_and_bars(area: Rect) -> (Rect, Vec<Rect>) {
     (work, bars)
 }
 
+/// The shape YASB gives its bar in the strip `area`, on the desktop.
+pub unsafe fn bar_shape(area: Rect) -> Option<Rect> {
+    let mut bar = HWND::default();
+    while let Ok(next) = FindWindowExW(None, bar, w!("YasbBackdrop"), PCWSTR::null()) {
+        if next.0.is_null() {
+            break;
+        }
+        bar = next;
+        let mut r = RECT::default();
+        let mut shape = RECT::default();
+        if !IsWindowVisible(bar).as_bool()
+            || GetWindowRect(bar, &mut r).is_err()
+            || GetWindowRgnBox(bar, &mut shape) == GDI_REGION_TYPE(0)
+        {
+            continue;
+        }
+        let at = rect(r).moved(shape.left as f32, shape.top as f32);
+        let seen = Rect::new(
+            at.x,
+            at.y,
+            (shape.right - shape.left) as f32,
+            (shape.bottom - shape.top) as f32,
+        );
+        let both = seen.shared(&area);
+        if both.w > 0.0 && both.h > 0.0 {
+            return Some(seen);
+        }
+    }
+    None
+}
+
 /// The window's picture as it is, and the part of it that is the window: its
 /// borders that are not seen are round it.
 pub unsafe fn still(window: HWND) -> Option<(HBITMAP, Rect)> {
