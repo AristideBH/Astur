@@ -2766,6 +2766,12 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let pt = info.pt;
     let msg = wparam.0 as u32;
     let suppress = LRESULT(1);
+    // Before anything may take the click: where a drag starts.
+    match msg {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => drawer::button(true, pt),
+        WM_LBUTTONUP | WM_RBUTTONUP => drawer::button(false, pt),
+        _ => {}
+    }
     // A click (any button) or the wheel (either axis) reveals a running motion
     // now, except an Alt+wheel that scrolls a strip: the command it queues
     // re-aims the motion. Nor a wheel over a bar (Astur's, or a client's
@@ -3248,6 +3254,8 @@ enum Cmd {
     DrawerDrag(bool, u8),
     DrawerRelease(bool, bool),
     DrawerStretch(Option<u8>),
+    /// A button went down at this point while the drawer was open.
+    DrawerPress(i32, i32, u32),
     /// Config changed; apply live. true = full (an explicit reload redoes
     /// everything), false = only the groups that differ from mgr.cfg.
     Reload(Box<Config>, bool),
@@ -3348,6 +3356,7 @@ impl Cmd {
             Cmd::DrawerDrag(..) => "DrawerDrag",
             Cmd::DrawerRelease(..) => "DrawerRelease",
             Cmd::DrawerStretch(..) => "DrawerStretch",
+            Cmd::DrawerPress(..) => "DrawerPress",
             Cmd::Reload(..) => "Reload",
             Cmd::BarRefresh => "BarRefresh",
             Cmd::AccentChanged => "AccentChanged",
@@ -15857,6 +15866,7 @@ unsafe fn process(mgr: &mut Manager, cmd: Cmd) {
         Cmd::DrawerDrag(opening, percent) => drawer::drag(mgr, opening, percent),
         Cmd::DrawerRelease(opening, commit) => drawer::release(mgr, opening, commit),
         Cmd::DrawerStretch(percent) => drawer::stretch(mgr, percent),
+        Cmd::DrawerPress(x, y, press) => drawer::pressed(x, y, press),
         Cmd::Swipe(dir) => swipe_start(mgr, dir),
         Cmd::SwipeEnd(commit) => swipe_end(mgr, commit),
         Cmd::BarCycle(hmon, dir) => {

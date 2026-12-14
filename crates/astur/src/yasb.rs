@@ -981,6 +981,8 @@ fn dispatch(
             data["task_switcher"] = SWITCHER_WANTED.load(Ordering::Relaxed).into();
             data["swipe_capture"] = super::touchpad::enabled().into();
             data["drawer"] = super::drawer::enabled().into();
+            // Whether what is dragged now was taken from a drawer window.
+            data["drawer_state"]["drag_from_drawer"] = super::drawer::drag_from().into();
             // Up and down swipes go to the claimant of Win+Tab alone.
             data["claim_swipes"] = true.into();
             // Whether `command overview` has a view to open, and what that

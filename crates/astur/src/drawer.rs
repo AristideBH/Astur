@@ -219,6 +219,34 @@ pub(super) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// Button presses counted, releases too: an even number apart, never equal to
+/// an older press.
+static PRESS: AtomicU32 = AtomicU32::new(0);
+/// The press that went down on a drawer window.
+static PRESS_FROM: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// From the mouse hook: atomics only. A press while the drawer is open is
+/// handed to the manager, which may look what it went down on.
+pub(super) fn button(down: bool, pt: POINT) {
+    let press = PRESS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if down && OPEN.load(Ordering::Relaxed) {
+        push_cmd(Cmd::DrawerPress(pt.x, pt.y, press));
+    }
+}
+
+pub(super) unsafe fn pressed(x: i32, y: i32, press: u32) {
+    let at = WindowFromPoint(POINT { x, y });
+    if !at.0.is_null() && is_member(GetAncestor(at, GA_ROOT).0 as isize) {
+        PRESS_FROM.store(press, Ordering::Relaxed);
+    }
+}
+
+/// The button now held went down on a drawer window, closed since or not.
+pub(super) fn drag_from() -> bool {
+    PRESS_FROM.load(Ordering::Relaxed) == PRESS.load(Ordering::Relaxed)
+        && unsafe { vk_down(VK_LBUTTON) || vk_down(VK_RBUTTON) }
+}
+
 pub(super) fn is_member(h: isize) -> bool {
     h != 0 && MEMBERS.lock().unwrap().contains(&h)
 }
